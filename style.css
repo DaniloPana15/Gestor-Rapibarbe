@@ -2569,3 +2569,307 @@ input:focus, select:focus, textarea:focus {
   }
 }
 
+/* HISTORIAL DE OPERACIONES: FECHA + HORA, ETIQUETA EDITADO Y BOTÓN EDITAR */
+.op-date-cell {
+  white-space: nowrap;
+}
+
+.op-dt-main {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: #e2e8f0;
+}
+
+.op-edited-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  vertical-align: middle;
+}
+
+.btn-edit-op {
+  background: rgba(59, 130, 246, 0.16);
+  color: #bfdbfe;
+  border: 1px solid rgba(59, 130, 246, 0.4);
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.btn-edit-op:hover {
+  background: rgba(59, 130, 246, 0.3);
+  color: #fff;
+}
+
+/* STOCK / INVENTARIO: BUSCADOR, FILTROS RÁPIDOS, INSIGNIAS Y TARJETAS MÓVILES */
+.inv-sticky-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 14px;
+  width: 100%;
+}
+
+.inv-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+
+.inv-stock-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 12px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+  border: 1.5px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: transform 0.12s ease, filter 0.15s ease;
+}
+
+.inv-stock-badge:active {
+  transform: scale(0.96);
+}
+
+.inv-stock-badge-sm {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.inv-badge-ok {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+.inv-badge-low {
+  background: rgba(245, 158, 11, 0.24);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.65);
+}
+
+.inv-badge-zero {
+  background: rgba(239, 68, 68, 0.26);
+  color: #fecaca;
+  border-color: rgba(239, 68, 68, 0.7);
+}
+
+.inv-mobile-cards {
+  display: none;
+}
+
+.quick-add-prod-summary {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: rgba(37, 99, 235, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+}
+
+.quick-add-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.quick-add-presets .chip {
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+@media (max-width: 768px) {
+  .inv-panel-head {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .inv-new-btn {
+    min-height: 40px;
+    padding: 8px 14px;
+  }
+
+  .inv-sticky-toolbar {
+    position: sticky;
+    top: 6px;
+    z-index: 18;
+    background: rgba(10, 16, 32, 0.94);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    padding: 8px 0;
+    border-bottom: 1px solid rgba(59, 130, 246, 0.14);
+  }
+
+  .inv-filter-chips {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .inv-filter-chips .chip {
+    min-height: 40px;
+    padding: 6px 8px;
+    text-align: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+  }
+
+  .inv-desktop-table-wrap {
+    display: none;
+  }
+
+  .inv-mobile-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    box-sizing: border-box;
+    padding-bottom: 100px;
+  }
+
+  .inv-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 14px;
+    border-radius: var(--radius-md);
+    background: rgba(8, 12, 24, 0.78);
+    border: 1px solid rgba(59, 130, 246, 0.22);
+  }
+
+  .inv-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .inv-card-title {
+    font-size: 16px;
+    font-weight: 800;
+    line-height: 1.3;
+    color: #f8fafc;
+    word-break: break-word;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .inv-card-bottom {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .inv-card-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .inv-card-price {
+    font-size: 15px;
+    font-weight: 800;
+    color: #e2e8f0;
+  }
+
+  .inv-card-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .inv-card-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .inv-touch-btn {
+    min-height: 40px;
+    min-width: 40px;
+    border-radius: 10px;
+    font-family: inherit;
+    font-weight: 800;
+    font-size: 15px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    border: 1px solid var(--border-subtle);
+    transition: transform 0.12s ease, background 0.15s ease;
+  }
+
+  .inv-touch-btn:active {
+    transform: scale(0.95);
+  }
+
+  .inv-touch-step {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f8fafc;
+    border-color: rgba(148, 163, 184, 0.25);
+    font-size: 18px;
+  }
+
+  .inv-touch-add {
+    padding: 0 12px;
+    background: rgba(37, 99, 235, 0.24);
+    color: #bfdbfe;
+    border-color: rgba(59, 130, 246, 0.5);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+
+  .inv-touch-icon {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-muted);
+    font-size: 15px;
+  }
+
+  .inv-touch-del {
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.35);
+    background: rgba(239, 68, 68, 0.1);
+  }
+
+  .inv-empty-card {
+    padding: 24px 12px;
+    text-align: center;
+    border-radius: var(--radius-md);
+    border: 1px dashed rgba(148, 163, 184, 0.25);
+  }
+
+  .btn-edit-op {
+    min-height: 36px;
+    padding: 6px 12px;
+  }
+}
+

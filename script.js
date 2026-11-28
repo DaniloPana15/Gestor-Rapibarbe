@@ -16,6 +16,8 @@ let activeOrderGroupBy = 'ZONA';
 const collapsedOrderGroups = new Set();
 let activeTaskFilter = 'PENDIENTES';
 let activeReportZone = 'TODAS';
+let activeInvFilter = 'TODOS';
+let invFeedbackTimer = null;
 let returnNewClientToSaleForm = false;
 let currentCart = [];
 let editOpCart = [];
@@ -49,6 +51,33 @@ function formatDateDMY(dateStr) {
     return `${dmyMatch[1].padStart(2, '0')}/${dmyMatch[2].padStart(2, '0')}/${dmyMatch[3]}`;
   }
   return raw;
+}
+
+function parseCreatedAtMs(val) {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val.trim());
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return 0;
+}
+
+function formatOpDateTime(fechaISO, createdAt) {
+  const datePart = formatDateDMY(fechaISO);
+  const ms = parseCreatedAtMs(createdAt);
+  if (!ms) return datePart;
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${datePart} · ${hh}:${mm}`;
+}
+
+function formatOpDateTimeHtml(fechaISO, createdAt, updatedAt) {
+  const baseText = escapeAttr(formatOpDateTime(fechaISO, createdAt));
+  const editedTag = parseCreatedAtMs(updatedAt) > 0
+    ? ` <span class="op-edited-tag" title="Operación modificada">Editado</span>`
+    : '';
+  return `<span class="op-dt-main">${baseText}</span>${editedTag}`;
 }
 
 function normalizeOperationDateISO(rawDate) {
@@ -853,7 +882,7 @@ function renderDashboard() {
       <div class="activity-item">
         <div style="min-width:0; flex:1;">
           <div class="font-bold" style="font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeAttr(item.barberia)}${item.barbero ? ' — ' + escapeAttr(item.barbero) : ''}</div>
-          <div class="muted" style="font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeAttr(formatDateDMY(item.fecha))} · ${escapeAttr(item.detalle || getOpTypeLabel(item.tipo))}</div>
+          <div class="muted" style="font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeAttr(formatOpDateTime(item.fecha, item.createdAt))} · ${escapeAttr(item.detalle || getOpTypeLabel(item.tipo))}</div>
         </div>
         <div class="font-bold ${valColor}" style="flex-shrink:0;">${prefix}${fmtMoney(item.monto)}</div>
       </div>
@@ -868,9 +897,11 @@ function getUnifiedOperationsList() {
     tipo: normalizeOpType(m.tipo),
     zona: resolveOperationZona(m),
     isOrder: false,
+    createdAtMs: parseCreatedAtMs(m.createdAt),
     sortIndex: idx
   }));
 
+  const ordersLen = (db.orders || []).length;
   const orderEntries = (db.orders || []).map((o, idx) => {
     const parts = (o.cliente || '').split('|');
     const barberia = (parts[0] || '').trim().toUpperCase();
@@ -888,6 +919,9 @@ function getUnifiedOperationsList() {
     return {
       id: o.id,
       fecha: o.fecha || todayISO(),
+      createdAt: o.createdAt,
+      updatedAt: o.updatedAt,
+      createdAtMs: parseCreatedAtMs(o.createdAt),
       barberia,
       barbero,
       zona: resolveOperationZona({ ...o, barberia, barbero }),
@@ -897,13 +931,15 @@ function getUnifiedOperationsList() {
       monto: totalNum,
       isOrder: true,
       orderEstado: est,
-      sortIndex: 100000 + idx
+      sortIndex: 100000 + (ordersLen - idx)
     };
   });
 
   return [...movEntries, ...orderEntries].sort((a, b) => {
     const cmpDate = (b.fecha || '').localeCompare(a.fecha || '');
     if (cmpDate !== 0) return cmpDate;
+    const cmpTs = (b.createdAtMs || 0) - (a.createdAtMs || 0);
+    if (cmpTs !== 0) return cmpTs;
     return b.sortIndex - a.sortIndex;
   });
 }
@@ -1115,15 +1151,22 @@ async function saveEditedOperation(e) {
   const compositeCli = barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : (isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase());
   const matchedCli = findClientByComposite(compositeCli);
 
+  let preservedCreatedAt = undefined;
   if (!wasOrder) {
     const oldMov = db.movs.find(m => m.id === id);
+    if (oldMov) preservedCreatedAt = oldMov.createdAt;
     if (oldMov && oldMov.items && oldMov.items.length && normalizeOpType(oldMov.tipo) !== 'ABONO / PAGO') {
       oldMov.items.forEach(it => {
         const invItem = db.inv.find(x => x.codigo === it.codigo);
         if (invItem) invItem.stock = Number(invItem.stock) + Number(it.qty);
       });
     }
+  } else {
+    const oldOrd = db.orders.find(o => o.id === id);
+    if (oldOrd) preservedCreatedAt = oldOrd.createdAt;
   }
+
+  const editTs = Date.now();
 
   if (newTipo === 'PEDIDO') {
     if (!wasOrder) {
@@ -1136,8 +1179,10 @@ async function saveEditedOperation(e) {
         });
       }
       db.orders.unshift({
-        id: 'ORD-' + Date.now(),
+        id: 'ORD-' + editTs,
         fecha: newFecha,
+        createdAt: preservedCreatedAt,
+        updatedAt: editTs,
         cliente: compositeCli,
         zona: matchedCli ? (matchedCli.zona || '') : '',
         ruta: matchedCli ? (matchedCli.ruta || 'A DEFINIR') : 'A DEFINIR',
@@ -1167,6 +1212,7 @@ async function saveEditedOperation(e) {
           });
         }
         ord.fecha = newFecha;
+        ord.updatedAt = editTs;
         ord.cliente = compositeCli;
         if (matchedCli && matchedCli.zona) ord.zona = matchedCli.zona;
         ord.ruta = matchedCli ? (matchedCli.ruta || 'A DEFINIR') : (ord.ruta || 'A DEFINIR');
@@ -1191,8 +1237,10 @@ async function saveEditedOperation(e) {
     if (wasOrder) {
       db.orders = db.orders.filter(o => o.id !== id);
       db.movs.push({
-        id: 'MOV-' + Date.now(),
+        id: 'MOV-' + editTs,
         fecha: newFecha,
+        createdAt: preservedCreatedAt,
+        updatedAt: editTs,
         barberia: isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase(),
         barbero: isAnonymousClientName(barberia) ? '' : barbero.toUpperCase(),
         tipo: newTipo,
@@ -1206,6 +1254,7 @@ async function saveEditedOperation(e) {
       const mov = db.movs.find(m => m.id === id);
       if (mov) {
         mov.fecha = newFecha;
+        mov.updatedAt = editTs;
         mov.barberia = isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase();
         mov.barbero = isAnonymousClientName(barberia) ? '' : barbero.toUpperCase();
         mov.tipo = newTipo;
@@ -3361,11 +3410,13 @@ async function confirmQuickSinglePreview() {
     const detalleInput = (quickSingleDraft.notas || '').trim();
     const resolvedItems = Array.isArray(quickSingleDraft.resolvedItems) ? quickSingleDraft.resolvedItems : [];
 
+    const opTs = Date.now();
     if (tipo === 'PEDIDO') {
       const matched = findClientByComposite(barbero ? `${barberia} | ${barbero}` : rawCli);
       db.orders.unshift({
-        id: 'ORD-' + Date.now(),
+        id: 'ORD-' + opTs,
         fecha,
+        createdAt: opTs,
         cliente: barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : barberia.toUpperCase(),
         zona: resolvedZona,
         ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
@@ -3401,8 +3452,9 @@ async function confirmQuickSinglePreview() {
       const sobrante = Math.max(0, monto - deudaPrevia);
       if (appliedAbono > 0) {
         db.movs.push({
-          id: 'MOV-' + Date.now(),
+          id: 'MOV-' + opTs,
           fecha,
+          createdAt: opTs,
           barberia: storedBarberia,
           barbero: storedBarbero,
           zona: resolvedZona,
@@ -3431,8 +3483,9 @@ async function confirmQuickSinglePreview() {
       }
 
       db.movs.push({
-        id: 'MOV-' + Date.now(),
+        id: 'MOV-' + opTs,
         fecha,
+        createdAt: opTs,
         barberia: storedBarberia,
         barbero: storedBarbero,
         zona: resolvedZona,
@@ -3450,8 +3503,9 @@ async function confirmQuickSinglePreview() {
           const sobrante = Math.max(0, abonoParcial - deudaPrevia);
           if (appliedAbono > 0) {
             db.movs.push({
-              id: 'MOV-' + (Date.now() + 1),
+              id: 'MOV-' + (opTs + 1),
               fecha,
+              createdAt: opTs + 1,
               barberia: storedBarberia,
               barbero: storedBarbero,
               zona: resolvedZona,
@@ -3481,8 +3535,9 @@ async function confirmQuickSinglePreview() {
           const sobrante = Math.max(0, abonoParcial - saldoTrasVenta);
           if (appliedAbono > 0) {
             db.movs.push({
-              id: 'MOV-' + (Date.now() + 1),
+              id: 'MOV-' + (opTs + 1),
               fecha,
+              createdAt: opTs + 1,
               barberia: storedBarberia,
               barbero: storedBarbero,
               zona: resolvedZona,
@@ -3900,8 +3955,10 @@ async function saveAllBatchOperations() {
 
   const fallbackFecha = document.getElementById('mov-fecha').value || todayISO();
   let totalSobrante = 0;
+  const batchBaseTs = Date.now();
 
   pendingBatchOps.forEach((op, index) => {
+    const opTs = batchBaseTs + index * 10;
     const normOpTipo = normalizeOpType(op.tipo);
     const opFecha = normalizeOperationDateISO(op.fecha || op.fechaProgramada || fallbackFecha);
     const rawCli = (op.cliente || '').trim();
@@ -3927,7 +3984,7 @@ async function saveAllBatchOperations() {
 
     if (normOpTipo === 'TAREA') {
       db.tasks.unshift({
-        id: 'TSK-' + (Date.now() + index * 10),
+        id: 'TSK-' + opTs,
         fecha: normalizeOperationDateISO(op.fechaProgramada || opFecha),
         tipo: op.subtipoTarea || 'GENERAL',
         cliente: isAnonymousClientName(rawCli) ? '' : rawCli.toUpperCase(),
@@ -3939,8 +3996,9 @@ async function saveAllBatchOperations() {
     } else if (normOpTipo === 'PEDIDO') {
       const matched = findClientByComposite(barbero ? `${barberia} | ${barbero}` : rawCli);
       db.orders.unshift({
-        id: 'ORD-' + (Date.now() + index * 10),
+        id: 'ORD-' + opTs,
         fecha: opFecha,
+        createdAt: opTs,
         cliente: barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : (isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase()),
         zona: resolvedZona,
         ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
@@ -3977,8 +4035,9 @@ async function saveAllBatchOperations() {
         totalSobrante += sobrante;
         if (applied > 0) {
           db.movs.push({
-            id: 'MOV-' + (Date.now() + index * 10),
+            id: 'MOV-' + opTs,
             fecha: opFecha,
+            createdAt: opTs,
             barberia: finalBarberia,
             barbero: finalBarbero,
             zona: resolvedZona,
@@ -3992,8 +4051,9 @@ async function saveAllBatchOperations() {
         }
       } else {
         db.movs.push({
-          id: 'MOV-' + (Date.now() + index * 10),
+          id: 'MOV-' + opTs,
           fecha: opFecha,
+          createdAt: opTs,
           barberia: finalBarberia,
           barbero: finalBarbero,
           zona: resolvedZona,
@@ -4013,8 +4073,9 @@ async function saveAllBatchOperations() {
           totalSobrante += sobrante;
           if (appliedAbono > 0) {
             db.movs.push({
-              id: 'MOV-' + (Date.now() + index * 10 + 1),
+              id: 'MOV-' + (opTs + 1),
               fecha: opFecha,
+              createdAt: opTs + 1,
               barberia: finalBarberia,
               barbero: finalBarbero,
               zona: resolvedZona,
@@ -4109,9 +4170,11 @@ async function saveDetectedOrder() {
   const rawCli = document.getElementById('mov-cliente-search').value.trim() || lastDetectedOrder.cliente || CONSUMIDOR_FINAL_COMPOSITE;
   const matched = findClientByComposite(rawCli);
 
+  const ordTs = Date.now();
   db.orders.unshift({
-    id: 'ORD-' + Date.now(),
+    id: 'ORD-' + ordTs,
     fecha: document.getElementById('mov-fecha').value || todayISO(),
+    createdAt: ordTs,
     cliente: rawCli.toUpperCase(),
     zona: normalizeZoneName(lastDetectedOrder.zona || (matched ? matched.zona : '')),
     ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
@@ -4276,11 +4339,13 @@ async function saveMovement(e) {
     const detalleInput = document.getElementById('mov-detalle').value.trim();
     const obsInput = document.getElementById('mov-obs').value.trim();
 
+    const movTs = Date.now();
     if (tipo === 'PEDIDO') {
       const matched = findClientByComposite(rawCli);
       db.orders.unshift({
-        id: 'ORD-' + Date.now(),
+        id: 'ORD-' + movTs,
         fecha,
+        createdAt: movTs,
         cliente: barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : barberia.toUpperCase(),
         zona: resolvedZona,
         ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
@@ -4316,8 +4381,9 @@ async function saveMovement(e) {
 
       if (appliedAbono > 0) {
         db.movs.push({
-          id: 'MOV-' + Date.now(),
+          id: 'MOV-' + movTs,
           fecha,
+          createdAt: movTs,
           barberia: storedBarberia,
           barbero: storedBarbero,
           zona: resolvedZona,
@@ -4349,8 +4415,9 @@ async function saveMovement(e) {
       }
 
       db.movs.push({
-        id: 'MOV-' + Date.now(),
+        id: 'MOV-' + movTs,
         fecha,
+        createdAt: movTs,
         barberia: storedBarberia,
         barbero: storedBarbero,
         zona: resolvedZona,
@@ -4369,8 +4436,9 @@ async function saveMovement(e) {
 
           if (appliedAbono > 0) {
             db.movs.push({
-              id: 'MOV-' + (Date.now() + 1),
+              id: 'MOV-' + (movTs + 1),
               fecha,
+              createdAt: movTs + 1,
               barberia: storedBarberia,
               barbero: storedBarbero,
               zona: resolvedZona,
@@ -4402,8 +4470,9 @@ async function saveMovement(e) {
 
           if (appliedAbono > 0) {
             db.movs.push({
-              id: 'MOV-' + (Date.now() + 1),
+              id: 'MOV-' + (movTs + 1),
               fecha,
+              createdAt: movTs + 1,
               barberia: storedBarberia,
               barbero: storedBarbero,
               zona: resolvedZona,
@@ -4725,7 +4794,7 @@ function renderMovements() {
 
     return `
       <tr>
-        <td>${escapeAttr(formatDateDMY(m.fecha))}</td>
+        <td class="op-date-cell">${formatOpDateTimeHtml(m.fecha, m.createdAt, m.updatedAt)}</td>
         <td>
           <div class="font-bold">${escapeAttr(m.barberia)}${m.barbero ? ' · ' + escapeAttr(m.barbero) : ''}</div>
           <div class="muted" style="font-size:11.5px;">${m.zona && m.zona !== 'MOSTRADOR / SIN ZONA' && m.zona !== 'SIN ZONA' ? escapeAttr(m.zona) + ' · ' : ''}${escapeAttr(m.detalle || '')}</div>
@@ -4734,8 +4803,8 @@ function renderMovements() {
         <td class="text-right font-bold">${fmtMoney(m.monto)}</td>
         <td class="text-right" style="white-space:nowrap;">
           <div class="action-icon-group">
-            <button class="btn-icon" onclick="openEditOperationModal('${m.id}', ${m.isOrder})" title="Editar">✏️</button>
-            <button class="btn-icon btn-icon-del" onclick="${delAction}" title="Eliminar">🗑</button>
+            <button type="button" class="btn-sm btn-edit-op" onclick="openEditOperationModal('${m.id}', ${m.isOrder})" title="Editar operación">✏️ Editar</button>
+            <button type="button" class="btn-icon btn-icon-del" onclick="${delAction}" title="Eliminar">🗑</button>
           </div>
         </td>
       </tr>
@@ -5129,9 +5198,11 @@ async function saveQuickOrder(e) {
   const matched = findClientByComposite(rawCli);
   const matchedItems = matchInventoryItemsFromLine(detail);
 
+  const qOrdTs = Date.now();
   db.orders.unshift({
-    id: 'ORD-' + Date.now(),
+    id: 'ORD-' + qOrdTs,
     fecha: todayISO(),
+    createdAt: qOrdTs,
     cliente: rawCli.toUpperCase(),
     zona: matched ? normalizeZoneName(matched.zona || '') : '',
     ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
@@ -5585,49 +5656,196 @@ function deleteClient(id) {
   showToast('Cliente eliminado');
 }
 
-/* --- INVENTARIO (CREAR, EDITAR Y ELIMINAR) --- */
-function resetInventoryFilters() {
-  const searchEl = document.getElementById('inv-search');
-  if (searchEl) searchEl.value = '';
-  const lowChk = document.getElementById('filter-low-stock');
-  if (lowChk) lowChk.checked = false;
+/* --- INVENTARIO (TARJETAS MÓVILES, FILTROS RÁPIDOS, SUMAR STOCK, CREAR, EDITAR Y ELIMINAR) --- */
+function setInventoryFilter(filter, btnEl) {
+  activeInvFilter = filter || 'TODOS';
+  document.querySelectorAll('#inv-status-filters .chip').forEach(c => c.classList.remove('active'));
+  if (btnEl) {
+    btnEl.classList.add('active');
+  } else {
+    const matchBtn = document.querySelector(`#inv-status-filters .chip[data-inv-filter="${activeInvFilter}"]`);
+    if (matchBtn) matchBtn.classList.add('active');
+  }
   renderInventory();
 }
 
+function resetInventoryFilters() {
+  const searchEl = document.getElementById('inv-search');
+  if (searchEl) searchEl.value = '';
+  toggleSearchClearBtn('inv-search');
+  setInventoryFilter('TODOS');
+}
+
+function showInvStockFeedback(msg) {
+  const el = document.getElementById('inv-stock-feedback');
+  if (!el) return;
+  el.textContent = msg;
+  el.style.display = 'block';
+  if (invFeedbackTimer) clearTimeout(invFeedbackTimer);
+  invFeedbackTimer = setTimeout(() => {
+    el.style.display = 'none';
+  }, 2600);
+}
+
 function renderInventory() {
-  const q = (document.getElementById('inv-search').value || '').toLowerCase();
-  const onlyLow = document.getElementById('filter-low-stock').checked;
-  const items = db.inv.filter(i => {
-    const matchText = (i.producto || '').toLowerCase().includes(q) || (i.codigo || '').toLowerCase().includes(q);
-    return matchText && (!onlyLow || Number(i.stock) <= 3);
+  const searchEl = document.getElementById('inv-search');
+  const rawQ = (searchEl ? searchEl.value : '').trim();
+  const normQ = stripAccents(rawQ).toUpperCase();
+  toggleSearchClearBtn('inv-search');
+
+  const items = (db.inv || []).filter(i => {
+    const prodNorm = stripAccents(i.producto || '').toUpperCase();
+    const codNorm = stripAccents(i.codigo || '').toUpperCase();
+    const catNorm = stripAccents(i.categoria || '').toUpperCase();
+    const matchText = !normQ || prodNorm.includes(normQ) || codNorm.includes(normQ) || catNorm.includes(normQ);
+    if (!matchText) return false;
+
+    const st = Number(i.stock) || 0;
+    if (activeInvFilter === 'BAJO') return st > 0 && st <= 3;
+    if (activeInvFilter === 'SIN_STOCK') return st <= 0;
+    return true;
   });
-  document.getElementById('inv-body').innerHTML = items.map(i => {
-    const st = Number(i.stock);
-    const stClass = st <= 0 ? 'text-red' : (st <= 3 ? 'text-amber' : 'text-green');
-    return `
-      <tr>
-        <td class="muted">${i.codigo}</td>
-        <td class="font-bold">${i.producto}</td>
-        <td class="text-center font-bold ${stClass}">${st} u.</td>
-        <td class="text-right">${fmtMoney(i.venta)}</td>
-        <td class="text-right" style="white-space:nowrap;">
-          <div class="stock-stepper">
-            <button class="step-btn" onclick="adjustStock('${i.codigo}', -1)" title="Restar 1">-1</button>
-            <button class="step-btn" onclick="adjustStock('${i.codigo}', 1)" title="Sumar 1">+1</button>
-            <button class="btn-icon" onclick="openProductModal('${i.codigo}')" title="Editar artículo">✏️</button>
-            <button class="btn-icon btn-icon-del" onclick="deleteProduct('${i.codigo}')" title="Eliminar artículo">🗑</button>
+
+  const countEl = document.getElementById('inv-filter-count');
+  if (countEl) {
+    countEl.textContent = `${items.length} ${items.length === 1 ? 'producto' : 'productos'}`;
+  }
+
+  const tbody = document.getElementById('inv-body');
+  if (tbody) {
+    tbody.innerHTML = items.length ? items.map(i => {
+      const st = Number(i.stock) || 0;
+      const stClass = st <= 0 ? 'text-red' : (st <= 3 ? 'text-amber' : 'text-green');
+      const badgeCls = st <= 0 ? 'inv-badge-zero' : (st <= 3 ? 'inv-badge-low' : 'inv-badge-ok');
+      const stLabel = st <= 0 ? 'Agotado (0)' : `${st} u.`;
+      const safeCode = escapeAttr(i.codigo);
+      return `
+        <tr>
+          <td class="muted">${safeCode}</td>
+          <td class="font-bold">${escapeAttr(i.producto)}</td>
+          <td class="text-center">
+            <button type="button" class="inv-stock-badge inv-stock-badge-sm ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para sumar stock">${stLabel}</button>
+          </td>
+          <td class="text-right ${stClass === 'text-red' ? 'font-bold' : ''}">${fmtMoney(i.venta)}</td>
+          <td class="text-right" style="white-space:nowrap;">
+            <div class="stock-stepper">
+              <button type="button" class="step-btn" onclick="adjustStock('${safeCode}', -1)" title="Restar 1">-1</button>
+              <button type="button" class="step-btn" onclick="adjustStock('${safeCode}', 1)" title="Sumar 1">+1</button>
+              <button type="button" class="btn-sm btn-pay" onclick="openQuickAddStockModal('${safeCode}')" title="Ingresar cantidad exacta a sumar">+ Sumar</button>
+              <button type="button" class="btn-icon" onclick="openProductModal('${safeCode}')" title="Editar artículo">✏️</button>
+              <button type="button" class="btn-icon btn-icon-del" onclick="deleteProduct('${safeCode}')" title="Eliminar artículo">🗑</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('') : `<tr><td colspan="5" class="text-center muted" style="padding:24px;">No hay productos que coincidan con este filtro.</td></tr>`;
+  }
+
+  const cardsEl = document.getElementById('inv-cards-list');
+  if (cardsEl) {
+    cardsEl.innerHTML = items.length ? items.map(i => {
+      const st = Number(i.stock) || 0;
+      const badgeCls = st <= 0 ? 'inv-badge-zero' : (st <= 3 ? 'inv-badge-low' : 'inv-badge-ok');
+      const stLabel = st <= 0 ? 'Agotado · 0' : (st <= 3 ? `Bajo · ${st} u.` : `Stock · ${st} u.`);
+      const safeCode = escapeAttr(i.codigo);
+      const metaSub = i.categoria ? `${escapeAttr(i.categoria)} · ${safeCode}` : safeCode;
+
+      return `
+        <div class="inv-card">
+          <div class="inv-card-top">
+            <div class="inv-card-title">${escapeAttr(i.producto)}</div>
+            <button type="button" class="inv-stock-badge ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para sumar stock">${stLabel}</button>
           </div>
-        </td>
-      </tr>
-    `;
-  }).join('');
+          <div class="inv-card-bottom">
+            <div class="inv-card-meta">
+              <div class="inv-card-price">${fmtMoney(i.venta)}</div>
+              <div class="inv-card-sub">${metaSub}</div>
+            </div>
+            <div class="inv-card-actions">
+              <button type="button" class="inv-touch-btn inv-touch-step" onclick="adjustStock('${safeCode}', -1)" aria-label="Restar 1" title="Restar 1">−</button>
+              <button type="button" class="inv-touch-btn inv-touch-step" onclick="adjustStock('${safeCode}', 1)" aria-label="Sumar 1" title="Sumar 1">+</button>
+              <button type="button" class="inv-touch-btn inv-touch-add" onclick="openQuickAddStockModal('${safeCode}')" title="Sumar mercadería">+ Sumar</button>
+              <button type="button" class="inv-touch-btn inv-touch-icon" onclick="openProductModal('${safeCode}')" aria-label="Editar producto" title="Editar artículo">✏️</button>
+              <button type="button" class="inv-touch-btn inv-touch-icon inv-touch-del" onclick="deleteProduct('${safeCode}')" aria-label="Eliminar producto" title="Eliminar artículo">🗑</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join('') : `<div class="inv-empty-card muted">No hay productos que coincidan con este filtro.</div>`;
+  }
 }
 
 function adjustStock(codigo, delta) {
   const item = db.inv.find(x => x.codigo === codigo);
   if (!item) return;
-  item.stock = Number(item.stock) + delta;
+  const current = Number(item.stock) || 0;
+  item.stock = (current >= 0 && delta < 0) ? Math.max(0, current + delta) : (current + delta);
   persistData();
+  showInvStockFeedback(`✅ Stock actualizado (${item.producto}: ${item.stock} u.)`);
+  showToast('✅ Stock actualizado');
+}
+
+function openQuickAddStockModal(codigo) {
+  const prod = db.inv.find(x => x.codigo === codigo);
+  if (!prod) return;
+  document.getElementById('quick-add-stock-code').value = prod.codigo;
+  document.getElementById('quick-add-prod-name').textContent = prod.producto;
+  const curStock = Number(prod.stock) || 0;
+  document.getElementById('quick-add-prod-current').textContent = `Stock actual: ${curStock} u. · ${prod.codigo}`;
+  const qtyEl = document.getElementById('quick-add-qty');
+  if (qtyEl) {
+    qtyEl.value = '';
+  }
+  updateQuickAddStockPreview();
+  document.getElementById('quick-add-stock-modal').style.display = 'flex';
+  setTimeout(() => { if (qtyEl) qtyEl.focus(); }, 60);
+}
+
+function setQuickAddStockPreset(val) {
+  const qtyEl = document.getElementById('quick-add-qty');
+  if (!qtyEl) return;
+  qtyEl.value = String(val);
+  updateQuickAddStockPreview();
+}
+
+function updateQuickAddStockPreview() {
+  const code = document.getElementById('quick-add-stock-code')?.value;
+  const prod = db.inv.find(x => x.codigo === code);
+  const qty = Math.max(0, Number(document.getElementById('quick-add-qty')?.value) || 0);
+  const prevEl = document.getElementById('quick-add-preview');
+  if (!prevEl) return;
+  if (!prod || qty <= 0) {
+    prevEl.style.display = 'none';
+    return;
+  }
+  const cur = Number(prod.stock) || 0;
+  prevEl.innerHTML = `Nuevo stock: <strong>${cur}</strong> + <strong>${qty}</strong> = <strong class="text-green">${cur + qty} u.</strong>`;
+  prevEl.style.display = 'block';
+}
+
+function saveQuickAddStock(e) {
+  e.preventDefault();
+  const code = document.getElementById('quick-add-stock-code').value;
+  const qty = Math.max(0, Math.round(Number(document.getElementById('quick-add-qty').value) || 0));
+  if (qty <= 0) {
+    showToast('Ingresá una cantidad mayor a 0');
+    return;
+  }
+  const prod = db.inv.find(x => x.codigo === code);
+  if (!prod) return;
+
+  prod.stock = (Number(prod.stock) || 0) + qty;
+  closeModal('quick-add-stock-modal');
+  persistData();
+  showInvStockFeedback(`✅ Stock actualizado: +${qty} u. en ${prod.producto} (Total: ${prod.stock} u.)`);
+  showToast(`✅ Stock actualizado (+${qty} u.)`);
+}
+
+function resetQuickAddStockForm() {
+  const form = document.getElementById('quick-add-stock-form');
+  if (form) form.reset();
+  const prevEl = document.getElementById('quick-add-preview');
+  if (prevEl) prevEl.style.display = 'none';
 }
 
 function resetProductModalForm() {
@@ -5673,6 +5891,7 @@ function saveProduct(e) {
       prod.stock = stock;
       prod.venta = venta;
     }
+    showInvStockFeedback(`✅ Stock actualizado (${nombre}: ${stock} u.)`);
     showToast('✅ Artículo actualizado');
   } else {
     db.inv.unshift({
@@ -5682,6 +5901,7 @@ function saveProduct(e) {
       costo: 0,
       venta
     });
+    showInvStockFeedback(`✅ Producto agregado al stock (${nombre}: ${stock} u.)`);
     showToast('✅ Producto agregado al stock');
   }
 
@@ -5707,6 +5927,8 @@ function closeModal(id) {
     resetDeudaBaseModalForm();
   } else if (id === 'product-modal') {
     resetProductModalForm();
+  } else if (id === 'quick-add-stock-modal') {
+    resetQuickAddStockForm();
   } else if (id === 'task-modal') {
     resetEditTaskForm();
   } else if (id === 'edit-op-modal') {
