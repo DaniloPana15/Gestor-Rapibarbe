@@ -1198,6 +1198,25 @@ input:focus, select:focus, textarea:focus {
   }
 }
 
+@media (max-width: 460px) {
+  .mobile-bottom-dock {
+    max-width: calc(100vw - 14px);
+    gap: 8px;
+  }
+  .dock-pill {
+    gap: 2px;
+    padding: 6px 8px;
+  }
+  .dock-btn {
+    width: 39px;
+    height: 39px;
+  }
+  .dock-fab {
+    width: 52px;
+    height: 52px;
+  }
+}
+
 @media (max-width: 600px) {
   .panel-box { padding: 16px 12px; border-radius: 20px; }
   .data-table th, .data-table td { padding: 11px 8px; }
