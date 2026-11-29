@@ -743,7 +743,6 @@ function renderKPIs() {
 
   const pendingOrdersCount = (db.orders || []).filter(o => (o.estado || 'PENDIENTE') !== 'ENTREGADO').length;
   const pendingTasksCount = (db.tasks || []).filter(t => !t.done).length;
-  const overdueCollectionsCount = getOverdueCollectionsCount();
 
   document.getElementById('kpi-deuda').textContent = fmtMoney(totalDeuda);
   document.getElementById('kpi-deudores-count').textContent = `${deudoresCount} ${deudoresCount === 1 ? 'activo' : 'activos'}`;
@@ -752,16 +751,11 @@ function renderKPIs() {
   document.getElementById('kpi-ventas-split').textContent = `Contado: ${fmtMoney(ventasContado)} · Crédito: ${fmtMoney(ventasCredito)}`;
   document.getElementById('kpi-stock-bajo').textContent = db.inv.filter(i => Number(i.stock) <= 3).length;
 
-  updateRedBadge('badge-dashboard', overdueCollectionsCount);
-  updateRedBadge('dock-badge-dashboard', overdueCollectionsCount);
-
   updateRedBadge('badge-agenda', pendingTasksCount);
   updateRedBadge('dock-badge-agenda', pendingTasksCount);
-  updateRedBadge('qa-badge-agenda', pendingTasksCount);
 
   updateRedBadge('badge-pedidos', pendingOrdersCount);
   updateRedBadge('dock-badge-pedidos', pendingOrdersCount);
-  updateRedBadge('qa-badge-pedidos', pendingOrdersCount);
 }
 
 function setRouteFilter(route, btn) {
@@ -825,7 +819,7 @@ function renderDashboard() {
         <td><div class="font-bold">${escapeAttr(c.barberia)}</div><div class="muted">${escapeAttr(c.barbero)}</div></td>
         <td><div>${escapeAttr(c.zona || '-')}</div><div class="muted" style="font-size:11px;">${escapeAttr(c.ruta || 'A DEFINIR')}</div></td>
         <td class="text-right font-bold text-amber">${fmtMoney(c.saldoActual)}</td>
-        <td class="text-right" style="white-space:nowrap;">
+        <td class="text-right dash-actions-cell">
           ${waBtn}
           <button class="btn-sm btn-pay" onclick="quickPayment('${c.barberia.replace(/'/g, "\\'")}', '${c.barbero.replace(/'/g, "\\'")}', ${c.saldoActual})">+ Cobrar</button>
         </td>
