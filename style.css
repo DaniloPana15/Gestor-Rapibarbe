@@ -3083,4 +3083,105 @@ input:focus, select:focus, textarea:focus {
   }
 }
 
+/* EDICIÓN RÁPIDA DE PRECIO EN LÍNEA & MOVIMIENTO DE STOCK */
+.inv-inline-price-btn {
+  background: transparent;
+  border: 1px dashed transparent;
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 700;
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.inv-inline-price-btn:hover {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #bfdbfe;
+}
+
+.inv-card-price .inv-inline-price-btn {
+  padding: 2px 6px;
+  margin-left: -6px;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.inv-inline-price-input {
+  width: 105px !important;
+  max-width: 100%;
+  padding: 5px 8px !important;
+  font-size: 13.5px !important;
+  font-weight: 800 !important;
+  text-align: right;
+  border-radius: 8px !important;
+  border: 1.5px solid #60a5fa !important;
+  background: rgba(15, 23, 42, 0.95) !important;
+  color: #fff !important;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+}
+
+.inv-card-price .inv-inline-price-input {
+  text-align: left;
+  width: 120px !important;
+}
+
+.quick-stock-mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.quick-mode-btn {
+  min-height: 42px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.quick-mode-btn.active[data-mode="ADD"] {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(16, 185, 129, 0.65);
+  color: #6ee7b7;
+}
+
+.quick-mode-btn.active[data-mode="SUB"] {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.65);
+  color: #fecaca;
+}
+
+.quick-clear-chip {
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  border-color: rgba(148, 163, 184, 0.3);
+}
+
+.quick-clear-chip:hover {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+}
+
+.prod-modal-delete-btn {
+  margin-top: 2px;
+  font-size: 12.5px;
+  padding: 9px 12px;
+  opacity: 0.9;
+}
+
+
 

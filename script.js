@@ -5904,16 +5904,17 @@ function renderInventory() {
             </div>
           </td>
           <td class="text-center">
-            <button type="button" class="inv-stock-badge inv-stock-badge-sm ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para sumar stock">${stLabel}</button>
+            <button type="button" class="inv-stock-badge inv-stock-badge-sm ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para movimiento de stock">${stLabel}</button>
           </td>
-          <td class="text-right ${stClass === 'text-red' ? 'font-bold' : ''}">${fmtMoney(i.venta)}</td>
+          <td class="text-right ${stClass === 'text-red' ? 'font-bold' : ''}">
+            <button type="button" class="inv-inline-price-btn" onclick="startInlinePriceEdit(this, '${safeCode}')" title="Clic para editar precio rápido">${fmtMoney(i.venta)}</button>
+          </td>
           <td class="text-right" style="white-space:nowrap;">
             <div class="stock-stepper">
               <button type="button" class="step-btn" onclick="adjustStock('${safeCode}', -1)" title="Restar 1">-1</button>
               <button type="button" class="step-btn" onclick="adjustStock('${safeCode}', 1)" title="Sumar 1">+1</button>
-              <button type="button" class="btn-sm btn-pay" onclick="openQuickAddStockModal('${safeCode}')" title="Ingresar cantidad exacta a sumar">+ Sumar</button>
+              <button type="button" class="btn-sm btn-pay" onclick="openQuickAddStockModal('${safeCode}')" title="Ingresar o descontar stock">± Stock</button>
               <button type="button" class="btn-icon" onclick="openProductModal('${safeCode}')" title="Editar artículo">✏️</button>
-              <button type="button" class="btn-icon btn-icon-del" onclick="deleteProduct('${safeCode}')" title="Eliminar artículo">🗑</button>
             </div>
           </td>
         </tr>
@@ -5938,25 +5939,77 @@ function renderInventory() {
               ${thumbHtml}
               <div class="inv-card-title">${escapeAttr(i.producto)}</div>
             </div>
-            <button type="button" class="inv-stock-badge ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para sumar stock">${stLabel}</button>
+            <button type="button" class="inv-stock-badge ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para movimiento de stock">${stLabel}</button>
           </div>
           <div class="inv-card-bottom">
             <div class="inv-card-meta">
-              <div class="inv-card-price">${fmtMoney(i.venta)}</div>
+              <div class="inv-card-price">
+                <button type="button" class="inv-inline-price-btn" onclick="startInlinePriceEdit(this, '${safeCode}')" title="Tocar para editar precio">${fmtMoney(i.venta)}</button>
+              </div>
               <div class="inv-card-sub">${metaSub}</div>
             </div>
             <div class="inv-card-actions">
               <button type="button" class="inv-touch-btn inv-touch-step" onclick="adjustStock('${safeCode}', -1)" aria-label="Restar 1" title="Restar 1">−</button>
               <button type="button" class="inv-touch-btn inv-touch-step" onclick="adjustStock('${safeCode}', 1)" aria-label="Sumar 1" title="Sumar 1">+</button>
-              <button type="button" class="inv-touch-btn inv-touch-add" onclick="openQuickAddStockModal('${safeCode}')" title="Sumar mercadería">+ Sumar</button>
+              <button type="button" class="inv-touch-btn inv-touch-add" onclick="openQuickAddStockModal('${safeCode}')" title="Movimiento de stock">± Stock</button>
               <button type="button" class="inv-touch-btn inv-touch-icon" onclick="openProductModal('${safeCode}')" aria-label="Editar producto" title="Editar artículo">✏️</button>
-              <button type="button" class="inv-touch-btn inv-touch-icon inv-touch-del" onclick="deleteProduct('${safeCode}')" aria-label="Eliminar producto" title="Eliminar artículo">🗑</button>
             </div>
           </div>
         </div>
       `;
     }).join('') : `<div class="inv-empty-card muted">No hay productos que coincidan con este filtro.</div>`;
   }
+}
+
+function startInlinePriceEdit(triggerEl, codigo) {
+  const prod = (db.inv || []).find(x => x.codigo === codigo);
+  if (!prod || !triggerEl || !triggerEl.parentElement) return;
+
+  const container = triggerEl.parentElement;
+  if (container.querySelector('.inv-inline-price-input')) return;
+
+  const currentVal = Math.max(0, Math.round(Number(prod.venta) || 0));
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.min = '0';
+  input.step = 'any';
+  input.inputMode = 'decimal';
+  input.className = 'inv-inline-price-input';
+  input.value = String(currentVal);
+  input.setAttribute('aria-label', `Precio de ${prod.producto}`);
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    if (save) {
+      const nextVal = Math.max(0, Math.round(Number(input.value) || 0));
+      if (nextVal !== currentVal) {
+        prod.venta = nextVal;
+        await persistData();
+        showInvStockFeedback(`✅ Precio actualizado (${prod.producto}: ${fmtMoney(nextVal)})`);
+        showToast(`✅ ${prod.producto}: ${fmtMoney(nextVal)}`);
+        return;
+      }
+    }
+    renderInventory();
+  };
+
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener('blur', () => finish(true));
+
+  container.innerHTML = '';
+  container.appendChild(input);
+  input.focus();
+  input.select();
 }
 
 /* --- CARGA RÁPIDA / LOTE INTELIGENTE DE STOCK --- */
@@ -7144,39 +7197,78 @@ function openQuickAddStockModal(codigo) {
   const curStock = Number(prod.stock) || 0;
   document.getElementById('quick-add-prod-current').textContent = `Stock actual: ${curStock} u. · ${prod.codigo}`;
   const qtyEl = document.getElementById('quick-add-qty');
-  if (qtyEl) {
-    qtyEl.value = '';
+  if (qtyEl) qtyEl.value = '0';
+  setQuickStockMode('ADD');
+  document.getElementById('quick-add-stock-modal').style.display = 'flex';
+  setTimeout(() => {
+    if (qtyEl) {
+      qtyEl.focus();
+      qtyEl.select();
+    }
+  }, 60);
+}
+
+function setQuickStockMode(mode) {
+  const cleanMode = mode === 'SUB' ? 'SUB' : 'ADD';
+  const modeEl = document.getElementById('quick-stock-mode');
+  if (modeEl) modeEl.value = cleanMode;
+  document.querySelectorAll('.quick-mode-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-mode') === cleanMode);
+  });
+  const labelEl = document.getElementById('quick-add-qty-label');
+  if (labelEl) {
+    labelEl.textContent = cleanMode === 'SUB' ? 'Cantidad a descontar / merma *' : 'Cantidad a ingresar *';
+  }
+  const btnEl = document.getElementById('quick-stock-submit-btn');
+  if (btnEl) {
+    btnEl.textContent = cleanMode === 'SUB' ? 'Confirmar Descuento' : 'Confirmar Ingreso';
   }
   updateQuickAddStockPreview();
-  document.getElementById('quick-add-stock-modal').style.display = 'flex';
-  setTimeout(() => { if (qtyEl) qtyEl.focus(); }, 60);
+}
+
+function addQuickStockAmount(delta) {
+  const qtyEl = document.getElementById('quick-add-qty');
+  if (!qtyEl) return;
+  const current = Math.max(0, Math.round(Number(qtyEl.value) || 0));
+  qtyEl.value = String(current + delta);
+  updateQuickAddStockPreview();
+}
+
+function clearQuickStockAmount() {
+  const qtyEl = document.getElementById('quick-add-qty');
+  if (!qtyEl) return;
+  qtyEl.value = '0';
+  updateQuickAddStockPreview();
+  qtyEl.focus();
+  qtyEl.select();
 }
 
 function setQuickAddStockPreset(val) {
-  const qtyEl = document.getElementById('quick-add-qty');
-  if (!qtyEl) return;
-  qtyEl.value = String(val);
-  updateQuickAddStockPreview();
+  addQuickStockAmount(val);
 }
 
 function updateQuickAddStockPreview() {
   const code = document.getElementById('quick-add-stock-code')?.value;
   const prod = db.inv.find(x => x.codigo === code);
-  const qty = Math.max(0, Number(document.getElementById('quick-add-qty')?.value) || 0);
+  const mode = document.getElementById('quick-stock-mode')?.value === 'SUB' ? 'SUB' : 'ADD';
+  const qty = Math.max(0, Math.round(Number(document.getElementById('quick-add-qty')?.value) || 0));
   const prevEl = document.getElementById('quick-add-preview');
   if (!prevEl) return;
-  if (!prod || qty <= 0) {
+  if (!prod) {
     prevEl.style.display = 'none';
     return;
   }
   const cur = Number(prod.stock) || 0;
-  prevEl.innerHTML = `Nuevo stock: <strong>${cur}</strong> + <strong>${qty}</strong> = <strong class="text-green">${cur + qty} u.</strong>`;
+  const next = mode === 'SUB' ? Math.max(0, cur - qty) : cur + qty;
+  const nextCls = next <= 0 ? 'text-red' : (mode === 'SUB' ? 'text-amber' : 'text-green');
+  prevEl.innerHTML = `Stock actual: <strong>${cur} u.</strong> → Nuevo stock: <strong class="${nextCls}">${next} u.</strong>`;
   prevEl.style.display = 'block';
 }
 
 function saveQuickAddStock(e) {
   e.preventDefault();
   const code = document.getElementById('quick-add-stock-code').value;
+  const mode = document.getElementById('quick-stock-mode')?.value === 'SUB' ? 'SUB' : 'ADD';
   const qty = Math.max(0, Math.round(Number(document.getElementById('quick-add-qty').value) || 0));
   if (qty <= 0) {
     showToast('Ingresá una cantidad mayor a 0');
@@ -7185,16 +7277,20 @@ function saveQuickAddStock(e) {
   const prod = db.inv.find(x => x.codigo === code);
   if (!prod) return;
 
-  prod.stock = (Number(prod.stock) || 0) + qty;
+  const cur = Number(prod.stock) || 0;
+  prod.stock = mode === 'SUB' ? Math.max(0, cur - qty) : (cur + qty);
+  const actionSign = mode === 'SUB' ? `-${qty}` : `+${qty}`;
   closeModal('quick-add-stock-modal');
   persistData();
-  showInvStockFeedback(`✅ Stock actualizado: +${qty} u. en ${prod.producto} (Total: ${prod.stock} u.)`);
-  showToast(`✅ Stock actualizado (+${qty} u.)`);
+  showInvStockFeedback(`✅ Stock actualizado: ${actionSign} u. en ${prod.producto} (Total: ${prod.stock} u.)`);
+  showToast(`✅ Stock actualizado (${actionSign} u.)`);
 }
 
 function resetQuickAddStockForm() {
   const form = document.getElementById('quick-add-stock-form');
   if (form) form.reset();
+  if (document.getElementById('quick-add-qty')) document.getElementById('quick-add-qty').value = '0';
+  if (document.getElementById('quick-stock-mode')) document.getElementById('quick-stock-mode').value = 'ADD';
   const prevEl = document.getElementById('quick-add-preview');
   if (prevEl) prevEl.style.display = 'none';
 }
@@ -7206,14 +7302,18 @@ function resetProductModalForm() {
   if (document.getElementById('prod-codigo')) document.getElementById('prod-codigo').value = '';
   if (document.getElementById('prod-nombre')) document.getElementById('prod-nombre').value = '';
   if (document.getElementById('prod-stock')) document.getElementById('prod-stock').value = 0;
+  if (document.getElementById('prod-costo')) document.getElementById('prod-costo').value = 0;
   if (document.getElementById('prod-venta')) document.getElementById('prod-venta').value = 0;
   if (document.getElementById('prod-foto-input')) document.getElementById('prod-foto-input').value = '';
+  const delBtn = document.getElementById('prod-delete-btn');
+  if (delBtn) delBtn.style.display = 'none';
   currentProductModalFoto = '';
   renderProductModalPhotoPreview();
 }
 
 function openProductModal(codigo = null) {
   document.getElementById('product-modal').style.display = 'flex';
+  const delBtn = document.getElementById('prod-delete-btn');
   if (codigo) {
     const prod = db.inv.find(x => x.codigo === codigo);
     if (!prod) return;
@@ -7222,12 +7322,15 @@ function openProductModal(codigo = null) {
     document.getElementById('prod-codigo').value = prod.codigo;
     document.getElementById('prod-nombre').value = prod.producto;
     document.getElementById('prod-stock').value = Number(prod.stock) || 0;
+    if (document.getElementById('prod-costo')) document.getElementById('prod-costo').value = Number(prod.costo) || 0;
     document.getElementById('prod-venta').value = Number(prod.venta) || 0;
+    if (delBtn) delBtn.style.display = 'block';
     currentProductModalFoto = prod.foto || '';
     renderProductModalPhotoPreview();
   } else {
     document.getElementById('product-modal-title').textContent = 'Nuevo Artículo de Stock';
     resetProductModalForm();
+    if (delBtn) delBtn.style.display = 'none';
   }
 }
 
@@ -7237,7 +7340,8 @@ function saveProduct(e) {
   const customCode = document.getElementById('prod-codigo').value.trim().toUpperCase();
   const nombre = document.getElementById('prod-nombre').value.trim().toUpperCase();
   const stock = Number(document.getElementById('prod-stock').value) || 0;
-  const venta = Number(document.getElementById('prod-venta').value) || 0;
+  const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
+  const venta = Math.max(0, Number(document.getElementById('prod-venta').value) || 0);
 
   if (originalCode) {
     const prod = db.inv.find(x => x.codigo === originalCode);
@@ -7245,6 +7349,7 @@ function saveProduct(e) {
       prod.codigo = customCode || originalCode;
       prod.producto = nombre;
       prod.stock = stock;
+      prod.costo = costo;
       prod.venta = venta;
       if (currentProductModalFoto) prod.foto = currentProductModalFoto;
       else delete prod.foto;
@@ -7257,7 +7362,7 @@ function saveProduct(e) {
       codigo: newCode,
       producto: nombre,
       stock,
-      costo: 0,
+      costo,
       venta
     };
     if (currentProductModalFoto) newProd.foto = currentProductModalFoto;
@@ -7273,11 +7378,21 @@ function saveProduct(e) {
 
 function deleteProduct(codigo) {
   const prod = db.inv.find(x => x.codigo === codigo);
-  if (!prod) return;
-  if (!confirm(`¿Eliminar "${prod.producto}" (${prod.codigo}) del inventario?`)) return;
+  if (!prod) return false;
+  if (!confirm(`¿Eliminar "${prod.producto}" (${prod.codigo}) del inventario?`)) return false;
   db.inv = db.inv.filter(x => x.codigo !== codigo);
   persistData();
+  showInvStockFeedback(`🗑️ Artículo eliminado (${prod.producto})`);
   showToast('Artículo eliminado del inventario');
+  return true;
+}
+
+function deleteProductFromModal() {
+  const originalCode = document.getElementById('edit-prod-original-code')?.value;
+  if (!originalCode) return;
+  if (deleteProduct(originalCode)) {
+    closeModal('product-modal');
+  }
 }
 
 function closeModal(id) {
