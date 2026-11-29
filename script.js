@@ -18,6 +18,11 @@ let activeTaskFilter = 'PENDIENTES';
 let activeReportZone = 'TODAS';
 let activeInvFilter = 'TODOS';
 let invFeedbackTimer = null;
+let currentProductModalFoto = '';
+let invQuickSingleDraft = null;
+let invPendingBatchOps = [];
+let invBatchUidSeq = 1;
+let invVoiceCollapsed = false;
 let returnNewClientToSaleForm = false;
 let currentCart = [];
 let editOpCart = [];
@@ -183,6 +188,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   toggleProductPicker();
   setupAudioDropzone();
+  setupInvAudioDropzone();
   renderCloudStatusPanel();
 
   if (sessionStorage.getItem('rapibarbe_unlocked') === '1') {
@@ -1331,13 +1337,12 @@ function autoFillTaskTitle() {
   }
 }
 
-function compressTaskImage(file) {
+function compressImageFile(file, maxSide = 900, quality = 0.72) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
-        const maxSide = 900;
         let { width, height } = img;
         if (width > maxSide || height > maxSide) {
           if (width >= height) {
@@ -1353,7 +1358,7 @@ function compressTaskImage(file) {
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.72));
+        resolve(canvas.toDataURL('image/jpeg', quality));
       };
       img.onerror = reject;
       img.src = reader.result;
@@ -1361,6 +1366,14 @@ function compressTaskImage(file) {
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
+}
+
+function compressTaskImage(file) {
+  return compressImageFile(file, 900, 0.72);
+}
+
+function compressProductImage(file) {
+  return compressImageFile(file, 500, 0.70);
 }
 
 async function handleTaskImagesSelect(event, mode) {
@@ -5656,7 +5669,165 @@ function deleteClient(id) {
   showToast('Cliente eliminado');
 }
 
-/* --- INVENTARIO (TARJETAS MÓVILES, FILTROS RÁPIDOS, SUMAR STOCK, CREAR, EDITAR Y ELIMINAR) --- */
+/* --- INVENTARIO (FOTOS, CARGA RÁPIDA/LOTE IA, IMPORTADOR ANTI-DUPLICADOS, TARJETAS MÓVILES) --- */
+function normalizeProductName(str) {
+  return stripAccents(String(str || ''))
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase();
+}
+
+function getNextProductCode(list = db.inv) {
+  let maxNum = 0;
+  const used = new Set();
+  (list || []).forEach(p => {
+    const code = String(p.codigo || '').trim().toUpperCase();
+    if (code) used.add(code);
+    const m = code.match(/^ART-(\d+)$/i);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  });
+  let nextNum = Math.max(maxNum + 1, (list || []).length + 1);
+  let candidate = 'ART-' + String(nextNum).padStart(3, '0');
+  while (used.has(candidate)) {
+    nextNum++;
+    candidate = 'ART-' + String(nextNum).padStart(3, '0');
+  }
+  return candidate;
+}
+
+function findExactInventoryMatch(name, codigo = '') {
+  const cleanCode = String(codigo || '').trim().toUpperCase();
+  const normName = normalizeProductName(name);
+  if (cleanCode) {
+    const byCode = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === cleanCode);
+    if (byCode) return byCode;
+  }
+  if (normName) {
+    const byName = (db.inv || []).find(p => normalizeProductName(p.producto) === normName);
+    if (byName) return byName;
+  }
+  return null;
+}
+
+function findBestInventoryMatch(queryOrCode) {
+  const raw = String(queryOrCode || '').trim();
+  if (!raw) return null;
+
+  const codeMatch = raw.match(/\b(ART-\d+)\b/i);
+  if (codeMatch) {
+    const byCode = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === codeMatch[1].toUpperCase());
+    if (byCode) return byCode;
+  }
+
+  const exact = findExactInventoryMatch(raw, raw);
+  if (exact) return exact;
+
+  const normQ = normalizeProductName(raw);
+  if (!normQ || normQ.length < 2) return null;
+
+  const words = normQ.split(/\s+/).filter(w => w.length >= 2);
+  let best = null;
+  let bestScore = 0;
+
+  (db.inv || []).forEach(p => {
+    const invNorm = normalizeProductName(p.producto);
+    if (!invNorm) return;
+    let score = 0;
+    if (invNorm === normQ) score = 1000;
+    else if (invNorm.includes(normQ)) score = 600 + normQ.length;
+    else if (normQ.includes(invNorm) && invNorm.length >= 4) score = 500 + invNorm.length;
+    else if (words.length) {
+      let matchedWords = 0;
+      words.forEach(w => {
+        if (invNorm.includes(w)) matchedWords++;
+        else if (w.endsWith('ES') && w.length > 4 && invNorm.includes(w.slice(0, -2))) matchedWords++;
+        else if (w.endsWith('S') && w.length > 3 && invNorm.includes(w.slice(0, -1))) matchedWords++;
+      });
+      if (matchedWords > 0) {
+        const ratio = matchedWords / words.length;
+        if (matchedWords === words.length) score = 400 + matchedWords * 20;
+        else if (ratio >= 0.6) score = 200 + matchedWords * 20;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = p;
+    }
+  });
+
+  return bestScore >= 200 ? best : null;
+}
+
+function renderInvThumbHtml(item) {
+  const safeCode = escapeAttr(item.codigo);
+  if (item.foto) {
+    return `
+      <button type="button" class="inv-thumb-btn" onclick="openProductLightbox('${safeCode}')" title="Tocar para ampliar foto" aria-label="Ver foto de ${escapeAttr(item.producto)}">
+        <img src="${item.foto}" class="inv-thumb" alt="${escapeAttr(item.producto)}" />
+      </button>
+    `;
+  }
+  return `
+    <div class="inv-thumb-placeholder" aria-hidden="true" title="Sin foto">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+    </div>
+  `;
+}
+
+function openProductLightbox(codigo) {
+  const prod = (db.inv || []).find(x => x.codigo === codigo);
+  if (prod && prod.foto) {
+    openLightbox(prod.foto);
+  }
+}
+
+function openCurrentProductModalLightbox() {
+  if (currentProductModalFoto) {
+    openLightbox(currentProductModalFoto);
+  }
+}
+
+function renderProductModalPhotoPreview() {
+  const wrap = document.getElementById('prod-foto-preview-wrap');
+  const img = document.getElementById('prod-foto-preview-img');
+  const lbl = document.getElementById('prod-foto-btn-label');
+  if (!wrap || !img) return;
+  if (currentProductModalFoto) {
+    img.src = currentProductModalFoto;
+    wrap.style.display = 'inline-flex';
+    if (lbl) lbl.textContent = 'Cambiar foto';
+  } else {
+    img.src = '';
+    wrap.style.display = 'none';
+    if (lbl) lbl.textContent = 'Subir foto';
+  }
+}
+
+async function handleProductImageSelect(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  try {
+    currentProductModalFoto = await compressProductImage(file);
+    renderProductModalPhotoPreview();
+    showToast('📷 Foto comprimida y lista');
+  } catch (err) {
+    console.error('Error procesando imagen de producto:', err);
+    showToast('No se pudo procesar la imagen');
+  } finally {
+    event.target.value = '';
+  }
+}
+
+function removeProductModalPhoto() {
+  currentProductModalFoto = '';
+  const input = document.getElementById('prod-foto-input');
+  if (input) input.value = '';
+  renderProductModalPhotoPreview();
+}
+
 function setInventoryFilter(filter, btnEl) {
   activeInvFilter = filter || 'TODOS';
   document.querySelectorAll('#inv-status-filters .chip').forEach(c => c.classList.remove('active'));
@@ -5684,7 +5855,7 @@ function showInvStockFeedback(msg) {
   if (invFeedbackTimer) clearTimeout(invFeedbackTimer);
   invFeedbackTimer = setTimeout(() => {
     el.style.display = 'none';
-  }, 2600);
+  }, 3200);
 }
 
 function renderInventory() {
@@ -5719,10 +5890,19 @@ function renderInventory() {
       const badgeCls = st <= 0 ? 'inv-badge-zero' : (st <= 3 ? 'inv-badge-low' : 'inv-badge-ok');
       const stLabel = st <= 0 ? 'Agotado (0)' : `${st} u.`;
       const safeCode = escapeAttr(i.codigo);
+      const thumbHtml = renderInvThumbHtml(i);
       return `
         <tr>
           <td class="muted">${safeCode}</td>
-          <td class="font-bold">${escapeAttr(i.producto)}</td>
+          <td>
+            <div class="inv-prod-cell">
+              ${thumbHtml}
+              <div style="min-width:0;">
+                <div class="font-bold">${escapeAttr(i.producto)}</div>
+                ${i.categoria ? `<div class="muted" style="font-size:11px;">${escapeAttr(i.categoria)}</div>` : ''}
+              </div>
+            </div>
+          </td>
           <td class="text-center">
             <button type="button" class="inv-stock-badge inv-stock-badge-sm ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para sumar stock">${stLabel}</button>
           </td>
@@ -5749,11 +5929,15 @@ function renderInventory() {
       const stLabel = st <= 0 ? 'Agotado · 0' : (st <= 3 ? `Bajo · ${st} u.` : `Stock · ${st} u.`);
       const safeCode = escapeAttr(i.codigo);
       const metaSub = i.categoria ? `${escapeAttr(i.categoria)} · ${safeCode}` : safeCode;
+      const thumbHtml = renderInvThumbHtml(i);
 
       return `
         <div class="inv-card">
           <div class="inv-card-top">
-            <div class="inv-card-title">${escapeAttr(i.producto)}</div>
+            <div class="inv-card-title-wrap">
+              ${thumbHtml}
+              <div class="inv-card-title">${escapeAttr(i.producto)}</div>
+            </div>
             <button type="button" class="inv-stock-badge ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para sumar stock">${stLabel}</button>
           </div>
           <div class="inv-card-bottom">
@@ -5773,6 +5957,1173 @@ function renderInventory() {
       `;
     }).join('') : `<div class="inv-empty-card muted">No hay productos que coincidan con este filtro.</div>`;
   }
+}
+
+/* --- CARGA RÁPIDA / LOTE INTELIGENTE DE STOCK --- */
+function toggleInvVoiceBox() {
+  invVoiceCollapsed = !invVoiceCollapsed;
+  const body = document.getElementById('inv-voice-body');
+  const chev = document.getElementById('inv-voice-chevron');
+  const btn = document.getElementById('inv-voice-toggle-btn');
+  if (body) body.style.display = invVoiceCollapsed ? 'none' : 'block';
+  if (chev) chev.textContent = invVoiceCollapsed ? '▸' : '▾';
+  if (btn) btn.setAttribute('aria-expanded', String(!invVoiceCollapsed));
+}
+
+function setupInvAudioDropzone() {
+  const zone = document.getElementById('inv-audio-dropzone');
+  if (!zone) return;
+
+  ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(evtName => {
+    zone.addEventListener(evtName, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+  });
+
+  zone.addEventListener('dragover', () => zone.classList.add('drag-over'));
+  zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
+  zone.addEventListener('drop', (e) => {
+    zone.classList.remove('drag-over');
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length) {
+      if (invVoiceCollapsed) toggleInvVoiceBox();
+      processInvWhatsAppAudioFile(files[0]);
+    }
+  });
+}
+
+function handleInvAudioFileSelect(e) {
+  const file = e.target.files && e.target.files[0];
+  if (file) {
+    if (invVoiceCollapsed) toggleInvVoiceBox();
+    processInvWhatsAppAudioFile(file);
+    e.target.value = '';
+  }
+}
+
+function buildInvExtractionPrompt(extraText = '') {
+  const invList = (db.inv || []).map(p => `${p.codigo}: ${p.producto} (Stock: ${p.stock}, Precio: $${p.venta})`).join('; ');
+  return `Sos el asistente administrativo de inventario de Rapibarbe (insumos de barbería en Argentina).
+Analizá este audio o texto de novedades de stock y convertilo en una lista de acciones individuales sobre el inventario.
+${extraText ? `Texto recibido:\n"""\n${extraText}\n"""` : ''}
+
+Inventario actual: [${invList}]
+
+Reglas estrictas:
+1. Cada acción debe tener "tipo" entre exactamente estos 4 valores:
+   - "INGRESO": entra mercadería de un producto EXISTENTE (suma cantidad al stock actual).
+   - "NUEVO": producto que NO existe en el inventario actual. Si el producto ya existe o es muy similar a uno del listado actual, NO uses "NUEVO": usá "INGRESO" (si suma mercadería) o "MODIFICAR" (si cambia precio o stock exacto) con su "targetCodigo".
+   - "MODIFICAR": cambia precio de venta, stock exacto o nombre de un producto existente.
+   - "ELIMINAR": borra un producto del inventario existente.
+2. Si existe coincidencia en el inventario actual, devolvé su código exacto en "targetCodigo" (ej: "ART-004").
+3. Respondé únicamente JSON válido con esta estructura:
+{
+  "transcripcion": "texto breve de lo interpretado",
+  "acciones": [
+    {
+      "tipo": "INGRESO | NUEVO | MODIFICAR | ELIMINAR",
+      "targetCodigo": "ART-XXX o vacio si es NUEVO",
+      "nombre": "NOMBRE DEL PRODUCTO",
+      "cantidad": 0,
+      "stock": null,
+      "precio": null,
+      "nota": "detalle corto opcional"
+    }
+  ]
+}
+Notas de campos:
+- Para INGRESO: "cantidad" = unidades que entraron (>0), "precio" = null (salvo que pida actualizar el precio).
+- Para NUEVO: "stock" = stock inicial (>=0), "precio" = precio de venta (>=0).
+- Para MODIFICAR: "precio" = nuevo precio si se modifica (si no, null), "stock" = nuevo stock exacto si se fija un stock exacto (si no, null), "nombre" = nombre actualizado o actual.
+- Para ELIMINAR: "targetCodigo" y/o "nombre" del producto a borrar.`;
+}
+
+function processInvWhatsAppAudioFile(file) {
+  if (!config.geminiKey) {
+    showToast('Configurá tu Gemini API Key en "Nube & IA" para leer audios de WhatsApp.');
+    switchTab('nube');
+    return;
+  }
+
+  const dropHint = document.getElementById('inv-drop-hint-text');
+  if (dropHint) dropHint.innerHTML = `⏳ Escuchando audio <strong>${escapeAttr(file.name)}</strong>...`;
+  showToast('Analizando audio de stock con Gemini...');
+
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const base64Data = reader.result.split(',')[1];
+      const mimeType = getAudioMimeType(file);
+      const prompt = buildInvExtractionPrompt();
+
+      const parsed = await callGeminiWithFallback([
+        { text: prompt },
+        { inline_data: { mime_type: mimeType, data: base64Data } }
+      ]);
+
+      if (parsed.transcripcion) {
+        const inputEl = document.getElementById('inv-voice-input');
+        if (inputEl) inputEl.value = parsed.transcripcion;
+      }
+
+      const rawActions = Array.isArray(parsed)
+        ? parsed
+        : (Array.isArray(parsed.acciones) ? parsed.acciones : (Array.isArray(parsed.operaciones) ? parsed.operaciones : [parsed]));
+      presentInvParsedActions(rawActions, 'audio');
+      if (dropHint) dropHint.innerHTML = `✅ Audio procesado (${rawActions.length} ${rawActions.length === 1 ? 'acción' : 'acciones'})`;
+    } catch (err) {
+      console.error('Error Gemini Audio Stock:', err);
+      if (dropHint) dropHint.innerHTML = `❌ Error IA: ${escapeAttr(err.message)}`;
+      showToast(`Error IA: ${err.message}`);
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+function startInvDictation() {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    return showToast('Tu navegador no soporta dictado; usá el micrófono del teclado o subí el audio');
+  }
+  if (invVoiceCollapsed) toggleInvVoiceBox();
+
+  const btn = document.getElementById('inv-btn-mic');
+  const rec = new SpeechRecognition();
+  rec.lang = 'es-AR';
+  rec.interimResults = false;
+
+  rec.onstart = () => {
+    if (btn) { btn.classList.add('recording'); btn.textContent = '🔴 Escuchando...'; }
+  };
+  rec.onend = () => {
+    if (btn) { btn.classList.remove('recording'); btn.textContent = '🎙️ Dictar'; }
+  };
+  rec.onresult = (e) => {
+    const inputEl = document.getElementById('inv-voice-input');
+    if (inputEl) inputEl.value = e.results[0][0].transcript;
+    parseInvSmartCommand();
+  };
+  rec.start();
+}
+
+function normalizeInvActionType(tipo) {
+  const t = stripAccents(String(tipo || '')).trim().toUpperCase();
+  if (t.includes('ELIMIN') || t.includes('BORR') || t.includes('QUIT')) return 'ELIMINAR';
+  if (t.includes('MODIF') || t.includes('ACTUAL') || t.includes('PRECIO') || t.includes('EDIT') || t.includes('CAMBI')) return 'MODIFICAR';
+  if (t.includes('NUEV') || t.includes('ALTA') || t.includes('CREAR')) return 'NUEVO';
+  return 'INGRESO';
+}
+
+function normalizeInvAction(raw) {
+  let tipo = normalizeInvActionType(raw?.tipo);
+  let targetCodigo = String(raw?.targetCodigo || raw?.codigo || '').trim().toUpperCase();
+  let nombre = String(raw?.nombre || raw?.producto || '').trim().toUpperCase();
+  let cantidad = raw?.cantidad !== undefined && raw?.cantidad !== null && raw?.cantidad !== '' ? Math.max(0, Math.round(Number(raw.cantidad) || 0)) : 0;
+  let stock = raw?.stock !== undefined && raw?.stock !== null && raw?.stock !== '' ? Math.max(0, Math.round(Number(raw.stock) || 0)) : null;
+  let precio = raw?.precio !== undefined && raw?.precio !== null && raw?.precio !== '' ? Math.max(0, Math.round(Number(raw.precio) || 0)) : null;
+  let duplicateWarning = '';
+
+  let matched = null;
+  if (targetCodigo) {
+    matched = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === targetCodigo) || null;
+  }
+
+  if (tipo === 'NUEVO') {
+    const existing = findExactInventoryMatch(nombre, targetCodigo);
+    if (existing) {
+      matched = existing;
+      targetCodigo = existing.codigo;
+      nombre = existing.producto;
+      if (cantidad > 0 || (stock !== null && stock > 0)) {
+        const addedQty = cantidad > 0 ? cantidad : stock;
+        tipo = 'INGRESO';
+        cantidad = addedQty;
+        stock = null;
+        duplicateWarning = `⚠️ "${existing.producto}" (${existing.codigo}) ya existe en stock. Convertido automáticamente a INGRESO (+${addedQty} u.) para evitar duplicado.`;
+      } else {
+        tipo = 'MODIFICAR';
+        stock = Number(existing.stock) || 0;
+        if (precio === null) precio = Number(existing.venta) || 0;
+        duplicateWarning = `⚠️ "${existing.producto}" (${existing.codigo}) ya existe en stock. Convertido automáticamente a MODIFICAR para evitar duplicado.`;
+      }
+    }
+  } else {
+    if (!matched && nombre) {
+      matched = findBestInventoryMatch(nombre);
+    }
+    if (matched) {
+      targetCodigo = matched.codigo;
+      if (tipo !== 'MODIFICAR' || !nombre) {
+        nombre = matched.producto;
+      }
+      if (tipo === 'MODIFICAR') {
+        if (stock === null) stock = Number(matched.stock) || 0;
+        if (precio === null) precio = Number(matched.venta) || 0;
+        if (!nombre) nombre = matched.producto;
+      }
+      if (tipo === 'INGRESO' && cantidad <= 0) {
+        cantidad = stock !== null && stock > 0 ? stock : 1;
+      }
+    } else if (tipo === 'INGRESO') {
+      // Si intenta ingresar algo con nombre desconocido pero sin match, lo dejamos como INGRESO editable o advertencia clara
+      if (cantidad <= 0) cantidad = stock !== null && stock > 0 ? stock : 1;
+    }
+  }
+
+  return {
+    _uid: raw?._uid || ('INVACT-' + (invBatchUidSeq++)),
+    tipo,
+    targetCodigo,
+    nombre: nombre || (matched ? matched.producto : ''),
+    cantidad: tipo === 'INGRESO' ? Math.max(1, cantidad || 1) : cantidad,
+    stock: stock !== null ? stock : (tipo === 'NUEVO' ? 0 : null),
+    precio: precio !== null ? precio : (tipo === 'NUEVO' ? 0 : null),
+    foto: raw?.foto || '',
+    nota: String(raw?.nota || '').trim(),
+    duplicateWarning
+  };
+}
+
+function splitInvClauses(text) {
+  const src = String(text || '').trim();
+  if (!src) return [];
+  const rawLines = src.split(/\r?\n|;/).map(s => s.trim()).filter(Boolean);
+  const out = [];
+  rawLines.forEach(line => {
+    const cleanLine = line.replace(/^\s*(?:[-•*]|\d+[.)])\s*/, '').trim();
+    if (!cleanLine) return;
+    // Separa por comas que no formen parte de decimales/miles ($8,500)
+    const parts = cleanLine.split(/(?<!\d),\s*|\s*,\s+(?=[A-Za-zÁÉÍÓÚÑáéíóúñ+\d])/);
+    parts.forEach(p => {
+      const trimmed = p.trim();
+      if (trimmed) out.push(trimmed);
+    });
+  });
+  return out;
+}
+
+function parseInvCommandLocally(text) {
+  const clauses = splitInvClauses(text);
+  const actions = [];
+  let hasUnparsed = false;
+
+  for (const clause of clauses) {
+    const clean = clause.trim();
+    if (!clean) continue;
+
+    // 1. ELIMINAR
+    if (/^(?:eliminar|borrar|quitar|sacar|dar\s+de\s+baja)\b/i.test(clean)) {
+      const target = clean.replace(/^(?:eliminar|borrar|quitar|sacar|dar\s+de\s+baja)\s*(?:producto|articulo|art[ií]culo)?\s*:?\s*/i, '').trim();
+      const matched = findBestInventoryMatch(target);
+      actions.push({
+        tipo: 'ELIMINAR',
+        targetCodigo: matched ? matched.codigo : (target.match(/\b(ART-\d+)\b/i)?.[1]?.toUpperCase() || ''),
+        nombre: matched ? matched.producto : target.toUpperCase(),
+        cantidad: 0,
+        stock: null,
+        precio: null
+      });
+      continue;
+    }
+
+    // 2. PRODUCTO NUEVO
+    if (/^(?:producto\s+nuevo|nuevo\s+producto|nuevo|agregar\s+producto|crear\s+producto|alta)\s*:?/i.test(clean)) {
+      let body = clean.replace(/^(?:producto\s+nuevo|nuevo\s+producto|nuevo|agregar\s+producto|crear\s+producto|alta)\s*:?\s*/i, '').trim();
+      let precio = 0;
+      let stock = 0;
+      let codigo = '';
+
+      const codeM = body.match(/\b(ART-\d+)\b/i);
+      if (codeM) {
+        codigo = codeM[1].toUpperCase();
+        body = body.replace(codeM[0], ' ');
+      }
+
+      const stockExplicit = body.match(/\b(?:stock|cant(?:idad)?|unidades?|u\.?)\s*:?\s*(\d+)\b/i) || body.match(/\b(\d+)\s*x\b/i) || body.match(/\bx\s*(\d+)\b/i);
+      if (stockExplicit) {
+        stock = Math.max(0, Number(stockExplicit[1]) || 0);
+        body = body.replace(stockExplicit[0], ' ');
+      }
+
+      const priceExplicit = body.match(/\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i) || body.match(/\b(?:precio|venta|a)\s*:?\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)\b/i);
+      if (priceExplicit) {
+        precio = parseArsAmount(priceExplicit[1]);
+        body = body.replace(priceExplicit[0], ' ');
+      }
+
+      const leadingQty = !stockExplicit ? body.match(/^(\d+)\s+(?=[a-zA-ZáéíóúñÁÉÍÓÚÑ])/) : null;
+      if (leadingQty) {
+        stock = Math.max(0, Number(leadingQty[1]) || 0);
+        body = body.replace(leadingQty[0], ' ');
+      }
+
+      const nombre = body.replace(/[-–:|]/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+      if (nombre) {
+        actions.push({
+          tipo: 'NUEVO',
+          targetCodigo: codigo,
+          nombre,
+          cantidad: stock,
+          stock,
+          precio
+        });
+        continue;
+      }
+    }
+
+    // 3. MODIFICAR (precio o stock exacto o renombrar)
+    if (/^(?:subir|bajar|cambiar|modificar|actualizar|editar|poner|fijar|precio|stock\s+de)\b/i.test(clean) || /\b(?:nuevo\s+precio|a\s+\$?\s*\d|precio\s*:?\s*\$?\s*\d)\b/i.test(clean)) {
+      let body = clean
+        .replace(/^(?:subir|bajar|cambiar|modificar|actualizar|editar|poner|fijar)\s+(?:el\s+|la\s+)?(?:precio\s+(?:de\s+|del\s+)?|stock\s+(?:de\s+|del\s+)?)?/i, '')
+        .trim();
+
+      let precio = null;
+      let stock = null;
+
+      const priceM = body.match(/(?:\ba\b|\bprecio\b|\ben\b)?\s*\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i)
+        || clean.match(/(?:subir|bajar|precio)[^$\d]{1,40}\ba\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
+      if (priceM) {
+        precio = parseArsAmount(priceM[1]);
+        body = body.replace(priceM[0], ' ');
+      }
+
+      const stockM = body.match(/\b(?:stock|dejar\s+en|fijar\s+en)\s*(?:a|en|:)?\s*(\d+)\b/i);
+      if (stockM) {
+        stock = Math.max(0, Number(stockM[1]) || 0);
+        body = body.replace(stockM[0], ' ');
+      }
+
+      const targetText = body.replace(/\b(?:a|en|de|del|el|la|precio|stock)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+      const matched = findBestInventoryMatch(targetText || clean);
+      if (matched && (precio !== null || stock !== null)) {
+        actions.push({
+          tipo: 'MODIFICAR',
+          targetCodigo: matched.codigo,
+          nombre: matched.producto,
+          cantidad: 0,
+          stock: stock !== null ? stock : Number(matched.stock) || 0,
+          precio: precio !== null ? precio : Number(matched.venta) || 0
+        });
+        continue;
+      }
+    }
+
+    // 4. INGRESO (entraron 12 filos, sumar 6 cera, +10 navajas, 10x capa)
+    const ingresoMatch = clean.match(/^(?:entraron|entr[oó]|ingresaron|ingres[oó]|sumar|agregar|llegaron|compra(?:mos)?|compr[eé]|\+)\s*(\d+)\s*(?:x\s*|u\.?\s*|unidades?\s*(?:de\s+)?)?(.+)$/i)
+      || clean.match(/^(\d+)\s*(?:x\s*|u\.?\s*|unidades?\s*(?:de\s+)?)(.+)$/i);
+    if (ingresoMatch) {
+      const qty = Math.max(1, Number(ingresoMatch[1]) || 1);
+      let rest = ingresoMatch[2].trim();
+      let precio = null;
+      const priceM = rest.match(/\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
+      if (priceM) {
+        precio = parseArsAmount(priceM[1]);
+        rest = rest.replace(priceM[0], ' ').trim();
+      }
+      const matched = findBestInventoryMatch(rest);
+      actions.push({
+        tipo: 'INGRESO',
+        targetCodigo: matched ? matched.codigo : '',
+        nombre: matched ? matched.producto : rest.toUpperCase(),
+        cantidad: qty,
+        stock: null,
+        precio
+      });
+      continue;
+    }
+
+    hasUnparsed = true;
+  }
+
+  return { actions, hasUnparsed };
+}
+
+async function parseInvSmartCommand() {
+  const text = (document.getElementById('inv-voice-input')?.value || '').trim();
+  if (!text) return showToast('Escribí o pegá una novedad de stock');
+
+  const dropHint = document.getElementById('inv-drop-hint-text');
+  const { actions: localActions, hasUnparsed } = parseInvCommandLocally(text);
+
+  if (localActions.length > 0 && (!hasUnparsed || !config.geminiKey)) {
+    presentInvParsedActions(localActions, 'local');
+    if (dropHint) {
+      dropHint.innerHTML = localActions.length === 1
+        ? '⚡ 1 acción detectada: revisá y aplicá'
+        : `📋 ${localActions.length} acciones detectadas: revisá y aplicá`;
+    }
+    return;
+  }
+
+  if (config.geminiKey) {
+    const btn = document.getElementById('inv-btn-parse');
+    const origText = btn ? btn.innerHTML : '✨ Interpretar Stock';
+    if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Analizando...'; }
+    if (dropHint) dropHint.innerHTML = '⏳ Interpretando novedades con IA...';
+
+    try {
+      const prompt = buildInvExtractionPrompt(text);
+      const parsed = await callGeminiWithFallback([{ text: prompt }]);
+      const rawActions = Array.isArray(parsed)
+        ? parsed
+        : (Array.isArray(parsed.acciones) ? parsed.acciones : (Array.isArray(parsed.operaciones) ? parsed.operaciones : [parsed]));
+      if (!rawActions.length) {
+        showToast('No se detectaron acciones de stock');
+      } else {
+        presentInvParsedActions(rawActions, 'ia');
+        if (dropHint) dropHint.innerHTML = `✅ ${rawActions.length} ${rawActions.length === 1 ? 'acción lista' : 'acciones listas'}`;
+      }
+    } catch (err) {
+      console.error('Error Gemini Stock:', err);
+      if (localActions.length > 0) {
+        presentInvParsedActions(localActions, 'local');
+        showToast('⚠️ Se aplicó análisis local (error IA)');
+      } else {
+        if (dropHint) dropHint.innerHTML = `❌ Error IA: ${escapeAttr(err.message)}`;
+        showToast(`Error IA: ${err.message}`);
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.innerHTML = origText; }
+    }
+  } else {
+    showToast('No se pudo interpretar. Ej: "Entraron 12 filos Gillette, subir polvo a $8500"');
+  }
+}
+
+function presentInvParsedActions(rawActions) {
+  const normalized = (rawActions || []).map(normalizeInvAction).filter(a => a.nombre || a.targetCodigo);
+  if (!normalized.length) {
+    showToast('No se detectaron productos válidos');
+    return;
+  }
+  if (normalized.length === 1) {
+    closeInvBatchReview();
+    showInvQuickSinglePreview(normalized[0]);
+  } else {
+    dismissInvQuickSinglePreview();
+    renderInvBatchReview(normalized);
+  }
+}
+
+function buildInvProductSelectOptions(selectedCode = '') {
+  const sel = String(selectedCode || '').trim().toUpperCase();
+  const opts = ['<option value="">-- Elegir producto existente --</option>'];
+  (db.inv || []).forEach(p => {
+    const code = String(p.codigo || '').trim().toUpperCase();
+    opts.push(`<option value="${escapeAttr(code)}" ${code === sel ? 'selected' : ''}>${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)} (Stock: ${p.stock} · ${fmtMoney(p.venta)})</option>`);
+  });
+  return opts.join('');
+}
+
+function showInvQuickSinglePreview(action) {
+  const box = document.getElementById('inv-quick-single-preview');
+  if (!box) return;
+  invQuickSingleDraft = { ...action };
+  box.style.display = 'flex';
+  renderInvQuickSingleCard();
+  showToast('⚡ 1 acción lista para confirmar');
+}
+
+function renderInvQuickSingleCard() {
+  const box = document.getElementById('inv-quick-single-preview');
+  const act = invQuickSingleDraft;
+  if (!box || !act) return;
+
+  const isIngreso = act.tipo === 'INGRESO';
+  const isNuevo = act.tipo === 'NUEVO';
+  const isMod = act.tipo === 'MODIFICAR';
+  const isDel = act.tipo === 'ELIMINAR';
+
+  box.innerHTML = `
+    <div class="quick-preview-top">
+      <span class="kpi-badge badge-green">⚡ Acción Rápida de Stock</span>
+      <button type="button" class="btn-icon" onclick="dismissInvQuickSinglePreview()" title="Cerrar">✕</button>
+    </div>
+
+    ${act.duplicateWarning ? `<div class="inv-batch-warn">${escapeAttr(act.duplicateWarning)}</div>` : ''}
+
+    <div class="quick-preview-grid">
+      <div class="quick-preview-field">
+        <label for="inv-qs-tipo">Acción</label>
+        <select id="inv-qs-tipo" onchange="updateInvQuickSingleField('tipo', this.value)">
+          <option value="INGRESO" ${isIngreso ? 'selected' : ''}>📦 INGRESO (+ Stock)</option>
+          <option value="NUEVO" ${isNuevo ? 'selected' : ''}>✨ NUEVO Producto</option>
+          <option value="MODIFICAR" ${isMod ? 'selected' : ''}>✏️ MODIFICAR</option>
+          <option value="ELIMINAR" ${isDel ? 'selected' : ''}>🗑 ELIMINAR</option>
+        </select>
+      </div>
+
+      ${!isNuevo ? `
+      <div class="quick-preview-field">
+        <label for="inv-qs-target">Producto en Stock</label>
+        <select id="inv-qs-target" onchange="updateInvQuickSingleField('targetCodigo', this.value)">
+          ${buildInvProductSelectOptions(act.targetCodigo)}
+        </select>
+      </div>` : `
+      <div class="quick-preview-field">
+        <label for="inv-qs-codigo">Código (opcional)</label>
+        <input type="text" id="inv-qs-codigo" value="${escapeAttr(act.targetCodigo || '')}" placeholder="Automático ART-XXX" oninput="updateInvQuickSingleField('targetCodigo', this.value)" />
+      </div>`}
+
+      ${(isNuevo || isMod) ? `
+      <div class="quick-preview-field quick-preview-field-full">
+        <label for="inv-qs-nombre">${isMod ? 'Nombre del producto' : 'Nombre del nuevo producto *'}</label>
+        <input type="text" id="inv-qs-nombre" value="${escapeAttr(act.nombre || '')}" placeholder="Ej: CERA MATE" oninput="updateInvQuickSingleField('nombre', this.value)" />
+      </div>` : ''}
+
+      ${isIngreso ? `
+      <div class="quick-preview-field">
+        <label for="inv-qs-cantidad">Cantidad que entra (+)</label>
+        <input type="number" id="inv-qs-cantidad" min="1" step="1" value="${act.cantidad || 1}" oninput="updateInvQuickSingleField('cantidad', this.value)" />
+      </div>` : ''}
+
+      ${(isNuevo || isMod) ? `
+      <div class="quick-preview-field">
+        <label for="inv-qs-stock">${isNuevo ? 'Stock inicial' : 'Stock exacto'}</label>
+        <input type="number" id="inv-qs-stock" min="0" step="1" value="${act.stock !== null && act.stock !== undefined ? act.stock : 0}" oninput="updateInvQuickSingleField('stock', this.value)" />
+      </div>` : ''}
+
+      ${!isDel ? `
+      <div class="quick-preview-field">
+        <label for="inv-qs-precio">${isIngreso ? 'Nuevo precio (opcional)' : 'Precio de venta ($)'}</label>
+        <input type="number" id="inv-qs-precio" min="0" step="any" value="${act.precio !== null && act.precio !== undefined ? act.precio : ''}" placeholder="${isIngreso ? 'Mantener actual' : '0'}" oninput="updateInvQuickSingleField('precio', this.value)" />
+      </div>` : ''}
+
+      ${!isDel ? `
+      <div class="quick-preview-field quick-preview-field-full">
+        <label>Foto del producto (opcional)</label>
+        <div class="inv-photo-chip">
+          <label class="task-upload-btn" style="margin:0; padding:5px 10px; font-size:11.5px;">
+            📷 ${act.foto ? 'Cambiar foto' : 'Adjuntar foto'}
+            <input type="file" accept="image/*" onchange="handleInvQuickSinglePhotoSelect(event)" hidden />
+          </label>
+          ${act.foto ? `<img src="${act.foto}" class="inv-photo-mini" alt="Foto" onclick="openLightbox('${act.foto}')" /><button type="button" class="btn-sm btn-danger-outline" onclick="removeInvQuickSinglePhoto()">✕</button>` : ''}
+        </div>
+      </div>` : ''}
+    </div>
+
+    <div class="quick-preview-actions">
+      <button type="button" class="btn-primary" style="flex:1; padding:10px 14px;" onclick="confirmInvQuickSinglePreview()">✅ Confirmar y Aplicar al Stock</button>
+    </div>
+  `;
+}
+
+function updateInvQuickSingleField(field, value) {
+  if (!invQuickSingleDraft) return;
+  if (field === 'tipo') {
+    invQuickSingleDraft.tipo = normalizeInvActionType(value);
+    invQuickSingleDraft.duplicateWarning = '';
+    if (invQuickSingleDraft.tipo === 'INGRESO' && (!invQuickSingleDraft.cantidad || invQuickSingleDraft.cantidad <= 0)) {
+      invQuickSingleDraft.cantidad = 1;
+    }
+    if (invQuickSingleDraft.tipo === 'MODIFICAR' && invQuickSingleDraft.targetCodigo) {
+      const m = db.inv.find(p => p.codigo === invQuickSingleDraft.targetCodigo);
+      if (m) {
+        if (invQuickSingleDraft.stock === null) invQuickSingleDraft.stock = Number(m.stock) || 0;
+        if (invQuickSingleDraft.precio === null) invQuickSingleDraft.precio = Number(m.venta) || 0;
+        if (!invQuickSingleDraft.nombre) invQuickSingleDraft.nombre = m.producto;
+      }
+    }
+    renderInvQuickSingleCard();
+    return;
+  }
+  if (field === 'targetCodigo') {
+    invQuickSingleDraft.targetCodigo = String(value || '').trim().toUpperCase();
+    if (invQuickSingleDraft.tipo !== 'NUEVO') {
+      const m = db.inv.find(p => p.codigo === invQuickSingleDraft.targetCodigo);
+      if (m) {
+        invQuickSingleDraft.nombre = m.producto;
+        if (invQuickSingleDraft.tipo === 'MODIFICAR') {
+          invQuickSingleDraft.stock = Number(m.stock) || 0;
+          invQuickSingleDraft.precio = Number(m.venta) || 0;
+          renderInvQuickSingleCard();
+        }
+      }
+    }
+    return;
+  }
+  if (field === 'nombre') invQuickSingleDraft.nombre = String(value || '').toUpperCase();
+  if (field === 'cantidad') invQuickSingleDraft.cantidad = Math.max(0, Math.round(Number(value) || 0));
+  if (field === 'stock') invQuickSingleDraft.stock = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
+  if (field === 'precio') invQuickSingleDraft.precio = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
+}
+
+async function handleInvQuickSinglePhotoSelect(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file || !invQuickSingleDraft) return;
+  try {
+    invQuickSingleDraft.foto = await compressProductImage(file);
+    renderInvQuickSingleCard();
+    showToast('📷 Foto adjuntada');
+  } catch (err) {
+    showToast('Error procesando la foto');
+  } finally {
+    event.target.value = '';
+  }
+}
+
+function removeInvQuickSinglePhoto() {
+  if (!invQuickSingleDraft) return;
+  invQuickSingleDraft.foto = '';
+  renderInvQuickSingleCard();
+}
+
+function dismissInvQuickSinglePreview() {
+  invQuickSingleDraft = null;
+  const box = document.getElementById('inv-quick-single-preview');
+  if (box) box.style.display = 'none';
+}
+
+function applySingleInvActionToDb(act) {
+  const tipo = normalizeInvActionType(act.tipo);
+
+  if (tipo === 'INGRESO') {
+    const qty = Math.max(1, Math.round(Number(act.cantidad) || 0));
+    const prod = (act.targetCodigo ? db.inv.find(p => p.codigo === act.targetCodigo) : null)
+      || findExactInventoryMatch(act.nombre, act.targetCodigo)
+      || findBestInventoryMatch(act.nombre);
+    if (!prod) return { ok: false, reason: `No se encontró "${act.nombre || 'producto'}" para ingresar stock.` };
+    prod.stock = (Number(prod.stock) || 0) + qty;
+    if (act.precio !== null && act.precio !== undefined && Number(act.precio) > 0) {
+      prod.venta = Number(act.precio);
+    }
+    if (act.foto) prod.foto = act.foto;
+    return { ok: true, msg: `+${qty} u. en ${prod.producto}` };
+  }
+
+  if (tipo === 'NUEVO') {
+    const nombre = String(act.nombre || '').trim().toUpperCase();
+    if (!nombre) return { ok: false, reason: 'Falta el nombre del nuevo producto.' };
+
+    // Doble chequeo anti-duplicados antes de insertar
+    const existing = findExactInventoryMatch(nombre, act.targetCodigo);
+    if (existing) {
+      const addQty = Math.max(0, Math.round(Number(act.cantidad || act.stock) || 0));
+      existing.stock = (Number(existing.stock) || 0) + addQty;
+      if (act.precio !== null && act.precio !== undefined && Number(act.precio) > 0) {
+        existing.venta = Number(act.precio);
+      }
+      if (act.foto) existing.foto = act.foto;
+      return { ok: true, msg: `Fusionado en ${existing.producto} (+${addQty} u.)` };
+    }
+
+    const code = (act.targetCodigo && !db.inv.some(p => p.codigo === act.targetCodigo))
+      ? act.targetCodigo
+      : getNextProductCode(db.inv);
+    const stock = Math.max(0, Math.round(Number(act.stock ?? act.cantidad) || 0));
+    const venta = Math.max(0, Math.round(Number(act.precio) || 0));
+    const newItem = { codigo: code, producto: nombre, stock, costo: 0, venta };
+    if (act.foto) newItem.foto = act.foto;
+    db.inv.unshift(newItem);
+    return { ok: true, msg: `Creado ${nombre} (${code})` };
+  }
+
+  if (tipo === 'MODIFICAR') {
+    const prod = (act.targetCodigo ? db.inv.find(p => p.codigo === act.targetCodigo) : null)
+      || findExactInventoryMatch(act.nombre, act.targetCodigo)
+      || findBestInventoryMatch(act.nombre);
+    if (!prod) return { ok: false, reason: `No se encontró "${act.nombre || 'producto'}" para modificar.` };
+    if (act.nombre && String(act.nombre).trim()) {
+      prod.producto = String(act.nombre).trim().toUpperCase();
+    }
+    if (act.stock !== null && act.stock !== undefined && act.stock !== '') {
+      prod.stock = Math.max(0, Math.round(Number(act.stock) || 0));
+    }
+    if (act.precio !== null && act.precio !== undefined && act.precio !== '') {
+      prod.venta = Math.max(0, Math.round(Number(act.precio) || 0));
+    }
+    if (act.foto) prod.foto = act.foto;
+    return { ok: true, msg: `Actualizado ${prod.producto}` };
+  }
+
+  if (tipo === 'ELIMINAR') {
+    const prod = (act.targetCodigo ? db.inv.find(p => p.codigo === act.targetCodigo) : null)
+      || findExactInventoryMatch(act.nombre, act.targetCodigo)
+      || findBestInventoryMatch(act.nombre);
+    if (!prod) return { ok: false, reason: `No se encontró "${act.nombre || act.targetCodigo || 'producto'}" para eliminar.` };
+    db.inv = db.inv.filter(p => p.codigo !== prod.codigo);
+    return { ok: true, msg: `Eliminado ${prod.producto}` };
+  }
+
+  return { ok: false, reason: 'Acción no reconocida' };
+}
+
+async function confirmInvQuickSinglePreview() {
+  if (!invQuickSingleDraft) return;
+  const res = applySingleInvActionToDb(invQuickSingleDraft);
+  if (!res.ok) {
+    showToast(`⚠️ ${res.reason}`);
+    return;
+  }
+  dismissInvQuickSinglePreview();
+  const voiceEl = document.getElementById('inv-voice-input');
+  if (voiceEl) voiceEl.value = '';
+  const hintEl = document.getElementById('inv-drop-hint-text');
+  if (hintEl) hintEl.textContent = 'Ingresá stock, cambiá precios, creá productos o eliminá (con detección anti-duplicados)';
+  await persistData();
+  showInvStockFeedback(`✅ ${res.msg}`);
+  showToast(`✅ ${res.msg}`);
+}
+
+function renderInvBatchReview(actions) {
+  invPendingBatchOps = (actions || []).map(a => ({ ...a, _uid: a._uid || ('INVACT-' + (invBatchUidSeq++)) }));
+  const box = document.getElementById('inv-batch-review-container');
+  if (!box) return;
+
+  if (!invPendingBatchOps.length) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+
+  box.style.display = 'block';
+  box.innerHTML = `
+    <div style="background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.45); border-radius:14px; padding:12px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px;">
+        <strong style="color:#6ee7b7; font-size:13px;">📋 Lote de Stock: ${invPendingBatchOps.length} acciones</strong>
+        <button type="button" class="btn-icon" onclick="closeInvBatchReview()" title="Cancelar lote">✕</button>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:8px; max-height:460px; overflow-y:auto; padding-right:2px;">
+        ${invPendingBatchOps.map(act => renderInvBatchCardHtml(act)).join('')}
+      </div>
+      <button type="button" class="btn-primary btn-full" style="margin-top:12px;" onclick="applyAllInvBatchActions()">✅ Confirmar y Aplicar al Stock (${invPendingBatchOps.length})</button>
+    </div>
+  `;
+  showToast(`📋 ${invPendingBatchOps.length} acciones de stock listas`);
+}
+
+function renderInvBatchCardHtml(act) {
+  const uid = act._uid;
+  const isIngreso = act.tipo === 'INGRESO';
+  const isNuevo = act.tipo === 'NUEVO';
+  const isMod = act.tipo === 'MODIFICAR';
+  const isDel = act.tipo === 'ELIMINAR';
+
+  return `
+    <div class="batch-card" data-inv-batch-uid="${uid}">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+        <select onchange="updateInvBatchField('${uid}', 'tipo', this.value)" style="padding:5px 8px; font-size:11.5px; font-weight:700; width:auto;">
+          <option value="INGRESO" ${isIngreso ? 'selected' : ''}>📦 INGRESO (+)</option>
+          <option value="NUEVO" ${isNuevo ? 'selected' : ''}>✨ NUEVO</option>
+          <option value="MODIFICAR" ${isMod ? 'selected' : ''}>✏️ MODIFICAR</option>
+          <option value="ELIMINAR" ${isDel ? 'selected' : ''}>🗑 ELIMINAR</option>
+        </select>
+        <button type="button" class="btn-icon btn-icon-del" onclick="removeInvBatchItem('${uid}')" style="font-size:14px; margin-left:auto;" title="Quitar">🗑</button>
+      </div>
+
+      ${act.duplicateWarning ? `<div class="inv-batch-warn">${escapeAttr(act.duplicateWarning)}</div>` : ''}
+
+      ${!isNuevo ? `
+      <select onchange="updateInvBatchField('${uid}', 'targetCodigo', this.value)" style="padding:6px 8px; font-size:12px; width:100%;">
+        ${buildInvProductSelectOptions(act.targetCodigo)}
+      </select>` : ''}
+
+      ${(isNuevo || isMod) ? `
+      <input type="text" value="${escapeAttr(act.nombre || '')}" placeholder="Nombre del producto" oninput="updateInvBatchField('${uid}', 'nombre', this.value)" style="padding:6px 9px; font-size:12.5px; font-weight:700; width:100%;" />` : ''}
+
+      <div class="inv-batch-card-row" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        ${isIngreso ? `
+        <div style="flex:1; min-width:110px;">
+          <label style="font-size:10.5px; color:#93c5fd; display:block; margin-bottom:2px;">Cantidad (+)</label>
+          <input type="number" min="1" step="1" value="${act.cantidad || 1}" oninput="updateInvBatchField('${uid}', 'cantidad', this.value)" style="padding:6px 8px; font-size:12.5px; font-weight:700;" />
+        </div>` : ''}
+
+        ${(isNuevo || isMod) ? `
+        <div style="flex:1; min-width:110px;">
+          <label style="font-size:10.5px; color:#93c5fd; display:block; margin-bottom:2px;">${isNuevo ? 'Stock inicial' : 'Stock exacto'}</label>
+          <input type="number" min="0" step="1" value="${act.stock !== null && act.stock !== undefined ? act.stock : 0}" oninput="updateInvBatchField('${uid}', 'stock', this.value)" style="padding:6px 8px; font-size:12.5px; font-weight:700;" />
+        </div>` : ''}
+
+        ${!isDel ? `
+        <div style="flex:1; min-width:110px;">
+          <label style="font-size:10.5px; color:#93c5fd; display:block; margin-bottom:2px;">${isIngreso ? 'Precio (opc.)' : 'Precio ($)'}</label>
+          <input type="number" min="0" step="any" value="${act.precio !== null && act.precio !== undefined ? act.precio : ''}" placeholder="${isIngreso ? 'Actual' : '0'}" oninput="updateInvBatchField('${uid}', 'precio', this.value)" style="padding:6px 8px; font-size:12.5px; font-weight:700;" />
+        </div>` : ''}
+      </div>
+
+      ${!isDel ? `
+      <div class="inv-photo-chip">
+        <label class="task-upload-btn" style="margin:0; padding:4px 9px; font-size:11px;">
+          📷 ${act.foto ? 'Cambiar foto' : 'Adjuntar foto'}
+          <input type="file" accept="image/*" onchange="handleInvBatchPhotoSelect(event, '${uid}')" hidden />
+        </label>
+        ${act.foto ? `<img src="${act.foto}" class="inv-photo-mini" alt="Foto" onclick="openLightbox('${act.foto}')" /><button type="button" class="btn-sm btn-danger-outline" onclick="removeInvBatchPhoto('${uid}')">✕</button>` : ''}
+      </div>` : ''}
+    </div>
+  `;
+}
+
+function updateInvBatchField(uid, field, value) {
+  const act = invPendingBatchOps.find(x => x._uid === uid);
+  if (!act) return;
+  if (field === 'tipo') {
+    act.tipo = normalizeInvActionType(value);
+    act.duplicateWarning = '';
+    if (act.tipo === 'INGRESO' && (!act.cantidad || act.cantidad <= 0)) act.cantidad = 1;
+    if (act.tipo === 'MODIFICAR' && act.targetCodigo) {
+      const m = db.inv.find(p => p.codigo === act.targetCodigo);
+      if (m) {
+        if (act.stock === null) act.stock = Number(m.stock) || 0;
+        if (act.precio === null) act.precio = Number(m.venta) || 0;
+        if (!act.nombre) act.nombre = m.producto;
+      }
+    }
+    renderInvBatchReview(invPendingBatchOps);
+    return;
+  }
+  if (field === 'targetCodigo') {
+    act.targetCodigo = String(value || '').trim().toUpperCase();
+    const m = db.inv.find(p => p.codigo === act.targetCodigo);
+    if (m) {
+      act.nombre = m.producto;
+      if (act.tipo === 'MODIFICAR') {
+        act.stock = Number(m.stock) || 0;
+        act.precio = Number(m.venta) || 0;
+        renderInvBatchReview(invPendingBatchOps);
+      }
+    }
+    return;
+  }
+  if (field === 'nombre') act.nombre = String(value || '').toUpperCase();
+  if (field === 'cantidad') act.cantidad = Math.max(0, Math.round(Number(value) || 0));
+  if (field === 'stock') act.stock = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
+  if (field === 'precio') act.precio = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
+}
+
+async function handleInvBatchPhotoSelect(event, uid) {
+  const file = event.target.files && event.target.files[0];
+  const act = invPendingBatchOps.find(x => x._uid === uid);
+  if (!file || !act) return;
+  try {
+    act.foto = await compressProductImage(file);
+    renderInvBatchReview(invPendingBatchOps);
+  } catch (err) {
+    showToast('Error procesando la foto');
+  } finally {
+    event.target.value = '';
+  }
+}
+
+function removeInvBatchPhoto(uid) {
+  const act = invPendingBatchOps.find(x => x._uid === uid);
+  if (!act) return;
+  act.foto = '';
+  renderInvBatchReview(invPendingBatchOps);
+}
+
+function removeInvBatchItem(uid) {
+  invPendingBatchOps = invPendingBatchOps.filter(x => x._uid !== uid);
+  renderInvBatchReview(invPendingBatchOps);
+}
+
+function closeInvBatchReview() {
+  invPendingBatchOps = [];
+  const box = document.getElementById('inv-batch-review-container');
+  if (box) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+}
+
+async function applyAllInvBatchActions() {
+  if (!invPendingBatchOps.length) return;
+  let okCount = 0;
+  const errors = [];
+
+  for (const act of invPendingBatchOps) {
+    const res = applySingleInvActionToDb(act);
+    if (res.ok) okCount++;
+    else errors.push(res.reason);
+  }
+
+  if (okCount > 0) {
+    closeInvBatchReview();
+    const voiceEl = document.getElementById('inv-voice-input');
+    if (voiceEl) voiceEl.value = '';
+    const hintEl = document.getElementById('inv-drop-hint-text');
+    if (hintEl) hintEl.textContent = 'Ingresá stock, cambiá precios, creá productos o eliminá (con detección anti-duplicados)';
+    await persistData();
+    const msg = errors.length
+      ? `✅ ${okCount} acciones aplicadas (${errors.length} sin coincidencia)`
+      : `✅ ${okCount} cambios aplicados al stock`;
+    showInvStockFeedback(msg);
+    showToast(msg);
+  } else {
+    showToast(`⚠️ ${errors[0] || 'No se pudo aplicar ninguna acción'}`);
+  }
+}
+
+/* --- IMPORTADOR / REEMPLAZO MASIVO ANTI-DUPLICADOS --- */
+function parseBulkInventoryLine(line) {
+  const clean = String(line || '').replace(/^\s*(?:[-•*]|\d+[.)])\s*/, '').trim();
+  if (!clean) return null;
+
+  // Ignorar cabeceras CSV/TSV típicas
+  if (/^(?:c[oó]digo|sku|art[ií]culo)[,;|\t]\s*(?:producto|nombre|descripci[oó]n)/i.test(clean)
+    || /^(?:producto|nombre)[,;|\t]\s*(?:stock|cantidad)/i.test(clean)) {
+    return null;
+  }
+
+  // Formato delimitado por |, ;, tab o CSV con >= 2 columnas
+  let delim = null;
+  if (clean.includes('|')) delim = '|';
+  else if (clean.includes('\t')) delim = '\t';
+  else if (clean.includes(';')) delim = ';';
+  else if ((clean.match(/,/g) || []).length >= 2) delim = ',';
+
+  if (delim) {
+    const cols = clean.split(delim).map(c => c.trim()).filter((_, idx, arr) => !(idx === arr.length - 1 && _ === ''));
+    if (cols.length >= 2) {
+      let codigo = '';
+      let producto = '';
+      let stock = 0;
+      let venta = 0;
+      let startIdx = 0;
+
+      if (/^(?:ART-\d+|[A-Z]{2,5}-\d+)$/i.test(cols[0])) {
+        codigo = cols[0].toUpperCase();
+        startIdx = 1;
+      }
+      producto = (cols[startIdx] || '').replace(/^["']|["']$/g, '').trim().toUpperCase();
+      const restCols = cols.slice(startIdx + 1);
+      if (restCols.length === 1) {
+        if (restCols[0].includes('$')) venta = parseArsAmount(restCols[0]);
+        else stock = Math.max(0, Math.round(Number(restCols[0].replace(/[^\d.-]/g, '')) || 0));
+      } else if (restCols.length >= 2) {
+        stock = Math.max(0, Math.round(Number(String(restCols[0]).replace(/[^\d.-]/g, '')) || 0));
+        venta = parseArsAmount(restCols[1]);
+      }
+      if (producto) return { codigo, producto, stock, venta };
+    }
+  }
+
+  // Formato texto libre: "10x Capa Barbería $8000", "ART-003 Capa $8000 stock 10", etc.
+  let work = clean;
+  let codigo = '';
+  let stock = 0;
+  let venta = 0;
+
+  const codeM = work.match(/\b(ART-\d+)\b/i);
+  if (codeM) {
+    codigo = codeM[1].toUpperCase();
+    work = work.replace(codeM[0], ' ');
+  }
+
+  const priceM = work.match(/\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
+  if (priceM) {
+    venta = parseArsAmount(priceM[1]);
+    work = work.replace(priceM[0], ' ');
+  }
+
+  const frontQty = work.match(/^(\d+)\s*(?:x\s*|u\.?\s*)?(.+)$/i);
+  if (frontQty) {
+    stock = Math.max(0, Number(frontQty[1]) || 0);
+    work = frontQty[2];
+  } else {
+    const explicitStock = work.match(/\b(?:stock|cant(?:idad)?)\s*:?\s*(\d+)\b/i) || work.match(/\bx\s*(\d+)\b/i);
+    if (explicitStock) {
+      stock = Math.max(0, Number(explicitStock[1]) || 0);
+      work = work.replace(explicitStock[0], ' ');
+    }
+  }
+
+  if (!venta) {
+    const trailingNum = work.match(/\s+(\d{3,})$/);
+    if (trailingNum) {
+      venta = Math.round(Number(trailingNum[1]) || 0);
+      work = work.slice(0, trailingNum.index);
+    }
+  }
+
+  const producto = work.replace(/[-–:|]/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+  if (!producto) return null;
+  return { codigo, producto, stock, venta };
+}
+
+function parseBulkInventoryText(rawText) {
+  const src = String(rawText || '').trim();
+  if (!src) return { items: [], duplicatesCollapsed: 0 };
+
+  let rawItems = [];
+  if (src.startsWith('[') || src.startsWith('{')) {
+    try {
+      const json = JSON.parse(src);
+      const arr = Array.isArray(json) ? json : (Array.isArray(json.inv) ? json.inv : (Array.isArray(json.productos) ? json.productos : []));
+      rawItems = arr.map(it => ({
+        codigo: String(it.codigo || '').trim().toUpperCase(),
+        producto: String(it.producto || it.nombre || '').trim().toUpperCase(),
+        stock: Math.max(0, Math.round(Number(it.stock ?? it.cantidad) || 0)),
+        venta: Math.max(0, Math.round(Number(it.venta ?? it.precio) || 0)),
+        foto: it.foto || ''
+      })).filter(it => it.producto);
+    } catch (e) {
+      rawItems = [];
+    }
+  }
+
+  if (!rawItems.length) {
+    const lines = src.split(/\r?\n/);
+    for (const line of lines) {
+      const parsed = parseBulkInventoryLine(line);
+      if (parsed) rawItems.push(parsed);
+    }
+  }
+
+  // Deduplicación interna por nombre normalizado (suma stocks y conserva último precio/código válido)
+  const dedupMap = new Map();
+  let duplicatesCollapsed = 0;
+
+  rawItems.forEach(item => {
+    const key = normalizeProductName(item.producto);
+    if (!key) return;
+    if (dedupMap.has(key)) {
+      duplicatesCollapsed++;
+      const prev = dedupMap.get(key);
+      prev.stock = (Number(prev.stock) || 0) + (Number(item.stock) || 0);
+      if (item.venta > 0) prev.venta = item.venta;
+      if (item.codigo) prev.codigo = item.codigo;
+      if (item.foto) prev.foto = item.foto;
+    } else {
+      dedupMap.set(key, { ...item });
+    }
+  });
+
+  return { items: Array.from(dedupMap.values()), duplicatesCollapsed };
+}
+
+function openInvImportModal() {
+  resetInvImportModalForm();
+  document.getElementById('inv-import-modal').style.display = 'flex';
+  setTimeout(() => {
+    const ta = document.getElementById('inv-import-text');
+    if (ta) ta.focus();
+  }, 60);
+}
+
+function resetInvImportModalForm() {
+  const form = document.getElementById('inv-import-form');
+  if (form) form.reset();
+  const prevEl = document.getElementById('inv-import-preview');
+  if (prevEl) prevEl.style.display = 'none';
+  const warnEl = document.getElementById('inv-import-replace-warn');
+  if (warnEl) warnEl.style.display = 'none';
+}
+
+function updateInvImportPreview() {
+  const mode = document.getElementById('inv-import-mode')?.value || 'MERGE';
+  const raw = document.getElementById('inv-import-text')?.value || '';
+  const warnEl = document.getElementById('inv-import-replace-warn');
+  const prevEl = document.getElementById('inv-import-preview');
+  if (warnEl) warnEl.style.display = mode === 'REPLACE' ? 'block' : 'none';
+  if (!prevEl) return;
+
+  if (!raw.trim()) {
+    prevEl.style.display = 'none';
+    return;
+  }
+
+  const { items, duplicatesCollapsed } = parseBulkInventoryText(raw);
+  if (!items.length) {
+    prevEl.innerHTML = 'No se detectaron productos válidos todavía.';
+    prevEl.style.display = 'block';
+    return;
+  }
+
+  const dupInfo = duplicatesCollapsed > 0 ? ` · ${duplicatesCollapsed} repetido(s) unificado(s)` : '';
+  if (mode === 'REPLACE') {
+    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${dupInfo}. Se reemplazará el inventario actual (${db.inv.length} productos).`;
+  } else {
+    let updateCount = 0;
+    let addCount = 0;
+    items.forEach(it => {
+      if (findExactInventoryMatch(it.producto, it.codigo)) updateCount++;
+      else addCount++;
+    });
+    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${dupInfo}: <strong class="text-amber">${updateCount}</strong> se actualizarán y <strong class="text-green">${addCount}</strong> se agregarán sin duplicar.`;
+  }
+  prevEl.style.display = 'block';
+}
+
+async function applyInvBulkImport(e) {
+  e.preventDefault();
+  const mode = document.getElementById('inv-import-mode')?.value || 'MERGE';
+  const raw = document.getElementById('inv-import-text')?.value || '';
+  const { items, duplicatesCollapsed } = parseBulkInventoryText(raw);
+
+  if (!items.length) {
+    showToast('Pegá al menos un producto válido para importar');
+    return;
+  }
+
+  if (mode === 'REPLACE') {
+    const ok = confirm(`⚠️ ATENCIÓN: Vas a reemplazar TODO el inventario actual (${db.inv.length} productos) por esta nueva lista de ${items.length} productos.\n\nNo se borrarán ni tocarán clientes, movimientos, pedidos ni tareas.\n\n¿Confirmás reemplazar todo el inventario?`);
+    if (!ok) return;
+
+    const oldInv = [...(db.inv || [])];
+    const nextInv = [];
+    items.forEach(it => {
+      const oldMatch = oldInv.find(p =>
+        (it.codigo && String(p.codigo || '').toUpperCase() === it.codigo) ||
+        normalizeProductName(p.producto) === normalizeProductName(it.producto)
+      );
+      const code = (it.codigo && !nextInv.some(p => p.codigo === it.codigo))
+        ? it.codigo
+        : getNextProductCode(nextInv);
+      const entry = {
+        codigo: code,
+        producto: it.producto,
+        stock: Math.max(0, Number(it.stock) || 0),
+        costo: oldMatch ? (Number(oldMatch.costo) || 0) : 0,
+        venta: Math.max(0, Number(it.venta) || 0)
+      };
+      const foto = it.foto || (oldMatch ? oldMatch.foto : '');
+      if (foto) entry.foto = foto;
+      nextInv.push(entry);
+    });
+
+    db.inv = nextInv;
+    closeModal('inv-import-modal');
+    await persistData();
+    const msg = `✅ Inventario reemplazado: ${nextInv.length} productos${duplicatesCollapsed ? ` (${duplicatesCollapsed} duplicados unificados)` : ''}`;
+    showInvStockFeedback(msg);
+    showToast(msg);
+    return;
+  }
+
+  // MODO FUSIONAR (MERGE)
+  let updated = 0;
+  let added = 0;
+
+  items.forEach(it => {
+    const existing = findExactInventoryMatch(it.producto, it.codigo);
+    if (existing) {
+      existing.stock = Math.max(0, Number(it.stock) || 0);
+      if (it.venta > 0) existing.venta = Number(it.venta);
+      if (it.foto && !existing.foto) existing.foto = it.foto;
+      updated++;
+    } else {
+      const code = (it.codigo && !db.inv.some(p => p.codigo === it.codigo))
+        ? it.codigo
+        : getNextProductCode(db.inv);
+      const entry = {
+        codigo: code,
+        producto: it.producto,
+        stock: Math.max(0, Number(it.stock) || 0),
+        costo: 0,
+        venta: Math.max(0, Number(it.venta) || 0)
+      };
+      if (it.foto) entry.foto = it.foto;
+      db.inv.unshift(entry);
+      added++;
+    }
+  });
+
+  closeModal('inv-import-modal');
+  await persistData();
+  const msg = `✅ Lista aplicada sin duplicar: ${updated} actualizados, ${added} nuevos`;
+  showInvStockFeedback(msg);
+  showToast(msg);
 }
 
 function adjustStock(codigo, delta) {
@@ -5856,6 +7207,9 @@ function resetProductModalForm() {
   if (document.getElementById('prod-nombre')) document.getElementById('prod-nombre').value = '';
   if (document.getElementById('prod-stock')) document.getElementById('prod-stock').value = 0;
   if (document.getElementById('prod-venta')) document.getElementById('prod-venta').value = 0;
+  if (document.getElementById('prod-foto-input')) document.getElementById('prod-foto-input').value = '';
+  currentProductModalFoto = '';
+  renderProductModalPhotoPreview();
 }
 
 function openProductModal(codigo = null) {
@@ -5869,6 +7223,8 @@ function openProductModal(codigo = null) {
     document.getElementById('prod-nombre').value = prod.producto;
     document.getElementById('prod-stock').value = Number(prod.stock) || 0;
     document.getElementById('prod-venta').value = Number(prod.venta) || 0;
+    currentProductModalFoto = prod.foto || '';
+    renderProductModalPhotoPreview();
   } else {
     document.getElementById('product-modal-title').textContent = 'Nuevo Artículo de Stock';
     resetProductModalForm();
@@ -5890,17 +7246,22 @@ function saveProduct(e) {
       prod.producto = nombre;
       prod.stock = stock;
       prod.venta = venta;
+      if (currentProductModalFoto) prod.foto = currentProductModalFoto;
+      else delete prod.foto;
     }
     showInvStockFeedback(`✅ Stock actualizado (${nombre}: ${stock} u.)`);
     showToast('✅ Artículo actualizado');
   } else {
-    db.inv.unshift({
-      codigo: customCode || ('ART-' + String(db.inv.length + 1).padStart(3, '0')),
+    const newCode = customCode || getNextProductCode(db.inv);
+    const newProd = {
+      codigo: newCode,
       producto: nombre,
       stock,
       costo: 0,
       venta
-    });
+    };
+    if (currentProductModalFoto) newProd.foto = currentProductModalFoto;
+    db.inv.unshift(newProd);
     showInvStockFeedback(`✅ Producto agregado al stock (${nombre}: ${stock} u.)`);
     showToast('✅ Producto agregado al stock');
   }
@@ -5929,6 +7290,8 @@ function closeModal(id) {
     resetProductModalForm();
   } else if (id === 'quick-add-stock-modal') {
     resetQuickAddStockForm();
+  } else if (id === 'inv-import-modal') {
+    resetInvImportModalForm();
   } else if (id === 'task-modal') {
     resetEditTaskForm();
   } else if (id === 'edit-op-modal') {

@@ -734,10 +734,44 @@
             <h2>📦 Stock</h2>
             <span id="inv-filter-count" class="trend-pill">0 productos</span>
           </div>
-          <button type="button" class="btn-primary inv-new-btn" onclick="openProductModal()">+ Producto</button>
+          <div class="inv-head-actions">
+            <button type="button" class="btn-ghost inv-import-btn" onclick="openInvImportModal()">📥 Importar / Reemplazar Lista</button>
+            <button type="button" class="btn-primary inv-new-btn" onclick="openProductModal()">+ Producto</button>
+          </div>
         </div>
 
         <div id="inv-stock-feedback" class="inline-alert inline-alert-success" style="display:none;"></div>
+
+        <!-- CARGA RÁPIDA / LOTE INTELIGENTE DE STOCK -->
+        <div class="voice-box inv-voice-box" id="inv-audio-dropzone">
+          <div class="voice-head">
+            <button type="button" class="inv-voice-toggle-btn" id="inv-voice-toggle-btn" onclick="toggleInvVoiceBox()" aria-expanded="true">
+              <span>⚡ Carga Rápida / Lote de Stock</span>
+              <span id="inv-voice-chevron">▾</span>
+            </button>
+            <div class="inv-voice-head-btns">
+              <label class="btn-audio-upload" title="Subir audio de WhatsApp">
+                📎 Audio
+                <input type="file" id="inv-wa-audio-file" accept="audio/*,.ogg,.opus,.m4a,.mp3,.wav" onchange="handleInvAudioFileSelect(event)" hidden />
+              </label>
+              <button type="button" class="btn-mic" id="inv-btn-mic" onclick="startInvDictation()">🎙️ Dictar</button>
+            </div>
+          </div>
+
+          <div id="inv-voice-body">
+            <div class="drop-hint" id="inv-drop-hint-text">
+              Ingresá stock, cambiá precios, creá productos o eliminá (con detección anti-duplicados)
+            </div>
+
+            <textarea id="inv-voice-input" rows="2" placeholder="Ej: Entraron 12 filos Gillette, subir polvo texturizador a $8500, producto nuevo: Cera Mate $7000 stock 20, eliminar ART-014"></textarea>
+            <div class="inv-voice-actions">
+              <button type="button" id="inv-btn-parse" class="btn-primary btn-full" onclick="parseInvSmartCommand()">✨ Interpretar Stock</button>
+            </div>
+
+            <div id="inv-quick-single-preview" class="quick-preview-card" style="display:none;"></div>
+            <div id="inv-batch-review-container" style="display:none; margin-top:10px;"></div>
+          </div>
+        </div>
 
         <div class="inv-sticky-toolbar">
           <div class="inv-search-wrap search-input-box">
@@ -1116,7 +1150,48 @@
           <label>Precio de Venta ($) *</label>
           <input type="number" id="prod-venta" value="6000" min="0" step="any" required />
         </div>
+        <div class="form-group">
+          <label>Foto del Producto (opcional)</label>
+          <div class="prod-photo-field">
+            <label class="task-upload-btn" style="margin:0;">
+              📷 <span id="prod-foto-btn-label">Subir foto</span>
+              <input type="file" id="prod-foto-input" accept="image/*" onchange="handleProductImageSelect(event)" hidden />
+            </label>
+            <div id="prod-foto-preview-wrap" class="prod-foto-preview-wrap" style="display:none;">
+              <img id="prod-foto-preview-img" src="" alt="Vista previa" onclick="openCurrentProductModalLightbox()" title="Tocar para ampliar" />
+              <button type="button" class="btn-sm btn-danger-outline" onclick="removeProductModalPhoto()">✕ Quitar foto</button>
+            </div>
+          </div>
+        </div>
         <button type="submit" class="btn-primary btn-full">Guardar Artículo</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 3C: IMPORTAR / REEMPLAZAR LISTA MASIVA DE STOCK -->
+  <div id="inv-import-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card glass-card modal-wide">
+      <div class="panel-head">
+        <h3>📥 Importar / Reemplazar Lista de Stock</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('inv-import-modal')">✕</button>
+      </div>
+      <form id="inv-import-form" onsubmit="applyInvBulkImport(event)" class="styled-form">
+        <div class="form-group">
+          <label for="inv-import-mode">Modo de importación</label>
+          <select id="inv-import-mode" onchange="updateInvImportPreview()">
+            <option value="MERGE">Actualizar y agregar sin duplicar (Fusionar)</option>
+            <option value="REPLACE">Reemplazar todo el inventario actual</option>
+          </select>
+        </div>
+        <div id="inv-import-replace-warn" class="inline-alert inline-alert-warn" style="display:none;">
+          ⚠️ El modo Reemplazar sustituirá únicamente la lista de Stock (db.inv), sin tocar clientes, ventas, pedidos ni tareas.
+        </div>
+        <div class="form-group">
+          <label for="inv-import-text">Pegá tu lista de productos (texto libre, CSV o JSON)</label>
+          <textarea id="inv-import-text" rows="6" oninput="updateInvImportPreview()" placeholder="Un producto por línea. Ejemplos:&#10;10x Capa Barbería $8000&#10;Filos Gillette | 24 | 4500&#10;ART-003, Polvo Texturizador, 15, 8500"></textarea>
+        </div>
+        <div id="inv-import-preview" class="field-hint-box" style="display:none;"></div>
+        <button type="submit" class="btn-primary btn-full">✅ Aplicar Lista al Stock</button>
       </form>
     </div>
   </div>
