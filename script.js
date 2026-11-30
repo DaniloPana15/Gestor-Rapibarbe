@@ -18,6 +18,10 @@ let activeTaskFilter = 'PENDIENTES';
 let activeReportZone = 'TODAS';
 let activeInvFilter = 'TODOS';
 let invFeedbackTimer = null;
+const selectedInvCodes = new Set();
+let activeInvSummaryScope = 'ALL';
+let activeInvSummaryBasis = 'STOCK';
+let lastEditedInvFlash = null;
 let currentProductModalFoto = '';
 let invQuickSingleDraft = null;
 let invPendingBatchOps = [];
@@ -41,6 +45,17 @@ let lastSyncAt = '';
 let cachedGeminiModel = '';
 
 const fmtMoney = (n) => '$' + Math.max(0, Math.round(Number(n) || 0)).toLocaleString('es-AR');
+const fmtInvProfit = (n) => {
+  const num = Math.round(Number(n) || 0);
+  if (num < 0) return '-$' + Math.abs(num).toLocaleString('es-AR');
+  return '$' + num.toLocaleString('es-AR');
+};
+function calcInvMarginPct(costo, venta) {
+  const c = Number(costo) || 0;
+  const v = Number(venta) || 0;
+  if (c <= 0) return null;
+  return Math.round(((v - c) / c) * 100);
+}
 const fmtSignedMoney = (n) => fmtMoney(n);
 const todayISO = () => new Date().toISOString().split('T')[0];
 
@@ -5852,13 +5867,13 @@ function showInvStockFeedback(msg) {
   }, 3200);
 }
 
-function renderInventory() {
+function getFilteredInventoryItems() {
   const searchEl = document.getElementById('inv-search');
   const rawQ = (searchEl ? searchEl.value : '').trim();
   const normQ = stripAccents(rawQ).toUpperCase();
   toggleSearchClearBtn('inv-search');
 
-  const items = (db.inv || []).filter(i => {
+  return (db.inv || []).filter(i => {
     const prodNorm = stripAccents(i.producto || '').toUpperCase();
     const codNorm = stripAccents(i.codigo || '').toUpperCase();
     const catNorm = stripAccents(i.categoria || '').toUpperCase();
@@ -5870,23 +5885,275 @@ function renderInventory() {
     if (activeInvFilter === 'SIN_STOCK') return st <= 0;
     return true;
   });
+}
+
+function pruneInvSelection() {
+  const validCodes = new Set((db.inv || []).map(i => String(i.codigo || '')));
+  Array.from(selectedInvCodes).forEach(code => {
+    if (!validCodes.has(code)) selectedInvCodes.delete(code);
+  });
+}
+
+function setInvSummaryScope(scope) {
+  activeInvSummaryScope = scope === 'SELECTED' ? 'SELECTED' : 'ALL';
+  renderInventorySummary();
+}
+
+function setInvSummaryBasis(basis) {
+  activeInvSummaryBasis = basis === 'UNIT' ? 'UNIT' : 'STOCK';
+  renderInventorySummary();
+}
+
+function clearInvSelection() {
+  selectedInvCodes.clear();
+  activeInvSummaryScope = 'ALL';
+  renderInventory();
+}
+
+function toggleInvRowSelection(codigo, checked) {
+  const code = String(codigo || '');
+  if (!code) return;
+  if (checked) {
+    selectedInvCodes.add(code);
+    activeInvSummaryScope = 'SELECTED';
+  } else {
+    selectedInvCodes.delete(code);
+    if (selectedInvCodes.size === 0) activeInvSummaryScope = 'ALL';
+  }
+  renderInventory();
+}
+
+function toggleSelectAllVisibleInv(checked) {
+  const visibleItems = getFilteredInventoryItems();
+  visibleItems.forEach(item => {
+    const code = String(item.codigo || '');
+    if (!code) return;
+    if (checked) selectedInvCodes.add(code);
+    else selectedInvCodes.delete(code);
+  });
+  if (checked && selectedInvCodes.size > 0) {
+    activeInvSummaryScope = 'SELECTED';
+  } else if (selectedInvCodes.size === 0) {
+    activeInvSummaryScope = 'ALL';
+  }
+  renderInventory();
+}
+
+function renderInventorySummary(filteredItemsArg = null) {
+  pruneInvSelection();
+  const visibleItems = Array.isArray(filteredItemsArg) ? filteredItemsArg : getFilteredInventoryItems();
+  const selectedCount = selectedInvCodes.size;
+
+  const isSelectedScope = activeInvSummaryScope === 'SELECTED';
+  const targetItems = isSelectedScope
+    ? (db.inv || []).filter(i => selectedInvCodes.has(String(i.codigo || '')))
+    : visibleItems;
+
+  const scopeAllBtn = document.getElementById('inv-scope-all-btn');
+  const scopeSelBtn = document.getElementById('inv-scope-selected-btn');
+  const clearSelBtn = document.getElementById('inv-clear-selection-btn');
+  const selCountEl = document.getElementById('inv-selected-count');
+  const emptyHintEl = document.getElementById('inv-selection-empty-hint');
+  const scopeDescEl = document.getElementById('inv-summary-scope-desc');
+
+  if (selCountEl) selCountEl.textContent = String(selectedCount);
+  if (scopeAllBtn) scopeAllBtn.classList.toggle('active', !isSelectedScope);
+  if (scopeSelBtn) scopeSelBtn.classList.toggle('active', isSelectedScope);
+  if (clearSelBtn) clearSelBtn.style.display = selectedCount > 0 ? 'inline-flex' : 'none';
+  if (emptyHintEl) emptyHintEl.style.display = (isSelectedScope && selectedCount === 0) ? 'block' : 'none';
+
+  const basisStockBtn = document.getElementById('inv-basis-stock-btn');
+  const basisUnitBtn = document.getElementById('inv-basis-unit-btn');
+  const isUnitBasis = activeInvSummaryBasis === 'UNIT';
+  if (basisStockBtn) basisStockBtn.classList.toggle('active', !isUnitBasis);
+  if (basisUnitBtn) basisUnitBtn.classList.toggle('active', isUnitBasis);
+
+  if (scopeDescEl) {
+    const qtyTxt = `${targetItems.length} ${targetItems.length === 1 ? 'producto' : 'productos'}`;
+    scopeDescEl.textContent = isSelectedScope
+      ? `Sumando ${qtyTxt} marcados manualmente`
+      : `Sumando ${qtyTxt}${visibleItems.length < (db.inv || []).length ? ' (según filtro actual)' : ''}`;
+  }
+
+  let stockCosto = 0;
+  let stockVenta = 0;
+  let stockGanancia = 0;
+  let unitCosto = 0;
+  let unitVenta = 0;
+  let unitGanancia = 0;
+  let totalUnidades = 0;
+
+  targetItems.forEach(item => {
+    const st = Math.max(0, Number(item.stock) || 0);
+    const costo = Math.max(0, Number(item.costo) || 0);
+    const venta = Math.max(0, Number(item.venta) || 0);
+    const gan = venta - costo;
+
+    totalUnidades += st;
+    stockCosto += costo * st;
+    stockVenta += venta * st;
+    stockGanancia += gan * st;
+
+    unitCosto += costo;
+    unitVenta += venta;
+    unitGanancia += gan;
+  });
+
+  const mainCosto = isUnitBasis ? unitCosto : stockCosto;
+  const mainVenta = isUnitBasis ? unitVenta : stockVenta;
+  const mainGanancia = isUnitBasis ? unitGanancia : stockGanancia;
+
+  const incCosto = document.getElementById('inv-chk-sum-costo')?.checked ?? true;
+  const incVenta = document.getElementById('inv-chk-sum-venta')?.checked ?? true;
+  const incGanancia = document.getElementById('inv-chk-sum-ganancia')?.checked ?? true;
+
+  let totalSeleccionado = 0;
+  let equivSeleccionado = 0;
+  const activeLabels = [];
+
+  if (incCosto) {
+    totalSeleccionado += mainCosto;
+    equivSeleccionado += isUnitBasis ? stockCosto : unitCosto;
+    activeLabels.push('Costo');
+  }
+  if (incVenta) {
+    totalSeleccionado += mainVenta;
+    equivSeleccionado += isUnitBasis ? stockVenta : unitVenta;
+    activeLabels.push('Venta');
+  }
+  if (incGanancia) {
+    totalSeleccionado += mainGanancia;
+    equivSeleccionado += isUnitBasis ? stockGanancia : unitGanancia;
+    activeLabels.push('Ganancia');
+  }
+
+  const totalValEl = document.getElementById('inv-summary-total-val');
+  const totalTagsEl = document.getElementById('inv-summary-active-tags');
+  const totalSubEl = document.getElementById('inv-summary-total-sub');
+  if (totalValEl) {
+    totalValEl.textContent = fmtInvProfit(totalSeleccionado);
+    totalValEl.classList.toggle('text-red', totalSeleccionado < 0);
+  }
+  if (totalTagsEl) {
+    totalTagsEl.textContent = activeLabels.length
+      ? `Sumando: ${activeLabels.join(' + ')}`
+      : 'Ninguno seleccionado';
+  }
+  if (totalSubEl) {
+    totalSubEl.textContent = isUnitBasis
+      ? `Valorizado por stock (${totalUnidades} u.): ${fmtInvProfit(equivSeleccionado)}`
+      : `Equivalente unitario (1 c/u): ${fmtInvProfit(equivSeleccionado)} · ${totalUnidades} u. en stock`;
+  }
+
+  const costoValEl = document.getElementById('inv-sum-costo-val');
+  const costoEquivEl = document.getElementById('inv-sum-costo-equiv');
+  if (costoValEl) costoValEl.textContent = fmtMoney(mainCosto);
+  if (costoEquivEl) costoEquivEl.textContent = isUnitBasis ? `Por stock: ${fmtMoney(stockCosto)}` : `1 unidad c/u: ${fmtMoney(unitCosto)}`;
+
+  const ventaValEl = document.getElementById('inv-sum-venta-val');
+  const ventaEquivEl = document.getElementById('inv-sum-venta-equiv');
+  if (ventaValEl) ventaValEl.textContent = fmtMoney(mainVenta);
+  if (ventaEquivEl) ventaEquivEl.textContent = isUnitBasis ? `Por stock: ${fmtMoney(stockVenta)}` : `1 unidad c/u: ${fmtMoney(unitVenta)}`;
+
+  const ganValEl = document.getElementById('inv-sum-ganancia-val');
+  const ganEquivEl = document.getElementById('inv-sum-ganancia-equiv');
+  if (ganValEl) {
+    ganValEl.textContent = fmtInvProfit(mainGanancia);
+    ganValEl.classList.remove('text-green', 'text-red', 'muted');
+    ganValEl.classList.add(mainGanancia > 0 ? 'text-green' : (mainGanancia < 0 ? 'text-red' : 'muted'));
+  }
+  if (ganEquivEl) ganEquivEl.textContent = isUnitBasis ? `Por stock: ${fmtInvProfit(stockGanancia)}` : `1 unidad c/u: ${fmtInvProfit(unitGanancia)}`;
+
+  document.getElementById('inv-card-chk-costo')?.classList.toggle('report-card-off', !incCosto);
+  document.getElementById('inv-card-chk-venta')?.classList.toggle('report-card-off', !incVenta);
+  document.getElementById('inv-card-chk-ganancia')?.classList.toggle('report-card-off', !incGanancia);
+}
+
+function isInvCellFlashing(codigo, field) {
+  if (!lastEditedInvFlash) return false;
+  if (Date.now() > lastEditedInvFlash.until) {
+    lastEditedInvFlash = null;
+    return false;
+  }
+  return lastEditedInvFlash.codigo === codigo && lastEditedInvFlash.field === field;
+}
+
+function renderInvPriceButtonHtml(item, field, isMobile = false) {
+  const safeCode = escapeAttr(item.codigo);
+  const val = Math.max(0, Math.round(Number(item[field]) || 0));
+  const isCosto = field === 'costo';
+  const titleTxt = isCosto
+    ? 'Lo que pagás (Costo) · Tocá para editar rápido'
+    : 'A cuánto lo vendés (Venta) · Tocá para editar rápido';
+
+  if (isCosto && val <= 0) {
+    return `<button type="button" class="inv-inline-price-btn inv-inline-price-btn--empty ${isMobile ? 'inv-inline-price-btn--mobile' : ''}" data-inv-code="${safeCode}" data-inv-field="costo" onclick="startInlinePriceEdit(this, '${safeCode}', 'costo')" title="${titleTxt}"><span>Sin costo cargado · Tocá para agregar</span> <span class="inv-pencil-hint" aria-hidden="true">✎</span></button>`;
+  }
+
+  return `<button type="button" class="inv-inline-price-btn ${isMobile ? 'inv-inline-price-btn--mobile' : ''}" data-inv-code="${safeCode}" data-inv-field="${field}" onclick="startInlinePriceEdit(this, '${safeCode}', '${field}')" title="${titleTxt}"><span>${fmtMoney(val)}</span> <span class="inv-pencil-hint" aria-hidden="true">✎</span></button>`;
+}
+
+function renderInvProfitHtml(item, isMobile = false) {
+  const costo = Math.max(0, Number(item.costo) || 0);
+  const venta = Math.max(0, Number(item.venta) || 0);
+  const gan = venta - costo;
+  const marginPct = calcInvMarginPct(costo, venta);
+  const colorCls = gan > 0 ? 'text-green' : (gan < 0 ? 'text-red' : 'muted');
+  const marginStr = marginPct !== null ? `${marginPct > 0 ? '+' : ''}${marginPct}% margen` : '';
+
+  if (isMobile) {
+    return `
+      <div class="inv-profit-val ${colorCls}">${fmtInvProfit(gan)}</div>
+      ${gan < 0
+        ? `<div class="inv-profit-warn">Estás perdiendo dinero en este ítem</div>`
+        : (marginStr ? `<div class="inv-profit-margin">${marginStr}</div>` : `<div class="inv-profit-margin muted">Sin costo base</div>`)
+      }
+    `;
+  }
+
+  return `
+    <div class="inv-profit-cell-wrap">
+      <span class="inv-profit-val ${colorCls}">${fmtInvProfit(gan)}</span>
+      ${marginStr ? `<span class="inv-profit-margin ${gan < 0 ? 'text-red' : ''}">${marginStr}</span>` : ''}
+      ${gan < 0 ? `<div class="inv-profit-warn">Estás perdiendo dinero en este ítem</div>` : ''}
+    </div>
+  `;
+}
+
+function renderInventory() {
+  pruneInvSelection();
+  const items = getFilteredInventoryItems();
 
   const countEl = document.getElementById('inv-filter-count');
   if (countEl) {
     countEl.textContent = `${items.length} ${items.length === 1 ? 'producto' : 'productos'}`;
   }
 
+  const selectAllEl = document.getElementById('inv-select-all-chk');
+  if (selectAllEl) {
+    const visibleSelectedCount = items.filter(i => selectedInvCodes.has(String(i.codigo || ''))).length;
+    selectAllEl.checked = items.length > 0 && visibleSelectedCount === items.length;
+    selectAllEl.indeterminate = visibleSelectedCount > 0 && visibleSelectedCount < items.length;
+  }
+
   const tbody = document.getElementById('inv-body');
   if (tbody) {
     tbody.innerHTML = items.length ? items.map(i => {
       const st = Number(i.stock) || 0;
-      const stClass = st <= 0 ? 'text-red' : (st <= 3 ? 'text-amber' : 'text-green');
       const badgeCls = st <= 0 ? 'inv-badge-zero' : (st <= 3 ? 'inv-badge-low' : 'inv-badge-ok');
       const stLabel = st <= 0 ? 'Agotado (0)' : `${st} u.`;
       const safeCode = escapeAttr(i.codigo);
+      const isChecked = selectedInvCodes.has(String(i.codigo || ''));
       const thumbHtml = renderInvThumbHtml(i);
+      const flashCostoCls = isInvCellFlashing(i.codigo, 'costo') ? 'inv-cell-flash' : '';
+      const flashVentaCls = isInvCellFlashing(i.codigo, 'venta') ? 'inv-cell-flash' : '';
+      const flashProfitCls = (flashCostoCls || flashVentaCls) ? 'inv-cell-flash' : '';
+
       return `
-        <tr>
+        <tr class="${isChecked ? 'inv-row-selected' : ''}">
+          <td class="inv-col-chk">
+            <input type="checkbox" class="inv-row-chk" ${isChecked ? 'checked' : ''} onchange="toggleInvRowSelection('${safeCode}', this.checked)" aria-label="Seleccionar ${escapeAttr(i.producto)}" title="Marcar para sumar en el resumen" />
+          </td>
           <td class="muted">${safeCode}</td>
           <td>
             <div class="inv-prod-cell">
@@ -5900,8 +6167,14 @@ function renderInventory() {
           <td class="text-center">
             <button type="button" class="inv-stock-badge inv-stock-badge-sm ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para movimiento de stock">${stLabel}</button>
           </td>
-          <td class="text-right ${stClass === 'text-red' ? 'font-bold' : ''}">
-            <button type="button" class="inv-inline-price-btn" onclick="startInlinePriceEdit(this, '${safeCode}')" title="Clic para editar precio rápido">${fmtMoney(i.venta)}</button>
+          <td class="text-right inv-price-td ${flashCostoCls}">
+            <div class="inv-inline-price-slot">${renderInvPriceButtonHtml(i, 'costo', false)}</div>
+          </td>
+          <td class="text-right inv-price-td ${flashVentaCls}">
+            <div class="inv-inline-price-slot">${renderInvPriceButtonHtml(i, 'venta', false)}</div>
+          </td>
+          <td class="text-right inv-profit-td ${flashProfitCls}">
+            ${renderInvProfitHtml(i, false)}
           </td>
           <td class="text-right" style="white-space:nowrap;">
             <div class="stock-stepper">
@@ -5913,7 +6186,7 @@ function renderInventory() {
           </td>
         </tr>
       `;
-    }).join('') : `<tr><td colspan="5" class="text-center muted" style="padding:24px;">No hay productos que coincidan con este filtro.</td></tr>`;
+    }).join('') : `<tr><td colspan="8" class="text-center muted" style="padding:24px;">No hay productos que coincidan con este filtro.</td></tr>`;
   }
 
   const cardsEl = document.getElementById('inv-cards-list');
@@ -5923,26 +6196,48 @@ function renderInventory() {
       const badgeCls = st <= 0 ? 'inv-badge-zero' : (st <= 3 ? 'inv-badge-low' : 'inv-badge-ok');
       const stLabel = st <= 0 ? 'Agotado · 0' : (st <= 3 ? `Bajo · ${st} u.` : `Stock · ${st} u.`);
       const safeCode = escapeAttr(i.codigo);
+      const isChecked = selectedInvCodes.has(String(i.codigo || ''));
       const metaSub = i.categoria ? `${escapeAttr(i.categoria)} · ${safeCode}` : safeCode;
       const thumbHtml = renderInvThumbHtml(i);
+      const flashCostoCls = isInvCellFlashing(i.codigo, 'costo') ? 'inv-cell-flash' : '';
+      const flashVentaCls = isInvCellFlashing(i.codigo, 'venta') ? 'inv-cell-flash' : '';
+      const flashProfitCls = (flashCostoCls || flashVentaCls) ? 'inv-cell-flash' : '';
+      const gan = (Number(i.venta) || 0) - (Number(i.costo) || 0);
+      const profitTileState = gan > 0 ? 'is-positive' : (gan < 0 ? 'is-negative' : '');
 
       return `
-        <div class="inv-card">
+        <div class="inv-card ${isChecked ? 'inv-card-selected' : ''}">
           <div class="inv-card-top">
             <div class="inv-card-title-wrap">
+              <label class="inv-card-chk-wrap" title="Marcar para sumar en el resumen">
+                <input type="checkbox" class="inv-row-chk" ${isChecked ? 'checked' : ''} onchange="toggleInvRowSelection('${safeCode}', this.checked)" aria-label="Seleccionar ${escapeAttr(i.producto)}" />
+              </label>
               ${thumbHtml}
-              <div class="inv-card-title">${escapeAttr(i.producto)}</div>
+              <div style="min-width:0; flex:1;">
+                <div class="inv-card-title">${escapeAttr(i.producto)}</div>
+                <div class="inv-card-sub">${metaSub}</div>
+              </div>
             </div>
             <button type="button" class="inv-stock-badge ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para movimiento de stock">${stLabel}</button>
           </div>
-          <div class="inv-card-bottom">
-            <div class="inv-card-meta">
-              <div class="inv-card-price">
-                <button type="button" class="inv-inline-price-btn" onclick="startInlinePriceEdit(this, '${safeCode}')" title="Tocar para editar precio">${fmtMoney(i.venta)}</button>
-              </div>
-              <div class="inv-card-sub">${metaSub}</div>
+
+          <div class="inv-card-prices-grid">
+            <div class="inv-price-tile ${flashCostoCls}">
+              <span class="inv-price-tile-label" title="Lo que pagás (Costo)">Costo</span>
+              <div class="inv-price-tile-slot">${renderInvPriceButtonHtml(i, 'costo', true)}</div>
             </div>
-            <div class="inv-card-actions">
+            <div class="inv-price-tile ${flashVentaCls}">
+              <span class="inv-price-tile-label" title="A cuánto lo vendés (Venta)">Venta</span>
+              <div class="inv-price-tile-slot">${renderInvPriceButtonHtml(i, 'venta', true)}</div>
+            </div>
+            <div class="inv-price-tile inv-price-tile-profit ${profitTileState} ${flashProfitCls}">
+              <span class="inv-price-tile-label" title="Lo que te queda limpio (Ganancia)">Ganancia</span>
+              ${renderInvProfitHtml(i, true)}
+            </div>
+          </div>
+
+          <div class="inv-card-bottom">
+            <div class="inv-card-actions" style="width:100%; justify-content:flex-end;">
               <button type="button" class="inv-touch-btn inv-touch-step" onclick="adjustStock('${safeCode}', -1)" aria-label="Restar 1" title="Restar 1">−</button>
               <button type="button" class="inv-touch-btn inv-touch-step" onclick="adjustStock('${safeCode}', 1)" aria-label="Sumar 1" title="Sumar 1">+</button>
               <button type="button" class="inv-touch-btn inv-touch-add" onclick="openQuickAddStockModal('${safeCode}')" title="Movimiento de stock">± Stock</button>
@@ -5953,16 +6248,24 @@ function renderInventory() {
       `;
     }).join('') : `<div class="inv-empty-card muted">No hay productos que coincidan con este filtro.</div>`;
   }
+
+  renderInventorySummary(items);
 }
 
-function startInlinePriceEdit(triggerEl, codigo) {
+function startInlinePriceEdit(triggerEl, codigo, field = 'venta') {
+  const cleanField = field === 'costo' ? 'costo' : 'venta';
   const prod = (db.inv || []).find(x => x.codigo === codigo);
   if (!prod || !triggerEl || !triggerEl.parentElement) return;
 
   const container = triggerEl.parentElement;
   if (container.querySelector('.inv-inline-price-input')) return;
 
-  const currentVal = Math.max(0, Math.round(Number(prod.venta) || 0));
+  const inMobileCards = !!container.closest('#inv-cards-list');
+  const currentVal = Math.max(0, Math.round(Number(prod[cleanField]) || 0));
+
+  const wrap = document.createElement('div');
+  wrap.className = 'inv-inline-edit-wrap';
+
   const input = document.createElement('input');
   input.type = 'number';
   input.min = '0';
@@ -5970,38 +6273,67 @@ function startInlinePriceEdit(triggerEl, codigo) {
   input.inputMode = 'decimal';
   input.className = 'inv-inline-price-input';
   input.value = String(currentVal);
-  input.setAttribute('aria-label', `Precio de ${prod.producto}`);
+  input.setAttribute('aria-label', `${cleanField === 'costo' ? 'Costo' : 'Precio de venta'} de ${prod.producto}`);
+
+  const guide = document.createElement('div');
+  guide.className = 'inv-inline-edit-guide';
+  guide.textContent = cleanField === 'costo'
+    ? 'Enter guarda · Tab pasa a Venta · Esc cancela'
+    : 'Enter guarda · Esc cancela';
+
+  wrap.appendChild(input);
+  wrap.appendChild(guide);
 
   let finished = false;
-  const finish = async (save) => {
+  const finish = (save, openVentaAfter = false) => {
     if (finished) return;
     finished = true;
     if (save) {
       const nextVal = Math.max(0, Math.round(Number(input.value) || 0));
       if (nextVal !== currentVal) {
-        prod.venta = nextVal;
-        await persistData();
-        showInvStockFeedback(`✅ Precio actualizado (${prod.producto}: ${fmtMoney(nextVal)})`);
-        showToast(`✅ ${prod.producto}: ${fmtMoney(nextVal)}`);
-        return;
+        prod[cleanField] = nextVal;
+        lastEditedInvFlash = { codigo: prod.codigo, field: cleanField, until: Date.now() + 1800 };
+        persistData();
+        const label = cleanField === 'costo' ? 'Costo' : 'Venta';
+        showInvStockFeedback(`✓ ${label} guardado (${prod.producto}: ${fmtMoney(nextVal)}) · Ganancia actualizada al instante`);
+        showToast(`✓ ${label} guardado · Ganancia actualizada al instante`);
+      } else {
+        renderInventory();
+      }
+    } else {
+      renderInventory();
+    }
+
+    if (openVentaAfter && cleanField === 'costo') {
+      const scopeRoot = inMobileCards
+        ? document.getElementById('inv-cards-list')
+        : document.getElementById('inv-body');
+      if (scopeRoot) {
+        const nextBtn = Array.from(scopeRoot.querySelectorAll('button[data-inv-field="venta"]'))
+          .find(b => b.dataset.invCode === prod.codigo);
+        if (nextBtn) {
+          startInlinePriceEdit(nextBtn, prod.codigo, 'venta');
+        }
       }
     }
-    renderInventory();
   };
 
   input.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') {
       ev.preventDefault();
-      finish(true);
+      finish(true, false);
+    } else if (ev.key === 'Tab' && !ev.shiftKey && cleanField === 'costo') {
+      ev.preventDefault();
+      finish(true, true);
     } else if (ev.key === 'Escape') {
       ev.preventDefault();
-      finish(false);
+      finish(false, false);
     }
   });
-  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('blur', () => finish(true, false));
 
   container.innerHTML = '';
-  container.appendChild(input);
+  container.appendChild(wrap);
   input.focus();
   input.select();
 }
@@ -6050,7 +6382,7 @@ function handleInvAudioFileSelect(e) {
 }
 
 function buildInvExtractionPrompt(extraText = '') {
-  const invList = (db.inv || []).map(p => `${p.codigo}: ${p.producto} (Stock: ${p.stock}, Precio: $${p.venta})`).join('; ');
+  const invList = (db.inv || []).map(p => `${p.codigo}: ${p.producto} (Stock: ${p.stock}, Costo: $${Number(p.costo) || 0}, Venta: $${Number(p.venta) || 0})`).join('; ');
   return `Sos el asistente administrativo de inventario de Rapibarbe (insumos de barbería en Argentina).
 Analizá este audio o texto de novedades de stock y convertilo en una lista de acciones individuales sobre el inventario.
 ${extraText ? `Texto recibido:\n"""\n${extraText}\n"""` : ''}
@@ -6060,8 +6392,8 @@ Inventario actual: [${invList}]
 Reglas estrictas:
 1. Cada acción debe tener "tipo" entre exactamente estos 4 valores:
    - "INGRESO": entra mercadería de un producto EXISTENTE (suma cantidad al stock actual).
-   - "NUEVO": producto que NO existe en el inventario actual. Si el producto ya existe o es muy similar a uno del listado actual, NO uses "NUEVO": usá "INGRESO" (si suma mercadería) o "MODIFICAR" (si cambia precio o stock exacto) con su "targetCodigo".
-   - "MODIFICAR": cambia precio de venta, stock exacto o nombre de un producto existente.
+   - "NUEVO": producto que NO existe en el inventario actual. Si el producto ya existe o es muy similar a uno del listado actual, NO uses "NUEVO": usá "INGRESO" (si suma mercadería) o "MODIFICAR" (si cambia costo, venta o stock exacto) con su "targetCodigo".
+   - "MODIFICAR": cambia precio de costo, precio de venta, stock exacto o nombre de un producto existente.
    - "ELIMINAR": borra un producto del inventario existente.
 2. Si existe coincidencia en el inventario actual, devolvé su código exacto en "targetCodigo" (ej: "ART-004").
 3. Respondé únicamente JSON válido con esta estructura:
@@ -6074,15 +6406,16 @@ Reglas estrictas:
       "nombre": "NOMBRE DEL PRODUCTO",
       "cantidad": 0,
       "stock": null,
-      "precio": null,
+      "costo": null,
+      "venta": null,
       "nota": "detalle corto opcional"
     }
   ]
 }
 Notas de campos:
-- Para INGRESO: "cantidad" = unidades que entraron (>0), "precio" = null (salvo que pida actualizar el precio).
-- Para NUEVO: "stock" = stock inicial (>=0), "precio" = precio de venta (>=0).
-- Para MODIFICAR: "precio" = nuevo precio si se modifica (si no, null), "stock" = nuevo stock exacto si se fija un stock exacto (si no, null), "nombre" = nombre actualizado o actual.
+- Para INGRESO: "cantidad" = unidades que entraron (>0), "costo" = null (salvo que informe costo), "venta" = null (salvo que informe nuevo precio de venta).
+- Para NUEVO: "stock" = stock inicial (>=0), "costo" = precio de costo (>=0, o null si no se menciona), "venta" = precio de venta (>=0).
+- Para MODIFICAR: "costo" = nuevo costo si se modifica (si no, null), "venta" = nuevo precio de venta si se modifica (si no, null), "stock" = nuevo stock exacto si se fija un stock exacto (si no, null), "nombre" = nombre actualizado o actual.
 - Para ELIMINAR: "targetCodigo" y/o "nombre" del producto a borrar.`;
 }
 
@@ -6168,7 +6501,9 @@ function normalizeInvAction(raw) {
   let nombre = String(raw?.nombre || raw?.producto || '').trim().toUpperCase();
   let cantidad = raw?.cantidad !== undefined && raw?.cantidad !== null && raw?.cantidad !== '' ? Math.max(0, Math.round(Number(raw.cantidad) || 0)) : 0;
   let stock = raw?.stock !== undefined && raw?.stock !== null && raw?.stock !== '' ? Math.max(0, Math.round(Number(raw.stock) || 0)) : null;
-  let precio = raw?.precio !== undefined && raw?.precio !== null && raw?.precio !== '' ? Math.max(0, Math.round(Number(raw.precio) || 0)) : null;
+  let costo = raw?.costo !== undefined && raw?.costo !== null && raw?.costo !== '' ? Math.max(0, Math.round(Number(raw.costo) || 0)) : null;
+  const rawVenta = raw?.venta !== undefined ? raw.venta : raw?.precio;
+  let precio = rawVenta !== undefined && rawVenta !== null && rawVenta !== '' ? Math.max(0, Math.round(Number(rawVenta) || 0)) : null;
   let duplicateWarning = '';
 
   let matched = null;
@@ -6191,6 +6526,7 @@ function normalizeInvAction(raw) {
       } else {
         tipo = 'MODIFICAR';
         stock = Number(existing.stock) || 0;
+        if (costo === null) costo = Number(existing.costo) || 0;
         if (precio === null) precio = Number(existing.venta) || 0;
         duplicateWarning = `⚠️ "${existing.producto}" (${existing.codigo}) ya existe en stock. Convertido automáticamente a MODIFICAR para evitar duplicado.`;
       }
@@ -6206,6 +6542,7 @@ function normalizeInvAction(raw) {
       }
       if (tipo === 'MODIFICAR') {
         if (stock === null) stock = Number(matched.stock) || 0;
+        if (costo === null) costo = Number(matched.costo) || 0;
         if (precio === null) precio = Number(matched.venta) || 0;
         if (!nombre) nombre = matched.producto;
       }
@@ -6213,7 +6550,6 @@ function normalizeInvAction(raw) {
         cantidad = stock !== null && stock > 0 ? stock : 1;
       }
     } else if (tipo === 'INGRESO') {
-      // Si intenta ingresar algo con nombre desconocido pero sin match, lo dejamos como INGRESO editable o advertencia clara
       if (cantidad <= 0) cantidad = stock !== null && stock > 0 ? stock : 1;
     }
   }
@@ -6225,11 +6561,45 @@ function normalizeInvAction(raw) {
     nombre: nombre || (matched ? matched.producto : ''),
     cantidad: tipo === 'INGRESO' ? Math.max(1, cantidad || 1) : cantidad,
     stock: stock !== null ? stock : (tipo === 'NUEVO' ? 0 : null),
+    costo: costo !== null ? costo : (tipo === 'NUEVO' ? 0 : null),
     precio: precio !== null ? precio : (tipo === 'NUEVO' ? 0 : null),
     foto: raw?.foto || '',
     nota: String(raw?.nota || '').trim(),
     duplicateWarning
   };
+}
+
+function extractInvCostoAndVentaFromText(rawText, preferCostoIfUnspecified = false) {
+  let body = String(rawText || '');
+  let costo = null;
+  let venta = null;
+
+  const costoMatch = body.match(/\b(?:precio\s+de\s+costo|costo)\s*(?:a|en|:|=)?\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)\b/i);
+  if (costoMatch) {
+    costo = parseArsAmount(costoMatch[1]);
+    body = body.replace(costoMatch[0], ' ');
+  }
+
+  const ventaMatch = body.match(/\b(?:precio\s+de\s+venta|venta|precio)\s*(?:a|en|:|=)?\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)\b/i);
+  if (ventaMatch) {
+    venta = parseArsAmount(ventaMatch[1]);
+    body = body.replace(ventaMatch[0], ' ');
+  }
+
+  const dollarMatch = body.match(/(?:\ba\b|\ben\b)?\s*\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
+  if (dollarMatch) {
+    const val = parseArsAmount(dollarMatch[1]);
+    if (preferCostoIfUnspecified && costo === null && venta === null) {
+      costo = val;
+    } else if (venta === null) {
+      venta = val;
+    } else if (costo === null) {
+      costo = val;
+    }
+    body = body.replace(dollarMatch[0], ' ');
+  }
+
+  return { costo, venta, rest: body };
 }
 
 function splitInvClauses(text) {
@@ -6269,6 +6639,7 @@ function parseInvCommandLocally(text) {
         nombre: matched ? matched.producto : target.toUpperCase(),
         cantidad: 0,
         stock: null,
+        costo: null,
         precio: null
       });
       continue;
@@ -6277,7 +6648,6 @@ function parseInvCommandLocally(text) {
     // 2. PRODUCTO NUEVO
     if (/^(?:producto\s+nuevo|nuevo\s+producto|nuevo|agregar\s+producto|crear\s+producto|alta)\s*:?/i.test(clean)) {
       let body = clean.replace(/^(?:producto\s+nuevo|nuevo\s+producto|nuevo|agregar\s+producto|crear\s+producto|alta)\s*:?\s*/i, '').trim();
-      let precio = 0;
       let stock = 0;
       let codigo = '';
 
@@ -6293,11 +6663,10 @@ function parseInvCommandLocally(text) {
         body = body.replace(stockExplicit[0], ' ');
       }
 
-      const priceExplicit = body.match(/\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i) || body.match(/\b(?:precio|venta|a)\s*:?\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)\b/i);
-      if (priceExplicit) {
-        precio = parseArsAmount(priceExplicit[1]);
-        body = body.replace(priceExplicit[0], ' ');
-      }
+      const extracted = extractInvCostoAndVentaFromText(body, false);
+      body = extracted.rest;
+      const costo = extracted.costo !== null ? extracted.costo : 0;
+      const precio = extracted.venta !== null ? extracted.venta : 0;
 
       const leadingQty = !stockExplicit ? body.match(/^(\d+)\s+(?=[a-zA-ZáéíóúñÁÉÍÓÚÑ])/) : null;
       if (leadingQty) {
@@ -6313,43 +6682,53 @@ function parseInvCommandLocally(text) {
           nombre,
           cantidad: stock,
           stock,
+          costo,
           precio
         });
         continue;
       }
     }
 
-    // 3. MODIFICAR (precio o stock exacto o renombrar)
-    if (/^(?:subir|bajar|cambiar|modificar|actualizar|editar|poner|fijar|precio|stock\s+de)\b/i.test(clean) || /\b(?:nuevo\s+precio|a\s+\$?\s*\d|precio\s*:?\s*\$?\s*\d)\b/i.test(clean)) {
+    // 3. MODIFICAR (costo, venta, stock exacto o renombrar)
+    if (/^(?:subir|bajar|cambiar|modificar|actualizar|editar|poner|fijar|precio|costo|venta|stock\s+de)\b/i.test(clean)
+      || /\b(?:nuevo\s+precio|a\s+\$?\s*\d|precio\s*:?\s*\$?\s*\d|costo\s*:?\s*\$?\s*\d|venta\s*:?\s*\$?\s*\d)\b/i.test(clean)) {
+      const preferCosto = /\bcosto\b/i.test(clean) && !/\b(?:venta|precio)\b/i.test(clean);
       let body = clean
-        .replace(/^(?:subir|bajar|cambiar|modificar|actualizar|editar|poner|fijar)\s+(?:el\s+|la\s+)?(?:precio\s+(?:de\s+|del\s+)?|stock\s+(?:de\s+|del\s+)?)?/i, '')
+        .replace(/^(?:subir|bajar|cambiar|modificar|actualizar|editar|poner|fijar)\s+(?:el\s+|la\s+)?(?:(?:precio\s+de\s+|precio\s+)?(?:venta\s+|costo\s+)?(?:de\s+|del\s+)?|stock\s+(?:de\s+|del\s+)?)?/i, '')
         .trim();
 
-      let precio = null;
-      let stock = null;
+      const extracted = extractInvCostoAndVentaFromText(body, preferCosto);
+      body = extracted.rest;
+      let costo = extracted.costo;
+      let precio = extracted.venta;
 
-      const priceM = body.match(/(?:\ba\b|\bprecio\b|\ben\b)?\s*\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i)
-        || clean.match(/(?:subir|bajar|precio)[^$\d]{1,40}\ba\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
-      if (priceM) {
-        precio = parseArsAmount(priceM[1]);
-        body = body.replace(priceM[0], ' ');
+      if (precio === null && costo === null) {
+        const bareA = clean.match(/(?:subir|bajar|precio|costo)[^$\d]{1,40}\ba\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
+        if (bareA) {
+          const val = parseArsAmount(bareA[1]);
+          if (preferCosto) costo = val;
+          else precio = val;
+          body = body.replace(/\ba\s*\$?\s*[\d.,]+(?:\s*(?:mil|k))?/i, ' ');
+        }
       }
 
+      let stock = null;
       const stockM = body.match(/\b(?:stock|dejar\s+en|fijar\s+en)\s*(?:a|en|:)?\s*(\d+)\b/i);
       if (stockM) {
         stock = Math.max(0, Number(stockM[1]) || 0);
         body = body.replace(stockM[0], ' ');
       }
 
-      const targetText = body.replace(/\b(?:a|en|de|del|el|la|precio|stock)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+      const targetText = body.replace(/\b(?:a|en|de|del|el|la|precio|costo|venta|stock)\b/gi, ' ').replace(/\s+/g, ' ').trim();
       const matched = findBestInventoryMatch(targetText || clean);
-      if (matched && (precio !== null || stock !== null)) {
+      if (matched && (precio !== null || costo !== null || stock !== null)) {
         actions.push({
           tipo: 'MODIFICAR',
           targetCodigo: matched.codigo,
           nombre: matched.producto,
           cantidad: 0,
           stock: stock !== null ? stock : Number(matched.stock) || 0,
+          costo: costo !== null ? costo : Number(matched.costo) || 0,
           precio: precio !== null ? precio : Number(matched.venta) || 0
         });
         continue;
@@ -6361,13 +6740,8 @@ function parseInvCommandLocally(text) {
       || clean.match(/^(\d+)\s*(?:x\s*|u\.?\s*|unidades?\s*(?:de\s+)?)(.+)$/i);
     if (ingresoMatch) {
       const qty = Math.max(1, Number(ingresoMatch[1]) || 1);
-      let rest = ingresoMatch[2].trim();
-      let precio = null;
-      const priceM = rest.match(/\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
-      if (priceM) {
-        precio = parseArsAmount(priceM[1]);
-        rest = rest.replace(priceM[0], ' ').trim();
-      }
+      const extracted = extractInvCostoAndVentaFromText(ingresoMatch[2].trim(), false);
+      const rest = extracted.rest.replace(/\s+/g, ' ').trim();
       const matched = findBestInventoryMatch(rest);
       actions.push({
         tipo: 'INGRESO',
@@ -6375,7 +6749,8 @@ function parseInvCommandLocally(text) {
         nombre: matched ? matched.producto : rest.toUpperCase(),
         cantidad: qty,
         stock: null,
-        precio
+        costo: extracted.costo,
+        precio: extracted.venta
       });
       continue;
     }
@@ -6472,6 +6847,24 @@ function showInvQuickSinglePreview(action) {
   showToast('⚡ 1 acción lista para confirmar');
 }
 
+function getInvActionProfitSummaryText(act) {
+  if (!act || act.tipo === 'ELIMINAR') return '';
+  const matched = act.targetCodigo ? (db.inv || []).find(p => p.codigo === act.targetCodigo) : null;
+  const effCosto = act.costo !== null && act.costo !== undefined && act.costo !== ''
+    ? Math.max(0, Number(act.costo) || 0)
+    : (matched ? Math.max(0, Number(matched.costo) || 0) : 0);
+  const effVenta = act.precio !== null && act.precio !== undefined && act.precio !== ''
+    ? Math.max(0, Number(act.precio) || 0)
+    : (matched ? Math.max(0, Number(matched.venta) || 0) : 0);
+
+  const gan = effVenta - effCosto;
+  const marginPct = calcInvMarginPct(effCosto, effVenta);
+  const cls = gan > 0 ? 'text-green' : (gan < 0 ? 'text-red' : 'muted');
+  const marginTxt = marginPct !== null ? ` (${marginPct > 0 ? '+' : ''}${marginPct}% margen)` : '';
+  const warnTxt = gan < 0 ? ' · Estás perdiendo dinero en este ítem' : '';
+  return `Lo que pagás: <strong>${fmtMoney(effCosto)}</strong> · Vendés: <strong>${fmtMoney(effVenta)}</strong> · Ganancia: <strong class="${cls}">${fmtInvProfit(gan)}${marginTxt}</strong>${warnTxt}`;
+}
+
 function renderInvQuickSingleCard() {
   const box = document.getElementById('inv-quick-single-preview');
   const act = invQuickSingleDraft;
@@ -6533,8 +6926,15 @@ function renderInvQuickSingleCard() {
 
       ${!isDel ? `
       <div class="quick-preview-field">
-        <label for="inv-qs-precio">${isIngreso ? 'Nuevo precio (opcional)' : 'Precio de venta ($)'}</label>
+        <label for="inv-qs-costo">${isIngreso ? 'Costo (opcional)' : 'Lo que pagás · Costo ($)'}</label>
+        <input type="number" id="inv-qs-costo" min="0" step="any" value="${act.costo !== null && act.costo !== undefined ? act.costo : ''}" placeholder="${isIngreso ? 'Mantener actual' : '0'}" oninput="updateInvQuickSingleField('costo', this.value)" />
+      </div>
+      <div class="quick-preview-field">
+        <label for="inv-qs-precio">${isIngreso ? 'Venta (opcional)' : 'A cuánto lo vendés · Venta ($)'}</label>
         <input type="number" id="inv-qs-precio" min="0" step="any" value="${act.precio !== null && act.precio !== undefined ? act.precio : ''}" placeholder="${isIngreso ? 'Mantener actual' : '0'}" oninput="updateInvQuickSingleField('precio', this.value)" />
+      </div>
+      <div class="quick-preview-field quick-preview-field-full">
+        <div id="inv-qs-profit-strip" class="field-hint-box" style="margin-top:0;">${getInvActionProfitSummaryText(act)}</div>
       </div>` : ''}
 
       ${!isDel ? `
@@ -6568,6 +6968,7 @@ function updateInvQuickSingleField(field, value) {
       const m = db.inv.find(p => p.codigo === invQuickSingleDraft.targetCodigo);
       if (m) {
         if (invQuickSingleDraft.stock === null) invQuickSingleDraft.stock = Number(m.stock) || 0;
+        if (invQuickSingleDraft.costo === null) invQuickSingleDraft.costo = Number(m.costo) || 0;
         if (invQuickSingleDraft.precio === null) invQuickSingleDraft.precio = Number(m.venta) || 0;
         if (!invQuickSingleDraft.nombre) invQuickSingleDraft.nombre = m.producto;
       }
@@ -6583,17 +6984,25 @@ function updateInvQuickSingleField(field, value) {
         invQuickSingleDraft.nombre = m.producto;
         if (invQuickSingleDraft.tipo === 'MODIFICAR') {
           invQuickSingleDraft.stock = Number(m.stock) || 0;
+          invQuickSingleDraft.costo = Number(m.costo) || 0;
           invQuickSingleDraft.precio = Number(m.venta) || 0;
           renderInvQuickSingleCard();
+          return;
         }
       }
     }
+    const profitEl = document.getElementById('inv-qs-profit-strip');
+    if (profitEl) profitEl.innerHTML = getInvActionProfitSummaryText(invQuickSingleDraft);
     return;
   }
   if (field === 'nombre') invQuickSingleDraft.nombre = String(value || '').toUpperCase();
   if (field === 'cantidad') invQuickSingleDraft.cantidad = Math.max(0, Math.round(Number(value) || 0));
   if (field === 'stock') invQuickSingleDraft.stock = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
+  if (field === 'costo') invQuickSingleDraft.costo = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
   if (field === 'precio') invQuickSingleDraft.precio = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
+
+  const profitEl = document.getElementById('inv-qs-profit-strip');
+  if (profitEl) profitEl.innerHTML = getInvActionProfitSummaryText(invQuickSingleDraft);
 }
 
 async function handleInvQuickSinglePhotoSelect(event) {
@@ -6632,8 +7041,11 @@ function applySingleInvActionToDb(act) {
       || findBestInventoryMatch(act.nombre);
     if (!prod) return { ok: false, reason: `No se encontró "${act.nombre || 'producto'}" para ingresar stock.` };
     prod.stock = (Number(prod.stock) || 0) + qty;
-    if (act.precio !== null && act.precio !== undefined && Number(act.precio) > 0) {
-      prod.venta = Number(act.precio);
+    if (act.costo !== null && act.costo !== undefined && act.costo !== '') {
+      prod.costo = Math.max(0, Math.round(Number(act.costo) || 0));
+    }
+    if (act.precio !== null && act.precio !== undefined && act.precio !== '' && Number(act.precio) > 0) {
+      prod.venta = Math.max(0, Math.round(Number(act.precio) || 0));
     }
     if (act.foto) prod.foto = act.foto;
     return { ok: true, msg: `+${qty} u. en ${prod.producto}` };
@@ -6648,8 +7060,11 @@ function applySingleInvActionToDb(act) {
     if (existing) {
       const addQty = Math.max(0, Math.round(Number(act.cantidad || act.stock) || 0));
       existing.stock = (Number(existing.stock) || 0) + addQty;
-      if (act.precio !== null && act.precio !== undefined && Number(act.precio) > 0) {
-        existing.venta = Number(act.precio);
+      if (act.costo !== null && act.costo !== undefined && act.costo !== '' && Number(act.costo) > 0) {
+        existing.costo = Math.max(0, Math.round(Number(act.costo) || 0));
+      }
+      if (act.precio !== null && act.precio !== undefined && act.precio !== '' && Number(act.precio) > 0) {
+        existing.venta = Math.max(0, Math.round(Number(act.precio) || 0));
       }
       if (act.foto) existing.foto = act.foto;
       return { ok: true, msg: `Fusionado en ${existing.producto} (+${addQty} u.)` };
@@ -6659,8 +7074,9 @@ function applySingleInvActionToDb(act) {
       ? act.targetCodigo
       : getNextProductCode(db.inv);
     const stock = Math.max(0, Math.round(Number(act.stock ?? act.cantidad) || 0));
+    const costo = Math.max(0, Math.round(Number(act.costo) || 0));
     const venta = Math.max(0, Math.round(Number(act.precio) || 0));
-    const newItem = { codigo: code, producto: nombre, stock, costo: 0, venta };
+    const newItem = { codigo: code, producto: nombre, stock, costo, venta };
     if (act.foto) newItem.foto = act.foto;
     db.inv.unshift(newItem);
     return { ok: true, msg: `Creado ${nombre} (${code})` };
@@ -6676,6 +7092,9 @@ function applySingleInvActionToDb(act) {
     }
     if (act.stock !== null && act.stock !== undefined && act.stock !== '') {
       prod.stock = Math.max(0, Math.round(Number(act.stock) || 0));
+    }
+    if (act.costo !== null && act.costo !== undefined && act.costo !== '') {
+      prod.costo = Math.max(0, Math.round(Number(act.costo) || 0));
     }
     if (act.precio !== null && act.precio !== undefined && act.precio !== '') {
       prod.venta = Math.max(0, Math.round(Number(act.precio) || 0));
@@ -6771,25 +7190,30 @@ function renderInvBatchCardHtml(act) {
 
       <div class="inv-batch-card-row" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         ${isIngreso ? `
-        <div style="flex:1; min-width:110px;">
+        <div style="flex:1; min-width:95px;">
           <label style="font-size:10.5px; color:#93c5fd; display:block; margin-bottom:2px;">Cantidad (+)</label>
           <input type="number" min="1" step="1" value="${act.cantidad || 1}" oninput="updateInvBatchField('${uid}', 'cantidad', this.value)" style="padding:6px 8px; font-size:12.5px; font-weight:700;" />
         </div>` : ''}
 
         ${(isNuevo || isMod) ? `
-        <div style="flex:1; min-width:110px;">
+        <div style="flex:1; min-width:95px;">
           <label style="font-size:10.5px; color:#93c5fd; display:block; margin-bottom:2px;">${isNuevo ? 'Stock inicial' : 'Stock exacto'}</label>
           <input type="number" min="0" step="1" value="${act.stock !== null && act.stock !== undefined ? act.stock : 0}" oninput="updateInvBatchField('${uid}', 'stock', this.value)" style="padding:6px 8px; font-size:12.5px; font-weight:700;" />
         </div>` : ''}
 
         ${!isDel ? `
-        <div style="flex:1; min-width:110px;">
-          <label style="font-size:10.5px; color:#93c5fd; display:block; margin-bottom:2px;">${isIngreso ? 'Precio (opc.)' : 'Precio ($)'}</label>
+        <div style="flex:1; min-width:95px;">
+          <label style="font-size:10.5px; color:#93c5fd; display:block; margin-bottom:2px;">${isIngreso ? 'Costo (opc.)' : 'Costo ($)'}</label>
+          <input type="number" min="0" step="any" value="${act.costo !== null && act.costo !== undefined ? act.costo : ''}" placeholder="${isIngreso ? 'Actual' : '0'}" oninput="updateInvBatchField('${uid}', 'costo', this.value)" style="padding:6px 8px; font-size:12.5px; font-weight:700;" />
+        </div>
+        <div style="flex:1; min-width:95px;">
+          <label style="font-size:10.5px; color:#93c5fd; display:block; margin-bottom:2px;">${isIngreso ? 'Venta (opc.)' : 'Venta ($)'}</label>
           <input type="number" min="0" step="any" value="${act.precio !== null && act.precio !== undefined ? act.precio : ''}" placeholder="${isIngreso ? 'Actual' : '0'}" oninput="updateInvBatchField('${uid}', 'precio', this.value)" style="padding:6px 8px; font-size:12.5px; font-weight:700;" />
         </div>` : ''}
       </div>
 
       ${!isDel ? `
+      <div class="field-hint-box" style="margin-top:2px; font-size:11.5px;" data-inv-batch-profit="${uid}">${getInvActionProfitSummaryText(act)}</div>
       <div class="inv-photo-chip">
         <label class="task-upload-btn" style="margin:0; padding:4px 9px; font-size:11px;">
           📷 ${act.foto ? 'Cambiar foto' : 'Adjuntar foto'}
@@ -6812,6 +7236,7 @@ function updateInvBatchField(uid, field, value) {
       const m = db.inv.find(p => p.codigo === act.targetCodigo);
       if (m) {
         if (act.stock === null) act.stock = Number(m.stock) || 0;
+        if (act.costo === null) act.costo = Number(m.costo) || 0;
         if (act.precio === null) act.precio = Number(m.venta) || 0;
         if (!act.nombre) act.nombre = m.producto;
       }
@@ -6826,16 +7251,24 @@ function updateInvBatchField(uid, field, value) {
       act.nombre = m.producto;
       if (act.tipo === 'MODIFICAR') {
         act.stock = Number(m.stock) || 0;
+        act.costo = Number(m.costo) || 0;
         act.precio = Number(m.venta) || 0;
         renderInvBatchReview(invPendingBatchOps);
+        return;
       }
     }
+    const strip = document.querySelector(`[data-inv-batch-profit="${uid}"]`);
+    if (strip) strip.innerHTML = getInvActionProfitSummaryText(act);
     return;
   }
   if (field === 'nombre') act.nombre = String(value || '').toUpperCase();
   if (field === 'cantidad') act.cantidad = Math.max(0, Math.round(Number(value) || 0));
   if (field === 'stock') act.stock = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
+  if (field === 'costo') act.costo = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
   if (field === 'precio') act.precio = value === '' ? null : Math.max(0, Math.round(Number(value) || 0));
+
+  const strip = document.querySelector(`[data-inv-batch-profit="${uid}"]`);
+  if (strip) strip.innerHTML = getInvActionProfitSummaryText(act);
 }
 
 async function handleInvBatchPhotoSelect(event, uid) {
@@ -6925,6 +7358,7 @@ function parseBulkInventoryLine(line) {
       let codigo = '';
       let producto = '';
       let stock = 0;
+      let costo = null;
       let venta = 0;
       let startIdx = 0;
 
@@ -6937,19 +7371,23 @@ function parseBulkInventoryLine(line) {
       if (restCols.length === 1) {
         if (restCols[0].includes('$')) venta = parseArsAmount(restCols[0]);
         else stock = Math.max(0, Math.round(Number(restCols[0].replace(/[^\d.-]/g, '')) || 0));
-      } else if (restCols.length >= 2) {
+      } else if (restCols.length === 2) {
         stock = Math.max(0, Math.round(Number(String(restCols[0]).replace(/[^\d.-]/g, '')) || 0));
         venta = parseArsAmount(restCols[1]);
+      } else if (restCols.length >= 3) {
+        // Producto | Stock | Costo | Venta (compatible con listas de 4 o 5 cols con código)
+        stock = Math.max(0, Math.round(Number(String(restCols[0]).replace(/[^\d.-]/g, '')) || 0));
+        costo = parseArsAmount(restCols[1]);
+        venta = parseArsAmount(restCols[2]);
       }
-      if (producto) return { codigo, producto, stock, venta };
+      if (producto) return { codigo, producto, stock, costo, venta };
     }
   }
 
-  // Formato texto libre: "10x Capa Barbería $8000", "ART-003 Capa $8000 stock 10", etc.
+  // Formato texto libre: "10x Capa Barbería costo $4000 venta $8000", "10x Capa Barbería $8000", etc.
   let work = clean;
   let codigo = '';
   let stock = 0;
-  let venta = 0;
 
   const codeM = work.match(/\b(ART-\d+)\b/i);
   if (codeM) {
@@ -6957,11 +7395,10 @@ function parseBulkInventoryLine(line) {
     work = work.replace(codeM[0], ' ');
   }
 
-  const priceM = work.match(/\$\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
-  if (priceM) {
-    venta = parseArsAmount(priceM[1]);
-    work = work.replace(priceM[0], ' ');
-  }
+  const extracted = extractInvCostoAndVentaFromText(work, false);
+  work = extracted.rest;
+  const costo = extracted.costo;
+  let venta = extracted.venta !== null ? extracted.venta : 0;
 
   const frontQty = work.match(/^(\d+)\s*(?:x\s*|u\.?\s*)?(.+)$/i);
   if (frontQty) {
@@ -6985,7 +7422,7 @@ function parseBulkInventoryLine(line) {
 
   const producto = work.replace(/[-–:|]/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
   if (!producto) return null;
-  return { codigo, producto, stock, venta };
+  return { codigo, producto, stock, costo, venta };
 }
 
 function parseBulkInventoryText(rawText) {
@@ -7001,6 +7438,7 @@ function parseBulkInventoryText(rawText) {
         codigo: String(it.codigo || '').trim().toUpperCase(),
         producto: String(it.producto || it.nombre || '').trim().toUpperCase(),
         stock: Math.max(0, Math.round(Number(it.stock ?? it.cantidad) || 0)),
+        costo: (it.costo !== undefined && it.costo !== null && it.costo !== '') ? Math.max(0, Math.round(Number(it.costo) || 0)) : null,
         venta: Math.max(0, Math.round(Number(it.venta ?? it.precio) || 0)),
         foto: it.foto || ''
       })).filter(it => it.producto);
@@ -7017,7 +7455,7 @@ function parseBulkInventoryText(rawText) {
     }
   }
 
-  // Deduplicación interna por nombre normalizado (suma stocks y conserva último precio/código válido)
+  // Deduplicación interna por nombre normalizado (suma stocks y conserva último precio/costo/código válido)
   const dedupMap = new Map();
   let duplicatesCollapsed = 0;
 
@@ -7028,6 +7466,7 @@ function parseBulkInventoryText(rawText) {
       duplicatesCollapsed++;
       const prev = dedupMap.get(key);
       prev.stock = (Number(prev.stock) || 0) + (Number(item.stock) || 0);
+      if (item.costo !== null && item.costo !== undefined) prev.costo = item.costo;
       if (item.venta > 0) prev.venta = item.venta;
       if (item.codigo) prev.codigo = item.codigo;
       if (item.foto) prev.foto = item.foto;
@@ -7077,9 +7516,11 @@ function updateInvImportPreview() {
     return;
   }
 
+  const withCostCount = items.filter(it => it.costo !== null && it.costo !== undefined).length;
+  const costInfo = withCostCount > 0 ? ` · ${withCostCount} con costo` : '';
   const dupInfo = duplicatesCollapsed > 0 ? ` · ${duplicatesCollapsed} repetido(s) unificado(s)` : '';
   if (mode === 'REPLACE') {
-    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${dupInfo}. Se reemplazará el inventario actual (${db.inv.length} productos).`;
+    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${costInfo}${dupInfo}. Se reemplazará el inventario actual (${db.inv.length} productos).`;
   } else {
     let updateCount = 0;
     let addCount = 0;
@@ -7087,7 +7528,7 @@ function updateInvImportPreview() {
       if (findExactInventoryMatch(it.producto, it.codigo)) updateCount++;
       else addCount++;
     });
-    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${dupInfo}: <strong class="text-amber">${updateCount}</strong> se actualizarán y <strong class="text-green">${addCount}</strong> se agregarán sin duplicar.`;
+    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${costInfo}${dupInfo}: <strong class="text-amber">${updateCount}</strong> se actualizarán y <strong class="text-green">${addCount}</strong> se agregarán sin duplicar.`;
   }
   prevEl.style.display = 'block';
 }
@@ -7121,7 +7562,7 @@ async function applyInvBulkImport(e) {
         codigo: code,
         producto: it.producto,
         stock: Math.max(0, Number(it.stock) || 0),
-        costo: oldMatch ? (Number(oldMatch.costo) || 0) : 0,
+        costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : (oldMatch ? (Number(oldMatch.costo) || 0) : 0),
         venta: Math.max(0, Number(it.venta) || 0)
       };
       const foto = it.foto || (oldMatch ? oldMatch.foto : '');
@@ -7146,6 +7587,7 @@ async function applyInvBulkImport(e) {
     const existing = findExactInventoryMatch(it.producto, it.codigo);
     if (existing) {
       existing.stock = Math.max(0, Number(it.stock) || 0);
+      if (it.costo !== null && it.costo !== undefined) existing.costo = Math.max(0, Number(it.costo) || 0);
       if (it.venta > 0) existing.venta = Number(it.venta);
       if (it.foto && !existing.foto) existing.foto = it.foto;
       updated++;
@@ -7157,7 +7599,7 @@ async function applyInvBulkImport(e) {
         codigo: code,
         producto: it.producto,
         stock: Math.max(0, Number(it.stock) || 0),
-        costo: 0,
+        costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : 0,
         venta: Math.max(0, Number(it.venta) || 0)
       };
       if (it.foto) entry.foto = it.foto;
@@ -7289,6 +7731,32 @@ function resetQuickAddStockForm() {
   if (prevEl) prevEl.style.display = 'none';
 }
 
+function updateProductModalProfitPreview() {
+  const el = document.getElementById('prod-profit-preview');
+  if (!el) return;
+  const stock = Math.max(0, Math.round(Number(document.getElementById('prod-stock')?.value) || 0));
+  const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
+  const venta = Math.max(0, Number(document.getElementById('prod-venta')?.value) || 0);
+  const ganUnit = venta - costo;
+  const ganTotal = ganUnit * stock;
+  const marginPct = calcInvMarginPct(costo, venta);
+  const pctStr = marginPct !== null ? ` (${marginPct > 0 ? '+' : ''}${marginPct}%)` : '';
+  const cls = ganUnit > 0 ? 'text-green' : (ganUnit < 0 ? 'text-red' : 'muted');
+
+  if (ganUnit < 0) {
+    el.className = 'field-hint-box inv-modal-profit-preview is-loss';
+    el.innerHTML = `⚠️ Estás perdiendo dinero en este ítem: <strong class="text-red">${fmtInvProfit(ganUnit)}${pctStr}</strong> por unidad. Con tu stock actual de <strong>${stock}</strong> unidades, perderías <strong class="text-red">${fmtInvProfit(ganTotal)}</strong>.`;
+    return;
+  }
+
+  el.className = 'field-hint-box inv-modal-profit-preview';
+  if (costo <= 0) {
+    el.innerHTML = `Por cada unidad ganás <strong class="${cls}">${fmtInvProfit(ganUnit)}</strong> (sin costo cargado aún). Con tu stock actual de <strong>${stock}</strong> unidades, tu ganancia total estimada es <strong class="${cls}">${fmtInvProfit(ganTotal)}</strong>.`;
+  } else {
+    el.innerHTML = `Por cada unidad ganás <strong class="${cls}">${fmtInvProfit(ganUnit)}${pctStr}</strong>. Con tu stock actual de <strong>${stock}</strong> unidades, tu ganancia total estimada es <strong class="${cls}">${fmtInvProfit(ganTotal)}</strong>.`;
+  }
+}
+
 function resetProductModalForm() {
   const form = document.getElementById('product-form');
   if (form) form.reset();
@@ -7303,6 +7771,7 @@ function resetProductModalForm() {
   if (delBtn) delBtn.style.display = 'none';
   currentProductModalFoto = '';
   renderProductModalPhotoPreview();
+  updateProductModalProfitPreview();
 }
 
 function openProductModal(codigo = null) {
@@ -7321,10 +7790,12 @@ function openProductModal(codigo = null) {
     if (delBtn) delBtn.style.display = 'block';
     currentProductModalFoto = prod.foto || '';
     renderProductModalPhotoPreview();
+    updateProductModalProfitPreview();
   } else {
     document.getElementById('product-modal-title').textContent = 'Nuevo Artículo de Stock';
     resetProductModalForm();
     if (delBtn) delBtn.style.display = 'none';
+    updateProductModalProfitPreview();
   }
 }
 

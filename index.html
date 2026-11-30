@@ -772,6 +772,74 @@
           </div>
         </div>
 
+        <!-- PANEL DE RESUMEN VALORIZADO Y CALCULADORA RÁPIDA -->
+        <section class="glass-card panel-box daily-papa-card inv-summary-card" id="inv-summary-panel" aria-label="Resumen Valorizado de Inventario">
+          <div class="panel-head inv-summary-head">
+            <div>
+              <h3>📊 Resumen Valorizado de Inventario</h3>
+              <p class="inv-summary-helper" id="inv-summary-scope-desc">Sumando 0 productos</p>
+            </div>
+            <div class="inv-summary-controls">
+              <div class="inv-scope-pills" role="group" aria-label="Alcance de productos">
+                <button type="button" class="chip active" id="inv-scope-all-btn" onclick="setInvSummaryScope('ALL')">Todo el inventario</button>
+                <button type="button" class="chip" id="inv-scope-selected-btn" onclick="setInvSummaryScope('SELECTED')">Solo los marcados (<span id="inv-selected-count">0</span>)</button>
+                <button type="button" class="btn-clear-filter inv-clear-sel-btn" id="inv-clear-selection-btn" onclick="clearInvSelection()" style="display:none;">✕ Limpiar selección</button>
+              </div>
+              <div class="inv-basis-pills" role="group" aria-label="Base de cálculo">
+                <button type="button" class="chip active" id="inv-basis-stock-btn" onclick="setInvSummaryBasis('STOCK')" title="Multiplica cada precio por las unidades actuales en stock">Total según Stock</button>
+                <button type="button" class="chip" id="inv-basis-unit-btn" onclick="setInvSummaryBasis('UNIT')" title="Suma 1 unidad de cada producto">Precios Unitarios (1 c/u)</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="inv-selection-empty-hint" class="inv-calm-hint" style="display:none;">
+            Tocá los casilleros de la lista de abajo para elegir qué productos querés sumar.
+          </div>
+
+          <!-- BARRA TOTAL SELECCIONADO -->
+          <div class="papa-kpi-box papa-kpi-main inv-summary-total-bar">
+            <div class="inv-summary-total-top">
+              <span class="papa-kpi-label" style="color:#bfdbfe; font-size:12px;">💰 TOTAL SELECCIONADO</span>
+              <span class="kpi-badge badge-blue" id="inv-summary-active-tags">Sumando: Costo + Venta + Ganancia</span>
+            </div>
+            <strong class="papa-kpi-value inv-summary-main-val" id="inv-summary-total-val">$0</strong>
+            <span class="papa-kpi-sub" id="inv-summary-total-sub">Equivalente unitario (1 c/u): $0</span>
+          </div>
+
+          <!-- 3 TARJETAS SELECCIONABLES: COSTO, VENTA Y GANANCIA -->
+          <div class="papa-kpis-grid inv-summary-cards-grid">
+            <label class="papa-kpi-box report-check-card" id="inv-card-chk-costo">
+              <div class="inv-chk-card-top">
+                <span class="papa-kpi-label">Total Costo</span>
+                <input type="checkbox" id="inv-chk-sum-costo" checked onchange="renderInventorySummary()" />
+              </div>
+              <strong class="papa-kpi-value inv-sum-num" id="inv-sum-costo-val">$0</strong>
+              <span class="papa-kpi-sub">Capital invertido en mercadería</span>
+              <span class="inv-sum-equiv" id="inv-sum-costo-equiv">1 unidad c/u: $0</span>
+            </label>
+
+            <label class="papa-kpi-box report-check-card" id="inv-card-chk-venta">
+              <div class="inv-chk-card-top">
+                <span class="papa-kpi-label">Total Venta</span>
+                <input type="checkbox" id="inv-chk-sum-venta" checked onchange="renderInventorySummary()" />
+              </div>
+              <strong class="papa-kpi-value inv-sum-num inv-sum-venta-color" id="inv-sum-venta-val">$0</strong>
+              <span class="papa-kpi-sub">Dinero total si vendés todo</span>
+              <span class="inv-sum-equiv" id="inv-sum-venta-equiv">1 unidad c/u: $0</span>
+            </label>
+
+            <label class="papa-kpi-box report-check-card" id="inv-card-chk-ganancia">
+              <div class="inv-chk-card-top">
+                <span class="papa-kpi-label">Total Ganancia</span>
+                <input type="checkbox" id="inv-chk-sum-ganancia" checked onchange="renderInventorySummary()" />
+              </div>
+              <strong class="papa-kpi-value inv-sum-num text-green" id="inv-sum-ganancia-val">$0</strong>
+              <span class="papa-kpi-sub">Tu ganancia limpia estimada</span>
+              <span class="inv-sum-equiv" id="inv-sum-ganancia-equiv">1 unidad c/u: $0</span>
+            </label>
+          </div>
+        </section>
+
         <div class="inv-sticky-toolbar">
           <div class="inv-search-wrap search-input-box">
             <input type="text" id="inv-search" placeholder="🔍 Buscar producto, código o categoría..." oninput="renderInventory()" />
@@ -787,13 +855,18 @@
 
         <!-- VISTA ESCRITORIO: TABLA -->
         <div class="table-wrap inv-desktop-table-wrap">
-          <table class="data-table">
+          <table class="data-table inv-data-table">
             <thead>
               <tr>
+                <th class="inv-col-chk">
+                  <input type="checkbox" id="inv-select-all-chk" class="inv-row-chk" onchange="toggleSelectAllVisibleInv(this.checked)" title="Marcar o desmarcar todos los productos visibles para sumar en el resumen" aria-label="Seleccionar todos los productos visibles" />
+                </th>
                 <th>Código</th>
                 <th>Producto</th>
                 <th class="text-center">Stock</th>
-                <th class="text-right">Precio</th>
+                <th class="text-right" title="Lo que pagás (Costo)">Costo<span class="inv-th-sub">Lo que pagás</span></th>
+                <th class="text-right" title="A cuánto lo vendés (Venta)">Venta<span class="inv-th-sub">A cuánto vendés</span></th>
+                <th class="text-right" title="Lo que te queda limpio (Ganancia)">Ganancia<span class="inv-th-sub">Lo que te queda</span></th>
                 <th class="text-right"></th>
               </tr>
             </thead>
@@ -1137,7 +1210,7 @@
           </div>
           <div class="form-group">
             <label>Stock Actual *</label>
-            <input type="number" id="prod-stock" value="10" required />
+            <input type="number" id="prod-stock" value="10" oninput="updateProductModalProfitPreview()" required />
           </div>
         </div>
         <div class="form-group">
@@ -1146,14 +1219,15 @@
         </div>
         <div class="form-row">
           <div class="form-group">
-            <label for="prod-costo">Precio de Costo ($)</label>
-            <input type="number" id="prod-costo" value="0" min="0" step="any" />
+            <label for="prod-costo">Lo que pagás · Costo ($)</label>
+            <input type="number" id="prod-costo" value="0" min="0" step="any" oninput="updateProductModalProfitPreview()" />
           </div>
           <div class="form-group">
-            <label for="prod-venta">Precio de Venta ($) *</label>
-            <input type="number" id="prod-venta" value="6000" min="0" step="any" required />
+            <label for="prod-venta">A cuánto lo vendés · Venta ($) *</label>
+            <input type="number" id="prod-venta" value="6000" min="0" step="any" oninput="updateProductModalProfitPreview()" required />
           </div>
         </div>
+        <div id="prod-profit-preview" class="field-hint-box inv-modal-profit-preview"></div>
         <div class="form-group">
           <label>Foto del Producto (opcional)</label>
           <div class="prod-photo-field">
@@ -1193,7 +1267,10 @@
         </div>
         <div class="form-group">
           <label for="inv-import-text">Pegá tu lista de productos (texto libre, CSV o JSON)</label>
-          <textarea id="inv-import-text" rows="6" oninput="updateInvImportPreview()" placeholder="Un producto por línea. Ejemplos:&#10;10x Capa Barbería $8000&#10;Filos Gillette | 24 | 4500&#10;ART-003, Polvo Texturizador, 15, 8500"></textarea>
+          <textarea id="inv-import-text" rows="6" oninput="updateInvImportPreview()" placeholder="Un producto por línea. Formatos aceptados:&#10;Filos Gillette | 24 | 2500 | 4500   (Producto | Stock | Costo | Venta)&#10;Cera Mate | 15 | 7000                (Producto | Stock | Venta)&#10;ART-003, Polvo Texturizador, 15, 4200, 8500&#10;10x Capa Barbería costo $4000 venta $8000"></textarea>
+          <div class="field-hint-box" style="margin-top:6px;">
+            💡 Podés usar <strong>Producto | Stock | Costo | Venta</strong> o la lista clásica <strong>Producto | Stock | Venta</strong>. Si no ponés costo, se mantiene el actual (o $0 en productos nuevos).
+          </div>
         </div>
         <div id="inv-import-preview" class="field-hint-box" style="display:none;"></div>
         <button type="submit" class="btn-primary btn-full">✅ Aplicar Lista al Stock</button>

@@ -3207,48 +3207,419 @@ input:focus, select:focus, textarea:focus {
   background: transparent;
   border: 1px dashed transparent;
   border-radius: 8px;
-  padding: 4px 8px;
+  padding: 5px 8px;
   font-family: inherit;
   font-size: inherit;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   color: inherit;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: flex-end;
+  gap: 5px;
+  max-width: 100%;
 }
 
-.inv-inline-price-btn:hover {
+.inv-pencil-hint {
+  font-size: 11px;
+  opacity: 0.42;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.inv-inline-price-btn:hover,
+.inv-inline-price-btn:focus-visible {
   background: rgba(59, 130, 246, 0.14);
   border-color: rgba(96, 165, 250, 0.45);
   color: #bfdbfe;
 }
 
-.inv-card-price .inv-inline-price-btn {
-  padding: 2px 6px;
-  margin-left: -6px;
-  font-size: 15px;
+.inv-inline-price-btn:hover .inv-pencil-hint,
+.inv-inline-price-btn:focus-visible .inv-pencil-hint {
+  opacity: 1;
+}
+
+.inv-inline-price-btn--empty {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: #94a3b8;
+  border-color: rgba(148, 163, 184, 0.25);
+  background: rgba(255, 255, 255, 0.03);
+  text-align: right;
+  white-space: normal;
+}
+
+.inv-inline-price-btn--mobile {
+  width: 100%;
+  min-height: 40px;
+  justify-content: space-between;
+  text-align: left;
+  padding: 6px 8px;
+  font-size: 13.5px;
   font-weight: 800;
+  border-color: rgba(96, 165, 250, 0.22);
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.inv-inline-price-btn--mobile.inv-inline-price-btn--empty {
+  font-size: 10.5px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+.inv-inline-price-btn--mobile .inv-pencil-hint {
+  opacity: 0.72;
+}
+
+.inv-inline-edit-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.inv-price-tile .inv-inline-edit-wrap {
+  align-items: stretch;
+  width: 100%;
 }
 
 .inv-inline-price-input {
-  width: 105px !important;
+  width: 110px !important;
   max-width: 100%;
-  padding: 5px 8px !important;
+  padding: 6px 8px !important;
   font-size: 13.5px !important;
   font-weight: 800 !important;
+  font-variant-numeric: tabular-nums;
   text-align: right;
   border-radius: 8px !important;
   border: 1.5px solid #60a5fa !important;
-  background: rgba(15, 23, 42, 0.95) !important;
+  background: rgba(15, 23, 42, 0.96) !important;
   color: #fff !important;
   box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
 }
 
-.inv-card-price .inv-inline-price-input {
+.inv-price-tile .inv-inline-price-input {
   text-align: left;
-  width: 120px !important;
+  width: 100% !important;
+  min-height: 40px;
+}
+
+.inv-inline-edit-guide {
+  font-size: 10px;
+  line-height: 1.25;
+  color: #93c5fd;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.inv-price-tile .inv-inline-edit-guide {
+  white-space: normal;
+}
+
+/* DESTELLO SUTIL DE GUARDADO */
+@keyframes invCalmFlash {
+  0% { background-color: rgba(16, 185, 129, 0.28); box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.55); }
+  100% { background-color: transparent; box-shadow: inset 0 0 0 1px transparent; }
+}
+
+.inv-cell-flash {
+  animation: invCalmFlash 1.5s ease-out;
+  border-radius: 8px;
+}
+
+/* TABLA DE INVENTARIO CON CHECKBOX, COSTO, VENTA Y GANANCIA */
+.inv-data-table th,
+.inv-data-table td {
+  font-variant-numeric: tabular-nums;
+}
+
+.inv-th-sub {
+  display: block;
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  color: #64748b;
+  margin-top: 2px;
+}
+
+.inv-col-chk {
+  width: 36px;
+  text-align: center !important;
+  padding-left: 8px !important;
+  padding-right: 4px !important;
+}
+
+.inv-row-chk {
+  width: 18px;
+  height: 18px;
+  accent-color: #3b82f6;
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.inv-row-selected td {
+  background: rgba(37, 99, 235, 0.11);
+}
+
+.inv-profit-cell-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.inv-profit-val {
+  font-weight: 800;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.inv-profit-margin {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.inv-profit-warn {
+  font-size: 10px;
+  font-weight: 700;
+  color: #fca5a5;
+  line-height: 1.2;
+}
+
+/* PANEL DE RESUMEN VALORIZADO DE INVENTARIO */
+.inv-summary-card {
+  margin-bottom: 16px;
+  padding: 16px;
+}
+
+.inv-summary-head {
+  margin-bottom: 12px;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.inv-summary-helper {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: #93c5fd;
+  font-weight: 500;
+}
+
+.inv-summary-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.inv-scope-pills,
+.inv-basis-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.inv-clear-sel-btn {
+  padding: 6px 11px;
+  font-size: 11.5px;
+  border-radius: 999px;
+}
+
+.inv-calm-hint {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px dashed rgba(96, 165, 250, 0.4);
+  color: #bfdbfe;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.inv-summary-total-bar {
+  margin-bottom: 10px;
+}
+
+.inv-summary-total-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inv-summary-main-val {
+  font-size: clamp(1.35rem, 4.5vw, 1.75rem);
+  font-variant-numeric: tabular-nums;
+  margin: 2px 0;
+  white-space: normal;
+}
+
+.inv-summary-cards-grid .papa-kpi-box {
+  gap: 4px;
+}
+
+.inv-chk-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.inv-chk-card-top input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  accent-color: #3b82f6;
+  cursor: pointer;
+}
+
+.inv-sum-num {
+  font-size: clamp(1.02rem, 3.8vw, 1.25rem);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+}
+
+.inv-sum-venta-color {
+  color: #93c5fd;
+}
+
+.inv-sum-equiv {
+  font-size: 10.5px;
+  color: #64748b;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* TARJETAS MÓVILES: CHECKBOX + FILA COMPACTA COSTO / VENTA / GANANCIA */
+.inv-card-chk-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  min-height: 40px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.inv-card-selected {
+  border-color: rgba(96, 165, 250, 0.72) !important;
+  background: rgba(30, 58, 138, 0.26) !important;
+}
+
+.inv-card-prices-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
+.inv-price-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  min-width: 0;
+}
+
+.inv-price-tile-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #94a3b8;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.inv-price-tile-slot {
+  min-width: 0;
+}
+
+.inv-price-tile-profit {
+  justify-content: space-between;
+}
+
+.inv-price-tile-profit.is-positive {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.inv-price-tile-profit.is-negative {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.inv-price-tile-profit .inv-profit-val {
+  font-size: 14px;
+  line-height: 1.2;
+}
+
+.inv-modal-profit-preview {
+  margin-top: 0;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.inv-modal-profit-preview.is-loss {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fecaca;
+}
+
+@media (max-width: 768px) {
+  .inv-summary-card {
+    padding: 13px 12px;
+  }
+
+  .inv-summary-controls {
+    align-items: stretch;
+    width: 100%;
+  }
+
+  .inv-scope-pills,
+  .inv-basis-pills {
+    width: 100%;
+  }
+
+  .inv-scope-pills .chip,
+  .inv-basis-pills .chip {
+    flex: 1 1 auto;
+    min-height: 40px;
+    text-align: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .inv-summary-cards-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .inv-summary-cards-grid > .report-check-card:last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 400px) {
+  .inv-card-prices-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .inv-price-tile-profit {
+    grid-column: 1 / -1;
+  }
 }
 
 .quick-stock-mode-switch {
@@ -3301,6 +3672,7 @@ input:focus, select:focus, textarea:focus {
   padding: 9px 12px;
   opacity: 0.9;
 }
+
 
 
 
