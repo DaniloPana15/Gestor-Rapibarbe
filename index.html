@@ -69,10 +69,16 @@
         </button>
         <button class="nav-pill" data-tab="clientes" onclick="switchTab('clientes')">Clientes</button>
         <button class="nav-pill" data-tab="inventario" onclick="switchTab('inventario')">Stock</button>
+        <button class="nav-pill" data-tab="facturas" onclick="switchTab('facturas')">Facturas</button>
         <button class="nav-pill" data-tab="nube" onclick="switchTab('nube')">Nube & IA</button>
       </nav>
 
       <div class="topbar-actions">
+        <button type="button" class="updates-topbar-btn" onclick="openUpdatesModal()" title="Ver últimas actualizaciones y novedades">
+          <span>✨</span>
+          <span class="updates-topbar-label">Novedades</span>
+          <span class="updates-new-dot" aria-hidden="true"></span>
+        </button>
         <button class="circle-icon-btn" onclick="syncFromCloud()" title="Sincronizar nube">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         </button>
@@ -714,8 +720,8 @@
                 <th>Barbero</th>
                 <th>Zona / Dirección</th>
                 <th>Ruta</th>
-                <th>Nivel</th>
-                <th class="text-right">Saldo / Deuda</th>
+                <th>Nivel y Tope</th>
+                <th class="text-right">Saldo / Progreso</th>
                 <th class="text-right"></th>
               </tr>
             </thead>
@@ -735,6 +741,7 @@
           </div>
           <div class="inv-head-actions">
             <button type="button" class="btn-ghost inv-import-btn" onclick="openInvImportModal()">📥 Importar / Reemplazar Lista</button>
+            <button type="button" class="btn-ghost inv-combo-btn" onclick="openComboModal()">🎁 + Nuevo Combo</button>
             <button type="button" class="btn-primary inv-new-btn" onclick="openProductModal()">+ Producto</button>
           </div>
         </div>
@@ -999,30 +1006,121 @@
         </div>
       </div>
     </main>
+    <!-- TAB 7: FACTURAS POR EMPRESA (WMARK, VGR, MOSKU) -->
+    <main id="tab-facturas" class="tab-content">
+      <div class="glass-card panel-box">
+        <div class="panel-head inv-panel-head">
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <h2>🧾 Facturas por Empresa</h2>
+            <span id="invoices-count-pill" class="trend-pill">0 facturas</span>
+          </div>
+          <div class="inv-head-actions">
+            <button type="button" class="btn-primary" onclick="openInvoiceModal()">+ Nueva Factura</button>
+          </div>
+        </div>
+
+        <!-- SUBTOTALES ACUMULADOS POR EMPRESA -->
+        <div class="invoices-subtotals-grid">
+          <div class="invoice-brand-card brand-card-all active" data-brand-card="TODAS" onclick="setInvoiceBrandFilter('TODAS')">
+            <div class="invoice-brand-card-top">
+              <span class="invoice-brand-chip brand-chip-all">TODAS</span>
+              <span class="muted" id="inv-brand-count-TODAS">0 fac.</span>
+            </div>
+            <strong class="invoice-brand-total" id="inv-brand-total-TODAS">$0</strong>
+            <span class="muted" style="font-size:11.5px;">Total acumulado general</span>
+          </div>
+
+          <div class="invoice-brand-card brand-card-wmark" data-brand-card="WMARK" onclick="setInvoiceBrandFilter('WMARK')">
+            <div class="invoice-brand-card-top">
+              <span class="invoice-brand-chip brand-chip-wmark">Wmark</span>
+              <span class="muted" id="inv-brand-count-WMARK">0 fac.</span>
+            </div>
+            <strong class="invoice-brand-total" id="inv-brand-total-WMARK">$0</strong>
+            <span class="muted" style="font-size:11.5px;">Subtotal Wmark</span>
+          </div>
+
+          <div class="invoice-brand-card brand-card-vgr" data-brand-card="VGR" onclick="setInvoiceBrandFilter('VGR')">
+            <div class="invoice-brand-card-top">
+              <span class="invoice-brand-chip brand-chip-vgr">VGR</span>
+              <span class="muted" id="inv-brand-count-VGR">0 fac.</span>
+            </div>
+            <strong class="invoice-brand-total" id="inv-brand-total-VGR">$0</strong>
+            <span class="muted" style="font-size:11.5px;">Subtotal VGR</span>
+          </div>
+
+          <div class="invoice-brand-card brand-card-mosku" data-brand-card="MOSKU" onclick="setInvoiceBrandFilter('MOSKU')">
+            <div class="invoice-brand-card-top">
+              <span class="invoice-brand-chip brand-chip-mosku">Mosku</span>
+              <span class="muted" id="inv-brand-count-MOSKU">0 fac.</span>
+            </div>
+            <strong class="invoice-brand-total" id="inv-brand-total-MOSKU">$0</strong>
+            <span class="muted" style="font-size:11.5px;">Subtotal Mosku</span>
+          </div>
+        </div>
+
+        <!-- FILTROS Y BUSCADOR -->
+        <div class="invoices-toolbar">
+          <div class="route-filters" id="invoice-brand-filters">
+            <button type="button" class="chip active" data-brand="TODAS" onclick="setInvoiceBrandFilter('TODAS', this)">Todas</button>
+            <button type="button" class="chip" data-brand="WMARK" onclick="setInvoiceBrandFilter('WMARK', this)">Wmark</button>
+            <button type="button" class="chip" data-brand="VGR" onclick="setInvoiceBrandFilter('VGR', this)">VGR</button>
+            <button type="button" class="chip" data-brand="MOSKU" onclick="setInvoiceBrandFilter('MOSKU', this)">Mosku</button>
+          </div>
+          <div class="invoices-search-wrap search-input-box">
+            <input type="text" id="invoice-search" placeholder="🔍 Buscar N°, cliente, detalle o empresa..." oninput="renderInvoices()" />
+            <button type="button" class="search-clear-x" id="clear-x-invoice-search" onclick="clearSearchInput('invoice-search', renderInvoices)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
+          </div>
+        </div>
+
+        <div id="invoices-filter-summary" class="clients-summary-bar"></div>
+
+        <div class="table-wrap invoices-desktop-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Empresa</th>
+                <th>Fecha / N°</th>
+                <th>Cliente / Destinatario</th>
+                <th>Detalle</th>
+                <th>Estado</th>
+                <th class="text-right">Monto</th>
+                <th class="text-right">Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="invoices-body"></tbody>
+          </table>
+        </div>
+
+        <div id="invoices-cards-list" class="invoices-mobile-cards"></div>
+      </div>
+    </main>
   </div>
 
   <!-- BARRA FLOTANTE INFERIOR PARA MÓVILES -->
   <nav class="mobile-bottom-dock" id="mobile-dock" style="display:none;">
     <div class="dock-pill">
       <button class="dock-btn active" data-tab="dashboard" onclick="switchTab('dashboard')" title="Inicio">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
       </button>
       <button class="dock-btn" data-tab="agenda" onclick="switchTab('agenda')" title="Tareas">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="m9 16 2 2 4-4"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="m9 16 2 2 4-4"/></svg>
         <span class="dock-badge-red" id="dock-badge-agenda" style="display:none;">0</span>
       </button>
       <button class="dock-btn" data-tab="pedidos" onclick="switchTab('pedidos')" title="Pedidos">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
         <span class="dock-badge-red" id="dock-badge-pedidos" style="display:none;">0</span>
       </button>
       <button class="dock-btn" data-tab="clientes" onclick="switchTab('clientes')" title="Clientes" aria-label="Clientes">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       </button>
       <button class="dock-btn" data-tab="inventario" onclick="switchTab('inventario')" title="Stock / Inventario" aria-label="Stock / Inventario">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+      </button>
+      <button class="dock-btn" data-tab="facturas" onclick="switchTab('facturas')" title="Facturas" aria-label="Facturas">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
       </button>
       <button class="dock-btn" data-tab="nube" onclick="switchTab('nube')" title="Nube & IA" aria-label="Nube & IA">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
       </button>
     </div>
     <button class="dock-fab" data-tab="movimientos" onclick="switchTab('movimientos')" title="Nueva Operación">
@@ -1159,13 +1257,14 @@
             <input type="text" id="cli-tel" />
           </div>
           <div class="form-group">
-            <label>Categoría</label>
-            <select id="cli-cat">
-              <option value="DIAMOND">DIAMOND</option>
-              <option value="ORO">ORO</option>
-              <option value="PLATA">PLATA</option>
-              <option value="COBRE">COBRE</option>
+            <label>Nivel de Crédito *</label>
+            <select id="cli-cat" onchange="updateClientModalDebtPreview()">
+              <option value="DIAMOND">💎 Diamante (Tope $500.000)</option>
+              <option value="ORO">🥇 Oro (Tope $300.000)</option>
+              <option value="PLATA">🥈 Plata (Tope $200.000)</option>
+              <option value="COBRE" selected>🥉 Cobre (Tope $100.000)</option>
             </select>
+            <div id="cli-tier-limit-hint" class="field-hint-box" style="margin-top:6px;">Tope máximo de deuda: <strong>$100.000</strong></div>
           </div>
         </div>
         <div class="form-row">
@@ -1378,6 +1477,176 @@
         </div>
         <button type="submit" class="btn-primary btn-full">Guardar Cambios</button>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL 5: CREAR / EDITAR COMBO DE INVENTARIO -->
+  <div id="combo-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card glass-card modal-wide">
+      <div class="panel-head">
+        <h3 id="combo-modal-title">🎁 Nuevo Combo de Inventario</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('combo-modal')">✕</button>
+      </div>
+      <form id="combo-form" onsubmit="saveCombo(event)" class="styled-form">
+        <input type="hidden" id="edit-combo-original-code" />
+        <div class="form-row">
+          <div class="form-group">
+            <label for="combo-codigo">Código Combo</label>
+            <input type="text" id="combo-codigo" placeholder="Automático (CMB-001)" />
+          </div>
+          <div class="form-group">
+            <label for="combo-venta">Precio de Venta del Combo ($) *</label>
+            <input type="number" id="combo-venta" min="0" step="any" value="0" oninput="updateComboModalSummary()" required />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="combo-nombre">Nombre del Combo *</label>
+          <input type="text" id="combo-nombre" placeholder="Ej: Combo Barbero Inicial (Máquina + Shaver)" required />
+        </div>
+
+        <div class="picker-box">
+          <label style="font-size:12px; font-weight:700; color:#93c5fd; display:block; margin-bottom:8px;">
+            🧩 Productos que componen este Combo
+          </label>
+          <div class="picker-row combo-picker-row">
+            <select id="combo-comp-select" aria-label="Elegir producto existente"></select>
+            <input type="number" id="combo-comp-qty" value="1" min="1" step="1" style="width:72px; text-align:center;" aria-label="Cantidad por combo" />
+            <button type="button" class="btn-ghost" onclick="addComboComponentRow()">+ Agregar</button>
+          </div>
+          <div id="combo-components-list" class="combo-components-list"></div>
+        </div>
+
+        <div id="combo-live-summary" class="field-hint-box inv-modal-profit-preview"></div>
+
+        <div class="form-group">
+          <label>Foto del Combo (opcional)</label>
+          <div class="prod-photo-field">
+            <label class="task-upload-btn" style="margin:0;">
+              📷 <span id="combo-foto-btn-label">Subir foto</span>
+              <input type="file" id="combo-foto-input" accept="image/*" onchange="handleComboImageSelect(event)" hidden />
+            </label>
+            <div id="combo-foto-preview-wrap" class="prod-foto-preview-wrap" style="display:none;">
+              <img id="combo-foto-preview-img" src="" alt="Vista previa combo" onclick="openCurrentComboModalLightbox()" title="Tocar para ampliar" />
+              <button type="button" class="btn-sm btn-danger-outline" onclick="removeComboModalPhoto()">✕ Quitar foto</button>
+            </div>
+          </div>
+        </div>
+
+        <button type="submit" class="btn-primary btn-full">💾 Guardar Combo</button>
+        <button type="button" id="combo-delete-btn" class="btn-danger-outline btn-full prod-modal-delete-btn" style="display:none;" onclick="deleteComboFromModal()">🗑️ Eliminar combo</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 6: CREAR / EDITAR FACTURA (WMARK, VGR, MOSKU) -->
+  <div id="invoice-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card glass-card modal-wide">
+      <div class="panel-head">
+        <h3 id="invoice-modal-title">🧾 Nueva Factura</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('invoice-modal')">✕</button>
+      </div>
+      <form id="invoice-form" onsubmit="saveInvoice(event)" class="styled-form">
+        <input type="hidden" id="edit-invoice-id" />
+        <input type="hidden" id="invoice-empresa" value="" />
+
+        <div class="form-group">
+          <label>Empresa Emisora / Marca * (obligatorio)</label>
+          <div class="invoice-brand-selector" id="invoice-brand-selector">
+            <button type="button" class="brand-select-btn brand-btn-wmark" data-brand="WMARK" onclick="selectInvoiceFormBrand('WMARK')">Wmark</button>
+            <button type="button" class="brand-select-btn brand-btn-vgr" data-brand="VGR" onclick="selectInvoiceFormBrand('VGR')">VGR</button>
+            <button type="button" class="brand-select-btn brand-btn-mosku" data-brand="MOSKU" onclick="selectInvoiceFormBrand('MOSKU')">Mosku</button>
+          </div>
+          <div id="invoice-brand-error" class="inline-alert inline-alert-error" style="display:none; margin-top:6px;">⚠️ Seleccioná la empresa (Wmark, VGR o Mosku) para emitir la factura.</div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="invoice-fecha">Fecha *</label>
+            <input type="date" id="invoice-fecha" required />
+          </div>
+          <div class="form-group">
+            <label for="invoice-numero">N° Comprobante *</label>
+            <input type="text" id="invoice-numero" placeholder="Ej: WM-0001" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="invoice-cliente">Cliente / Destinatario *</label>
+            <input type="text" id="invoice-cliente" list="clientes-datalist" placeholder="Barbería | Barbero o Razón Social" required />
+          </div>
+          <div class="form-group">
+            <label for="invoice-estado">Estado</label>
+            <select id="invoice-estado">
+              <option value="PAGADA">✅ Pagada</option>
+              <option value="PENDIENTE">⏳ Pendiente</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="invoice-detalle">Detalle / Artículos *</label>
+          <textarea id="invoice-detalle" rows="2" placeholder="Ej: 2x Máquina Wmark NG-108, 1x Shaver..." required></textarea>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="invoice-monto">Monto Total ($ ARS) *</label>
+            <input type="number" id="invoice-monto" min="0" step="any" placeholder="0" required />
+          </div>
+          <div class="form-group">
+            <label for="invoice-notas">Observaciones</label>
+            <input type="text" id="invoice-notas" placeholder="Condición, envío, remito..." />
+          </div>
+        </div>
+
+        <button type="submit" class="btn-primary btn-full">💾 Guardar Factura</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 7: VISTA PREVIA / EXPORTAR / IMPRIMIR FACTURA -->
+  <div id="invoice-print-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card glass-card modal-wide invoice-print-modal-card">
+      <div class="panel-head invoice-print-controls-head">
+        <h3>🖨️ Comprobante de Factura</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('invoice-print-modal')">✕</button>
+      </div>
+
+      <div id="invoice-print-sheet" class="invoice-print-sheet"></div>
+
+      <div class="invoice-print-actions">
+        <button type="button" class="btn-primary" onclick="printInvoiceSheet()">🖨️ Imprimir / Guardar PDF</button>
+        <button type="button" class="btn-ghost" onclick="downloadCurrentInvoiceHtml()">⬇ Descargar HTML</button>
+        <button type="button" class="btn-ghost" onclick="closeModal('invoice-print-modal')">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 8: BLOQUEO POR TOPE DE DEUDA -->
+  <div id="credit-block-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card glass-card credit-block-card">
+      <div class="panel-head">
+        <h3>⛔ Venta a Crédito Bloqueada</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('credit-block-modal')">✕</button>
+      </div>
+      <div id="credit-block-body" class="credit-block-body"></div>
+      <div class="credit-block-actions">
+        <button type="button" id="credit-block-switch-contado-btn" class="btn-primary" style="display:none;" onclick="switchBlockedSaleToContado()">✅ Cambiar a Venta Contado</button>
+        <button type="button" class="btn-ghost" onclick="closeModal('credit-block-modal')">Entendido</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 9: UPDATE / NOVEDADES DE LA APLICACIÓN -->
+  <div id="updates-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card glass-card modal-wide">
+      <div class="panel-head">
+        <h3>✨ Actualizaciones / Novedades</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('updates-modal')">✕</button>
+      </div>
+      <div id="updates-changelog-body" class="updates-timeline"></div>
+      <button type="button" class="btn-primary btn-full" style="margin-top:14px;" onclick="closeModal('updates-modal')">Cerrar</button>
     </div>
   </div>
 

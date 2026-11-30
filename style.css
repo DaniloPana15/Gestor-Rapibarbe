@@ -288,6 +288,7 @@ body {
 
 .topbar-actions {
   display: flex;
+  align-items: center;
   gap: 8px;
   flex-shrink: 0;
 }
@@ -983,10 +984,11 @@ input:focus, select:focus, textarea:focus {
 .badge-purple { background: var(--purple-soft); color: #ddd6fe; }
 .badge-red { background: var(--red-soft); color: #fca5a5; }
 
-.tag-tier { font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.08); }
-.tier-DIAMOND { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
-.tier-ORO { background: rgba(250, 204, 21, 0.18); color: #fde047; }
-.tier-PLATA { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+.tag-tier { font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.08); display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.tier-DIAMOND { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
+.tier-ORO { background: rgba(250, 204, 21, 0.18); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.35); }
+.tier-PLATA { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.32); }
+.tier-COBRE { background: rgba(234, 88, 12, 0.18); color: #fdba74; border: 1px solid rgba(234, 88, 12, 0.38); }
 
 /* GRÁFICO DE BARRAS AZUL COBALTO */
 .bar-chart-container { display: flex; flex-direction: column; gap: 14px; width: 100%; }
@@ -1232,20 +1234,31 @@ input:focus, select:focus, textarea:focus {
 
 @media (max-width: 460px) {
   .mobile-bottom-dock {
-    max-width: calc(100vw - 14px);
-    gap: 8px;
+    max-width: calc(100vw - 12px);
+    gap: 6px;
   }
   .dock-pill {
-    gap: 2px;
-    padding: 6px 8px;
+    gap: 1px;
+    padding: 5px 6px;
   }
   .dock-btn {
-    width: 39px;
-    height: 39px;
+    width: 35px;
+    height: 36px;
   }
   .dock-fab {
-    width: 52px;
-    height: 52px;
+    width: 48px;
+    height: 48px;
+  }
+}
+
+@media (max-width: 360px) {
+  .dock-btn {
+    width: 32px;
+    height: 34px;
+  }
+  .dock-fab {
+    width: 44px;
+    height: 44px;
   }
 }
 
@@ -3812,6 +3825,768 @@ input:focus, select:focus, textarea:focus {
   padding: 9px 12px;
   opacity: 0.9;
 }
+
+/* =====================================================================
+   FEATURE 1: TOPES DE DEUDA POR NIVEL & BLOQUEO DE CRÉDITO
+   ===================================================================== */
+.cli-tier-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.cli-debt-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 175px;
+  margin-left: auto;
+}
+
+.cli-debt-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.cli-debt-bar {
+  width: 100%;
+  max-width: 210px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.cli-debt-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6, #10b981);
+  transition: width 0.3s ease;
+}
+
+.cli-debt-bar-fill.is-near {
+  background: linear-gradient(90deg, #f59e0b, #fb923c);
+}
+
+.cli-debt-bar-fill.is-capped {
+  background: linear-gradient(90deg, #ef4444, #dc2626);
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.55);
+}
+
+.cli-debt-progress-caption {
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.badge-cap-reached {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.2);
+  border: 1px solid rgba(239, 68, 68, 0.6);
+  color: #fecaca;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.credit-limit-inline-warn {
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.credit-block-card {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.credit-block-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.credit-block-client-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-subtle);
+}
+
+.credit-block-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.credit-block-metric {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.credit-block-metric span {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.credit-block-metric strong {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.credit-block-metric.is-excess {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.credit-block-guidance {
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.credit-block-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 14px;
+}
+
+/* =====================================================================
+   FEATURE 2: COMBOS DINÁMICOS EN INVENTARIO
+   ===================================================================== */
+.inv-combo-btn {
+  border-color: rgba(168, 85, 247, 0.45);
+  color: #e9d5ff;
+  background: rgba(168, 85, 247, 0.12);
+}
+
+.inv-combo-btn:hover {
+  border-color: rgba(192, 132, 252, 0.8);
+  background: rgba(168, 85, 247, 0.24);
+}
+
+.inv-prod-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.inv-combo-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(168, 85, 247, 0.2);
+  border: 1px solid rgba(192, 132, 252, 0.48);
+  color: #e9d5ff;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+
+.inv-combo-sub {
+  font-size: 11.5px;
+  color: #c4b5fd;
+  margin-top: 3px;
+  line-height: 1.35;
+}
+
+.inv-combo-auto-cost {
+  font-size: 12.5px;
+  color: #cbd5e1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.inv-combo-auto-cost small {
+  color: #94a3b8;
+  font-size: 10px;
+}
+
+.inv-row-combo td {
+  background: rgba(168, 85, 247, 0.04);
+}
+
+.inv-card-combo {
+  border-color: rgba(168, 85, 247, 0.35);
+}
+
+.combo-picker-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.combo-picker-row select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.combo-components-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.combo-comp-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.combo-comp-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.combo-comp-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.combo-comp-qty-val {
+  min-width: 28px;
+  text-align: center;
+  font-weight: 800;
+  font-size: 13px;
+  color: #93c5fd;
+}
+
+/* =====================================================================
+   FEATURE 3: FACTURAS (WMARK, VGR, MOSKU) & BOTÓN NOVEDADES
+   ===================================================================== */
+.updates-topbar-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.4);
+  color: #bfdbfe;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.updates-topbar-btn:hover {
+  background: rgba(59, 130, 246, 0.28);
+  border-color: var(--blue-bright);
+  color: #fff;
+}
+
+.updates-new-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.85);
+}
+
+.invoices-subtotals-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.invoice-brand-card {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  transition: all 0.18s ease;
+  min-width: 0;
+}
+
+.invoice-brand-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.invoice-brand-card.active {
+  border-color: rgba(59, 130, 246, 0.65);
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.invoice-brand-card.brand-card-wmark.active {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(14, 165, 233, 0.14);
+}
+
+.invoice-brand-card.brand-card-vgr.active {
+  border-color: rgba(251, 191, 36, 0.7);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.invoice-brand-card.brand-card-mosku.active {
+  border-color: rgba(192, 132, 252, 0.7);
+  background: rgba(168, 85, 247, 0.15);
+}
+
+.invoice-brand-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.invoice-brand-total {
+  font-size: clamp(1rem, 2.2vw, 1.35rem);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.invoice-brand-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.brand-chip-all {
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.4);
+}
+
+.brand-chip-wmark {
+  background: rgba(14, 165, 233, 0.2);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+.brand-chip-vgr {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+  border: 1px solid rgba(251, 191, 36, 0.48);
+}
+
+.brand-chip-mosku {
+  background: rgba(168, 85, 247, 0.22);
+  color: #e9d5ff;
+  border: 1px solid rgba(192, 132, 252, 0.5);
+}
+
+.invoices-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.invoices-search-wrap {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.invoice-brand-selector {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.brand-select-btn {
+  min-height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.brand-select-btn.brand-btn-wmark.active {
+  background: rgba(14, 165, 233, 0.24);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.25);
+}
+
+.brand-select-btn.brand-btn-vgr.active {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: #fbbf24;
+  color: #fef3c7;
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.25);
+}
+
+.brand-select-btn.brand-btn-mosku.active {
+  background: rgba(168, 85, 247, 0.24);
+  border-color: #c084fc;
+  color: #f3e8ff;
+  box-shadow: 0 0 14px rgba(192, 132, 252, 0.25);
+}
+
+.invoices-mobile-cards {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.invoice-mobile-card {
+  gap: 8px;
+}
+
+.invoice-mobile-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.invoice-mobile-card-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.invoice-mobile-amount {
+  font-size: 16px;
+  font-weight: 800;
+  color: #93c5fd;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.invoice-mobile-detail {
+  font-size: 12.5px;
+  color: #cbd5e1;
+  line-height: 1.4;
+}
+
+.invoice-mobile-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* VISTA PREVIA / IMPRESIÓN DE FACTURA */
+.invoice-print-sheet {
+  background: #ffffff;
+  color: #0f172a;
+  border-radius: 12px;
+  padding: 22px;
+  border: 1px solid #cbd5e1;
+}
+
+.inv-sheet-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.inv-sheet-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  padding-bottom: 14px;
+  border-bottom: 3px solid #0284c7;
+}
+
+.inv-sheet-vgr .inv-sheet-header {
+  border-bottom-color: #d97706;
+}
+
+.inv-sheet-mosku .inv-sheet-header {
+  border-bottom-color: #7e22ce;
+}
+
+.inv-sheet-brand-title {
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  color: #0f172a;
+}
+
+.inv-sheet-brand-sub {
+  font-size: 12px;
+  color: #475569;
+  margin-top: 2px;
+}
+
+.inv-sheet-issuer {
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 5px;
+}
+
+.inv-sheet-doc-meta {
+  text-align: right;
+}
+
+.inv-sheet-doc-type {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #475569;
+  letter-spacing: 0.04em;
+}
+
+.inv-sheet-doc-num {
+  font-size: 17px;
+  font-weight: 800;
+  color: #0f172a;
+  margin: 2px 0;
+}
+
+.inv-sheet-doc-date {
+  font-size: 12px;
+  color: #334155;
+}
+
+.inv-sheet-client-box {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: #f1f5f9;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.inv-sheet-detail-box {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.inv-sheet-detail-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: #64748b;
+  margin-bottom: 5px;
+}
+
+.inv-sheet-detail-text {
+  font-size: 13.5px;
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
+.inv-sheet-notes {
+  font-size: 12px;
+  color: #475569;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #cbd5e1;
+}
+
+.inv-sheet-total-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  background: #0f172a;
+  color: #ffffff;
+  padding: 12px 16px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.inv-sheet-total-row strong {
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.invoice-print-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 14px;
+}
+
+/* MODAL UPDATE / NOVEDADES */
+.updates-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.update-release-card {
+  padding: 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.update-release-card.is-latest {
+  background: rgba(37, 99, 235, 0.11);
+  border-color: rgba(59, 130, 246, 0.42);
+}
+
+.update-release-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.update-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.update-item-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.update-item-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+  letter-spacing: 0.04em;
+  margin-top: 2px;
+}
+
+@media (max-width: 768px) {
+  .updates-topbar-label {
+    display: none;
+  }
+
+  .updates-topbar-btn {
+    padding: 0 10px;
+  }
+
+  .invoices-subtotals-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .invoices-desktop-table-wrap {
+    display: none;
+  }
+
+  .invoices-mobile-cards {
+    display: flex;
+  }
+
+  .combo-picker-row {
+    flex-wrap: wrap;
+  }
+
+  .combo-picker-row select {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+
+  .credit-block-metrics {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  #invoice-print-modal,
+  #invoice-print-modal #invoice-print-sheet,
+  #invoice-print-modal #invoice-print-sheet * {
+    visibility: visible !important;
+  }
+  #invoice-print-modal {
+    position: fixed !important;
+    inset: 0 !important;
+    background: #fff !important;
+    padding: 0 !important;
+    display: block !important;
+  }
+  #invoice-print-modal .invoice-print-modal-card {
+    box-shadow: none !important;
+    border: none !important;
+    background: #fff !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
+  .invoice-print-controls-head,
+  .invoice-print-actions {
+    display: none !important;
+  }
+  #invoice-print-sheet {
+    border: none !important;
+    padding: 12px !important;
+  }
+}
+
 
 
 
