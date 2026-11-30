@@ -11,6 +11,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js" defer></script>
 </head>
 <body>
   <!-- ATMÓSFERA RADIAL AZUL COBALTO (ESTILO FINTECH) -->
@@ -74,11 +76,6 @@
       </nav>
 
       <div class="topbar-actions">
-        <button type="button" class="updates-topbar-btn" onclick="openUpdatesModal()" title="Ver últimas actualizaciones y novedades">
-          <span>✨</span>
-          <span class="updates-topbar-label">Novedades</span>
-          <span class="updates-new-dot" aria-hidden="true"></span>
-        </button>
         <button class="circle-icon-btn" onclick="syncFromCloud()" title="Sincronizar nube">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         </button>
@@ -748,6 +745,7 @@
         </div>
 
         <div id="inv-stock-feedback" class="inline-alert inline-alert-success" style="display:none;"></div>
+        <input type="file" id="inv-quick-photo-input" accept="image/*" onchange="handleQuickProductPhotoUpload(event)" hidden />
 
         <!-- CARGA RÁPIDA / LOTE INTELIGENTE DE STOCK -->
         <div class="voice-box inv-voice-box" id="inv-audio-dropzone">
@@ -1007,12 +1005,12 @@
         </div>
       </div>
     </main>
-    <!-- TAB 7: FACTURAS POR EMPRESA (WMARK, VGR, MOSKU) -->
+    <!-- TAB 7: FACTURAS POR EMPRESA (WMARK, VGR, MOSKU, OTRA) -->
     <main id="tab-facturas" class="tab-content">
       <div class="glass-card panel-box">
         <div class="panel-head inv-panel-head">
           <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <h2>🧾 Facturas por Empresa</h2>
+            <h2>🧾 Facturas</h2>
             <span id="invoices-count-pill" class="trend-pill">0 facturas</span>
           </div>
           <div class="inv-head-actions">
@@ -1028,7 +1026,7 @@
               <span class="muted" id="inv-brand-count-TODAS">0 fac.</span>
             </div>
             <strong class="invoice-brand-total" id="inv-brand-total-TODAS">$0</strong>
-            <span class="muted" style="font-size:11.5px;">Total acumulado general</span>
+            <span class="muted" style="font-size:11.5px;">Total acumulado</span>
           </div>
 
           <div class="invoice-brand-card brand-card-wmark" data-brand-card="WMARK" onclick="setInvoiceBrandFilter('WMARK')">
@@ -1057,6 +1055,15 @@
             <strong class="invoice-brand-total" id="inv-brand-total-MOSKU">$0</strong>
             <span class="muted" style="font-size:11.5px;">Subtotal Mosku</span>
           </div>
+
+          <div class="invoice-brand-card brand-card-otra" data-brand-card="OTRA" onclick="setInvoiceBrandFilter('OTRA')">
+            <div class="invoice-brand-card-top">
+              <span class="invoice-brand-chip brand-chip-otra">Otra</span>
+              <span class="muted" id="inv-brand-count-OTRA">0 fac.</span>
+            </div>
+            <strong class="invoice-brand-total" id="inv-brand-total-OTRA">$0</strong>
+            <span class="muted" style="font-size:11.5px;">Otros proveedores</span>
+          </div>
         </div>
 
         <!-- FILTROS Y BUSCADOR -->
@@ -1066,6 +1073,7 @@
             <button type="button" class="chip" data-brand="WMARK" onclick="setInvoiceBrandFilter('WMARK', this)">Wmark</button>
             <button type="button" class="chip" data-brand="VGR" onclick="setInvoiceBrandFilter('VGR', this)">VGR</button>
             <button type="button" class="chip" data-brand="MOSKU" onclick="setInvoiceBrandFilter('MOSKU', this)">Mosku</button>
+            <button type="button" class="chip" data-brand="OTRA" onclick="setInvoiceBrandFilter('OTRA', this)">Otra</button>
           </div>
           <div class="invoices-search-wrap search-input-box">
             <input type="text" id="invoice-search" placeholder="🔍 Buscar N°, cliente, detalle o empresa..." oninput="renderInvoices()" />
@@ -1512,70 +1520,112 @@
     </div>
   </div>
 
-  <!-- MODAL 6: CREAR / EDITAR FACTURA (WMARK, VGR, MOSKU) -->
+  <!-- MODAL 6: CREAR / EDITAR FACTURA (ADJUNTO + IA O CARGA MANUAL RÁPIDA) -->
   <div id="invoice-modal" class="modal-overlay" style="display:none;">
-    <div class="modal-card glass-card modal-wide">
+    <div class="modal-card glass-card modal-wide invoice-modal-card">
       <div class="panel-head">
         <h3 id="invoice-modal-title">🧾 Nueva Factura</h3>
         <button type="button" class="btn-icon" onclick="closeModal('invoice-modal')">✕</button>
       </div>
+
+      <!-- SELECTOR DE MODO MINIMALISTA -->
+      <div class="inv-seg-control invoice-mode-toggle" role="tablist" aria-label="Modo de carga de factura">
+        <button type="button" id="inv-mode-btn-attach" class="inv-seg-btn active" onclick="setInvoiceModalMode('ATTACH')">📎 Adjuntar Documento + IA</button>
+        <button type="button" id="inv-mode-btn-manual" class="inv-seg-btn" onclick="setInvoiceModalMode('MANUAL')">✍️ Carga Manual Rápida</button>
+      </div>
+
       <form id="invoice-form" onsubmit="saveInvoice(event)" class="styled-form">
         <input type="hidden" id="edit-invoice-id" />
         <input type="hidden" id="invoice-empresa" value="" />
 
-        <div class="form-group">
-          <label>Empresa Emisora / Marca * (obligatorio)</label>
-          <div class="invoice-brand-selector" id="invoice-brand-selector">
-            <button type="button" class="brand-select-btn brand-btn-wmark" data-brand="WMARK" onclick="selectInvoiceFormBrand('WMARK')">Wmark</button>
-            <button type="button" class="brand-select-btn brand-btn-vgr" data-brand="VGR" onclick="selectInvoiceFormBrand('VGR')">VGR</button>
-            <button type="button" class="brand-select-btn brand-btn-mosku" data-brand="MOSKU" onclick="selectInvoiceFormBrand('MOSKU')">Mosku</button>
+        <!-- MODO A: ADJUNTAR DOCUMENTO + PREVISUALIZACIÓN INMEDIATA + IA -->
+        <div id="invoice-attach-panel" class="invoice-attach-panel">
+          <div id="invoice-file-dropzone" class="invoice-dropzone" onclick="document.getElementById('invoice-file-input').click()" ondragover="handleInvoiceDropzoneDrag(event, true)" ondragleave="handleInvoiceDropzoneDrag(event, false)" ondrop="handleInvoiceFileDrop(event)">
+            <input type="file" id="invoice-file-input" accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.jpg,.jpeg,.png,.webp" onchange="handleInvoiceFileSelect(event)" hidden />
+            <div class="invoice-dropzone-icon">📎</div>
+            <div class="invoice-dropzone-title">Tocá o arrastrá tu factura aquí</div>
+            <div class="invoice-dropzone-sub">PDF, Foto (JPG/PNG), Excel (.xlsx/.xls/.csv), Word (.docx/.doc) o TXT</div>
           </div>
-          <div id="invoice-brand-error" class="inline-alert inline-alert-error" style="display:none; margin-top:6px;">⚠️ Seleccioná la empresa (Wmark, VGR o Mosku) para emitir la factura.</div>
+
+          <div id="invoice-attached-file-bar" class="invoice-attached-bar" style="display:none;">
+            <div class="invoice-attached-meta">
+              <span id="invoice-attached-badge" class="kpi-badge badge-blue">DOC</span>
+              <div style="min-width:0;">
+                <div id="invoice-attached-name" class="font-bold" style="font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+                <div id="invoice-attached-size" class="muted" style="font-size:11px;"></div>
+              </div>
+            </div>
+            <button type="button" class="btn-sm btn-danger-outline" onclick="removeInvoiceModalAttachment()">✕ Quitar</button>
+          </div>
+
+          <div id="invoice-file-preview-box" class="invoice-preview-box" style="display:none;"></div>
+
+          <div class="invoice-ai-trigger-row">
+            <input type="text" id="invoice-raw-text" class="invoice-raw-input" placeholder="Opcional: pegá texto o agregá aclaración para la IA..." />
+            <button type="button" id="btn-analyze-invoice-ai" class="btn-primary invoice-ai-btn" onclick="analyzeInvoiceWithAI()">✨ Analizar Factura con IA</button>
+          </div>
+
+          <!-- TARJETA DE REVISIÓN IA EDITABLE -->
+          <div id="invoice-ai-review-card" class="invoice-ai-review-card" style="display:none;"></div>
         </div>
 
-        <div class="form-row">
+        <!-- DATOS ESENCIALES DE LA FACTURA (COMPARTIDOS / CARGA MANUAL RÁPIDA) -->
+        <div class="invoice-core-fields">
           <div class="form-group">
-            <label for="invoice-fecha">Fecha *</label>
-            <input type="date" id="invoice-fecha" required />
+            <label>Empresa / Marca *</label>
+            <div class="invoice-brand-selector" id="invoice-brand-selector">
+              <button type="button" class="brand-select-btn brand-btn-wmark" data-brand="WMARK" onclick="selectInvoiceFormBrand('WMARK')">Wmark</button>
+              <button type="button" class="brand-select-btn brand-btn-vgr" data-brand="VGR" onclick="selectInvoiceFormBrand('VGR')">VGR</button>
+              <button type="button" class="brand-select-btn brand-btn-mosku" data-brand="MOSKU" onclick="selectInvoiceFormBrand('MOSKU')">Mosku</button>
+              <button type="button" class="brand-select-btn brand-btn-otra" data-brand="OTRA" onclick="selectInvoiceFormBrand('OTRA')">Otra</button>
+            </div>
+            <div id="invoice-brand-error" class="inline-alert inline-alert-error" style="display:none; margin-top:6px;">⚠️ Seleccioná una empresa (Wmark, VGR, Mosku u Otra).</div>
           </div>
-          <div class="form-group">
-            <label for="invoice-numero">N° Comprobante *</label>
-            <input type="text" id="invoice-numero" placeholder="Ej: WM-0001" required />
-          </div>
-        </div>
 
-        <div class="form-row">
-          <div class="form-group autocomplete-wrap">
-            <label for="invoice-cliente">Cliente / Destinatario *</label>
-            <input type="text" id="invoice-cliente" autocomplete="off" placeholder="Barbería | Barbero o Razón Social" oninput="onGenericClientSearchInput('invoice-cliente', 'invoice-client-suggestions')" onkeydown="handleClientAutocompleteKeydown(event, 'invoice-cliente', 'invoice-client-suggestions', 'invoice')" required />
-            <div id="invoice-client-suggestions" class="cli-suggest-list" style="display:none;"></div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="invoice-fecha">Fecha *</label>
+              <input type="date" id="invoice-fecha" required />
+            </div>
+            <div class="form-group">
+              <label for="invoice-numero">N° Comprobante <span class="muted">(opcional)</span></label>
+              <input type="text" id="invoice-numero" placeholder="Auto si queda vacío" />
+            </div>
           </div>
-          <div class="form-group">
-            <label for="invoice-estado">Estado</label>
-            <select id="invoice-estado">
-              <option value="PAGADA">✅ Pagada</option>
-              <option value="PENDIENTE">⏳ Pendiente</option>
-            </select>
-          </div>
-        </div>
 
-        <div class="form-group">
-          <label for="invoice-detalle">Detalle / Artículos *</label>
-          <textarea id="invoice-detalle" rows="2" placeholder="Ej: 2x Máquina Wmark NG-108, 1x Shaver..." required></textarea>
-        </div>
-
-        <div class="form-row">
-          <div class="form-group">
-            <label for="invoice-monto">Monto Total ($ ARS) *</label>
-            <input type="number" id="invoice-monto" min="0" step="any" placeholder="0" required />
+          <div class="form-row">
+            <div class="form-group autocomplete-wrap">
+              <label for="invoice-cliente">Cliente / Proveedor</label>
+              <input type="text" id="invoice-cliente" autocomplete="off" placeholder="Ej: Distribuidora Wmark o Barbería..." oninput="onGenericClientSearchInput('invoice-cliente', 'invoice-client-suggestions')" onkeydown="handleClientAutocompleteKeydown(event, 'invoice-cliente', 'invoice-client-suggestions', 'invoice')" />
+              <div id="invoice-client-suggestions" class="cli-suggest-list" style="display:none;"></div>
+            </div>
+            <div class="form-group">
+              <label for="invoice-estado">Estado</label>
+              <select id="invoice-estado">
+                <option value="PAGADA">✅ Pagada</option>
+                <option value="PENDIENTE">⏳ Pendiente</option>
+              </select>
+            </div>
           </div>
-          <div class="form-group">
-            <label for="invoice-notas">Observaciones</label>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="invoice-monto">Monto Total ($ ARS) *</label>
+              <input type="number" id="invoice-monto" min="0" step="any" placeholder="0" required />
+            </div>
+            <div class="form-group">
+              <label for="invoice-detalle">Detalle breve</label>
+              <input type="text" id="invoice-detalle" placeholder="Ej: 4x Máquina NG-108, repuestos..." />
+            </div>
+          </div>
+
+          <div class="form-group" id="invoice-notas-group">
+            <label for="invoice-notas">Observaciones <span class="muted">(opcional)</span></label>
             <input type="text" id="invoice-notas" placeholder="Condición, envío, remito..." />
           </div>
         </div>
 
-        <button type="submit" class="btn-primary btn-full">💾 Guardar Factura</button>
+        <button type="submit" id="invoice-save-btn" class="btn-primary btn-full">💾 Guardar Factura</button>
       </form>
     </div>
   </div>
@@ -1613,15 +1663,21 @@
     </div>
   </div>
 
-  <!-- MODAL 9: UPDATE / NOVEDADES DE LA APLICACIÓN -->
-  <div id="updates-modal" class="modal-overlay" style="display:none;">
-    <div class="modal-card glass-card modal-wide">
+  <!-- MODAL 9: VISOR DE ARCHIVO ADJUNTO DE FACTURA -->
+  <div id="invoice-file-viewer-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card glass-card modal-wide invoice-viewer-modal-card">
       <div class="panel-head">
-        <h3>✨ Actualizaciones / Novedades</h3>
-        <button type="button" class="btn-icon" onclick="closeModal('updates-modal')">✕</button>
+        <div>
+          <h3 id="invoice-viewer-title">👁️ Documento Adjunto</h3>
+          <div id="invoice-viewer-subtitle" class="muted" style="font-size:12px;"></div>
+        </div>
+        <button type="button" class="btn-icon" onclick="closeModal('invoice-file-viewer-modal')">✕</button>
       </div>
-      <div id="updates-changelog-body" class="updates-timeline"></div>
-      <button type="button" class="btn-primary btn-full" style="margin-top:14px;" onclick="closeModal('updates-modal')">Cerrar</button>
+      <div id="invoice-viewer-body" class="invoice-preview-box invoice-viewer-body"></div>
+      <div class="invoice-print-actions">
+        <button type="button" id="invoice-viewer-download-btn" class="btn-primary" onclick="downloadViewedInvoiceAttachment()">⬇ Descargar Archivo</button>
+        <button type="button" class="btn-ghost" onclick="closeModal('invoice-file-viewer-modal')">Cerrar</button>
+      </div>
     </div>
   </div>
 

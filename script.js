@@ -17,47 +17,25 @@ const CLIENT_TIER_META = {
 const INVOICE_BRANDS = {
   WMARK: { key: 'WMARK', label: 'Wmark', prefix: 'WM', subtitle: 'Wmark Pro Grooming & Barber Supplies' },
   VGR:   { key: 'VGR',   label: 'VGR',   prefix: 'VGR', subtitle: 'VGR Professional Barber Equipment' },
-  MOSKU: { key: 'MOSKU', label: 'Mosku', prefix: 'MK', subtitle: 'Mosku Barber & Precision Tools' }
+  MOSKU: { key: 'MOSKU', label: 'Mosku', prefix: 'MK', subtitle: 'Mosku Barber & Precision Tools' },
+  OTRA:  { key: 'OTRA',  label: 'Otra',  prefix: 'FAC', subtitle: 'Proveedor / Comprobante Externo' }
 };
 
-const APP_UPDATES_LOG = [
-  {
-    version: 'v3.4',
-    date: '30/11/2026',
-    title: 'Tope de Deuda por Nivel, Combos Dinámicos y Facturas de las 3 Empresas',
-    isNew: true,
-    items: [
-      {
-        tag: 'CRÉDITO',
-        title: 'Tope de Deuda según Nivel del Cliente',
-        desc: 'Niveles Diamante ($500.000), Oro ($300.000), Plata ($200.000) y Cobre ($100.000 por defecto). Barra de progreso e indicador "TOPE ALCANZADO" en Clientes y bloqueo automático si una Venta a Crédito supera el tope (las Ventas de Contado siguen habilitadas).'
-      },
-      {
-        tag: 'COMBOS',
-        title: 'Combos Dinámicos en Stock / Inventario',
-        desc: 'Creá combos con "+ Nuevo Combo" eligiendo productos existentes y cantidades. El stock disponible y el costo se calculan en tiempo real, al vender o descontar un combo se descuenta cada componente, y no se duplica capital en el Resumen Valorizado.'
-      },
-      {
-        tag: 'FACTURAS',
-        title: 'Módulo de Facturas (Wmark, VGR y Mosku)',
-        desc: 'Nueva pestaña Facturas con selector obligatorio de marca, filtros rápidos, subtotales acumulados por empresa y comprobantes listos para imprimir o descargar en HTML con membrete de cada marca.'
-      }
-    ]
-  },
-  {
-    version: 'v3.3',
-    date: 'Anterior',
-    title: 'Costos, Ganancia Real y Resumen Valorizado Seleccionable',
-    isNew: false,
-    items: [
-      {
-        tag: 'STOCK',
-        title: 'Edición rápida de Costo/Venta y Calculadora de Stock',
-        desc: 'Edición en línea tocando los precios, cálculo automático de ganancia y margen %, selección múltiple de artículos y cálculo unitario o por stock.'
-      }
-    ]
-  }
-];
+const RAPIBARBE_MEDIA_DB = 'rapibarbe_media_db';
+const RAPIBARBE_MEDIA_DB_VERSION = 1;
+const MEDIA_STORE_PHOTOS = 'product_photos';
+const MEDIA_STORE_INVOICES = 'invoice_files';
+const invPhotoCache = new Map();
+const invoiceFileCache = new Map();
+let mediaDbPromise = null;
+let pendingQuickPhotoCodigo = '';
+let currentProductModalThumb = '';
+let activeInvoiceModalMode = 'ATTACH';
+let currentInvoiceAttachment = null;
+let currentInvoiceAttachmentRemoved = false;
+let currentInvoiceAiDraft = null;
+let activePreviewBlobUrls = [];
+let currentViewedInvoiceFileId = '';
 
 let db = { clients: [], movs: [], inv: [], orders: [], tasks: [], invoices: [] };
 let config = { pin: '1234', cloudKey: '', cloudBin: '', geminiKey: '' };
@@ -248,6 +226,7 @@ document.addEventListener('DOMContentLoaded', () => {
   loadConfig();
   applyMagicLinkFromUrl();
   loadLocalData();
+  hydrateMediaFromIdb().then(() => migrateLegacyInvPhotosToIdb());
   document.getElementById('mov-fecha').value = todayISO();
   if (document.getElementById('report-start-date')) {
     document.getElementById('report-start-date').value = '';
@@ -426,12 +405,257 @@ function ensureDbArrays() {
   if (!Array.isArray(db.invoices)) db.invoices = [];
 }
 
+/* --- ALMACENAMIENTO DEDICADO DE MEDIOS EN INDEXEDDB --- */
+function openMediaDb() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  if (mediaDbPromise) return mediaDbPromise;
+  mediaDbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(RAPIBARBE_MEDIA_DB, RAPIBARBE_MEDIA_DB_VERSION);
+      req.onupgradeneeded = (ev) => {
+        const idb = ev.target.result;
+        if (!idb.objectStoreNames.contains(MEDIA_STORE_PHOTOS)) {
+          idb.createObjectStore(MEDIA_STORE_PHOTOS, { keyPath: 'codigo' });
+        }
+        if (!idb.objectStoreNames.contains(MEDIA_STORE_INVOICES)) {
+          idb.createObjectStore(MEDIA_STORE_INVOICES, { keyPath: 'invoiceId' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
+        mediaDbPromise = null;
+        resolve(null);
+      };
+    } catch (e) {
+      mediaDbPromise = null;
+      resolve(null);
+    }
+  });
+  return mediaDbPromise;
+}
+
+async function idbPut(storeName, record) {
+  const idb = await openMediaDb();
+  if (!idb || !record) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put(record);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch (e) {
+      resolve(false);
+    }
+  });
+}
+
+async function idbGet(storeName, key) {
+  const idb = await openMediaDb();
+  if (!idb || !key) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+async function idbDelete(storeName, key) {
+  const idb = await openMediaDb();
+  if (!idb || !key) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch (e) {
+      resolve(false);
+    }
+  });
+}
+
+async function idbGetAll(storeName) {
+  const idb = await openMediaDb();
+  if (!idb) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => resolve([]);
+    } catch (e) {
+      resolve([]);
+    }
+  });
+}
+
+function stripHeavyMediaFromDb(targetDb = db) {
+  if (!targetDb || typeof targetDb !== 'object') return;
+  if (Array.isArray(targetDb.inv)) {
+    targetDb.inv.forEach(item => {
+      if (!item || typeof item !== 'object') return;
+      const code = String(item.codigo || '').trim().toUpperCase();
+      if (item.foto && typeof item.foto === 'string') {
+        item.hasPhoto = true;
+        if (!invPhotoCache.has(code)) {
+          invPhotoCache.set(code, {
+            codigo: code,
+            fullDataUrl: item.foto,
+            thumbDataUrl: (item.thumb && item.thumb.length <= 2800) ? item.thumb : (item.foto.length <= 2800 ? item.foto : ''),
+            updatedAt: Date.now()
+          });
+        }
+        if (!item.thumb && item.foto.length <= 2800) {
+          item.thumb = item.foto;
+        }
+        delete item.foto;
+      }
+      if (item.thumb && typeof item.thumb === 'string' && item.thumb.length > 3500) {
+        item.hasPhoto = true;
+        delete item.thumb;
+      }
+      if (!item.hasPhoto && code && invPhotoCache.has(code)) {
+        const cached = invPhotoCache.get(code);
+        item.hasPhoto = true;
+        if (cached.thumbDataUrl && cached.thumbDataUrl.length <= 3500) {
+          item.thumb = cached.thumbDataUrl;
+        }
+      }
+    });
+  }
+  if (Array.isArray(targetDb.invoices)) {
+    targetDb.invoices.forEach(inv => {
+      if (!inv || typeof inv !== 'object') return;
+      if (inv.fileDataUrl) delete inv.fileDataUrl;
+      if (inv.previewTableHtml) delete inv.previewTableHtml;
+      if (inv.previewText) delete inv.previewText;
+    });
+  }
+}
+
+function buildCloudSafePayload(sourceDb = db) {
+  const clone = {
+    ...sourceDb,
+    inv: Array.isArray(sourceDb.inv) ? sourceDb.inv.map(p => {
+      const copy = { ...p };
+      delete copy.foto;
+      return copy;
+    }) : []
+  };
+  stripHeavyMediaFromDb(clone);
+  try {
+    if (JSON.stringify(clone).length > 88000 && Array.isArray(clone.inv)) {
+      clone.inv = clone.inv.map(p => {
+        const slim = { ...p };
+        if (slim.thumb) {
+          slim.hasPhoto = true;
+          delete slim.thumb;
+        }
+        return slim;
+      });
+    }
+  } catch (e) {}
+  return clone;
+}
+
+async function migrateLegacyInvPhotosToIdb() {
+  if (!Array.isArray(db.inv)) return;
+  let changed = false;
+  for (const item of db.inv) {
+    if (!item || typeof item !== 'object') continue;
+    const code = String(item.codigo || '').trim().toUpperCase();
+    if (!code) continue;
+    const cached = invPhotoCache.get(code);
+    const legacySrc = (item.foto && typeof item.foto === 'string')
+      ? item.foto
+      : (cached && !cached.thumbDataUrl && cached.fullDataUrl ? cached.fullDataUrl : '');
+
+    if (legacySrc) {
+      try {
+        const variants = await processProductPhotoVariants(legacySrc);
+        const rec = {
+          codigo: code,
+          fullDataUrl: variants.fullDataUrl,
+          thumbDataUrl: variants.thumbDataUrl,
+          updatedAt: Date.now()
+        };
+        invPhotoCache.set(code, rec);
+        await idbPut(MEDIA_STORE_PHOTOS, rec);
+        item.hasPhoto = true;
+        item.thumb = variants.thumbDataUrl;
+        delete item.foto;
+        changed = true;
+      } catch (e) {
+        if (item.foto) {
+          item.hasPhoto = true;
+          delete item.foto;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (changed) {
+    stripHeavyMediaFromDb(db);
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+    if (typeof renderInventory === 'function') renderInventory();
+  }
+}
+
+async function hydrateMediaFromIdb() {
+  const [photos, files] = await Promise.all([
+    idbGetAll(MEDIA_STORE_PHOTOS),
+    idbGetAll(MEDIA_STORE_INVOICES)
+  ]);
+
+  let invUpdated = false;
+  photos.forEach(rec => {
+    if (!rec || !rec.codigo) return;
+    const code = String(rec.codigo).trim().toUpperCase();
+    invPhotoCache.set(code, rec);
+    const item = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === code);
+    if (item) {
+      if (!item.hasPhoto) {
+        item.hasPhoto = true;
+        invUpdated = true;
+      }
+      if (!item.thumb && rec.thumbDataUrl && rec.thumbDataUrl.length <= 3500) {
+        item.thumb = rec.thumbDataUrl;
+        invUpdated = true;
+      }
+    }
+  });
+
+  files.forEach(rec => {
+    if (!rec || !rec.invoiceId) return;
+    invoiceFileCache.set(rec.invoiceId, rec);
+    const inv = (db.invoices || []).find(x => x.id === rec.invoiceId);
+    if (inv && !inv.hasFile) {
+      inv.hasFile = true;
+      inv.fileName = inv.fileName || rec.fileName;
+      inv.fileType = inv.fileType || rec.fileType;
+      inv.fileSize = inv.fileSize || rec.fileSize;
+    }
+  });
+
+  if (invUpdated) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+  }
+  if (document.getElementById('inv-body')) renderInventory();
+  if (document.getElementById('invoices-body')) renderInvoices();
+}
+
 function loadLocalData() {
   const saved = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('rapibarbe_db_v2');
   if (saved) {
     try {
       db = JSON.parse(saved);
       ensureDbArrays();
+      stripHeavyMediaFromDb(db);
     } catch (e) {
       db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [] };
     }
@@ -566,10 +790,11 @@ async function pushToCloud(isAuto = true) {
   setSyncStatus('Subiendo a la nube...', false);
 
   try {
+    const cloudPayload = buildCloudSafePayload(db);
     const res = await fetch(`https://api.jsonbin.io/v3/b/${config.cloudBin}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'X-Master-Key': config.cloudKey },
-      body: JSON.stringify(db)
+      body: JSON.stringify(cloudPayload)
     });
     if (res.ok) {
       markSyncSuccess('Sincronizado en la nube ✓');
@@ -593,8 +818,10 @@ async function pushToCloud(isAuto = true) {
 /* GUARDADO INSTANTÁNEO EN PANTALLA + GUARDADO AUTOMÁTICO EN NUBE (2 SEGUNDOS) */
 async function persistData() {
   ensureDbArrays();
+  stripHeavyMediaFromDb(db);
   localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
   renderAll();
+  migrateLegacyInvPhotosToIdb();
 
   if (config.cloudKey && config.cloudBin) {
     scheduleCloudAutoSave();
@@ -638,6 +865,9 @@ async function syncFromCloud(silent = false) {
     if (json.record && json.record.clients) {
       db = json.record;
       ensureDbArrays();
+      stripHeavyMediaFromDb(db);
+      await hydrateMediaFromIdb();
+      await migrateLegacyInvPhotosToIdb();
       localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
       renderAll();
       markSyncSuccess('Nube actualizada ✓');
@@ -681,7 +911,7 @@ async function createCloudBin() {
         'X-Bin-Name': 'Rapibarbe_DB_Privada',
         'X-Bin-Private': 'true'
       },
-      body: JSON.stringify(db)
+      body: JSON.stringify(buildCloudSafePayload(db))
     });
     const data = await res.json();
     if (data.metadata && data.metadata.id) {
@@ -798,6 +1028,7 @@ function showApp() {
   const dock = document.getElementById('mobile-dock');
   if (dock && window.innerWidth <= 960) dock.style.display = 'flex';
   renderAll();
+  hydrateMediaFromIdb().then(() => migrateLegacyInvPhotosToIdb());
   if (config.cloudKey && config.cloudBin) syncFromCloud(true);
 }
 
@@ -1725,7 +1956,43 @@ function compressTaskImage(file) {
 }
 
 function compressProductImage(file) {
-  return compressImageFile(file, 500, 0.70);
+  return compressImageFile(file, 800, 0.80);
+}
+
+function compressImageSourceToDataUrl(srcOrFile, maxSize = 800, quality = 0.80) {
+  if (typeof srcOrFile !== 'string') {
+    return compressImageFile(srcOrFile, maxSize, quality);
+  }
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      let { width, height } = img;
+      if (width > height && width > maxSize) {
+        height = Math.max(1, Math.round((height * maxSize) / width));
+        width = maxSize;
+      } else if (height >= width && height > maxSize) {
+        width = Math.max(1, Math.round((width * maxSize) / height));
+        height = maxSize;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = reject;
+    img.src = srcOrFile;
+  });
+}
+
+async function processProductPhotoVariants(fileOrDataUrl) {
+  const fullDataUrl = await compressImageSourceToDataUrl(fileOrDataUrl, 800, 0.80);
+  let thumbDataUrl = await compressImageSourceToDataUrl(fullDataUrl, 64, 0.45);
+  if (thumbDataUrl.length > 2600) {
+    thumbDataUrl = await compressImageSourceToDataUrl(fullDataUrl, 48, 0.35);
+  }
+  return { fullDataUrl, thumbDataUrl };
 }
 
 async function handleTaskImagesSelect(event, mode) {
@@ -6526,26 +6793,88 @@ function findBestInventoryMatch(queryOrCode) {
   return bestScore >= 200 ? best : null;
 }
 
+function getInvThumbSrc(item) {
+  if (!item) return '';
+  const code = String(item.codigo || '').trim().toUpperCase();
+  const cached = invPhotoCache.get(code);
+  return (cached && (cached.thumbDataUrl || cached.fullDataUrl)) || item.thumb || item.foto || '';
+}
+
 function renderInvThumbHtml(item) {
   const safeCode = escapeAttr(item.codigo);
-  if (item.foto) {
+  const thumbSrc = getInvThumbSrc(item);
+  if (thumbSrc) {
     return `
       <button type="button" class="inv-thumb-btn" onclick="openProductLightbox('${safeCode}')" title="Tocar para ampliar foto" aria-label="Ver foto de ${escapeAttr(item.producto)}">
-        <img src="${item.foto}" class="inv-thumb" alt="${escapeAttr(item.producto)}" />
+        <img src="${thumbSrc}" class="inv-thumb" alt="${escapeAttr(item.producto)}" />
+        <span class="inv-thumb-zoom" aria-hidden="true">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="M8 11h6"/></svg>
+        </span>
       </button>
     `;
   }
   return `
-    <div class="inv-thumb-placeholder" aria-hidden="true" title="Sin foto">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
-    </div>
+    <button type="button" class="inv-thumb-placeholder inv-thumb-upload-btn" onclick="triggerQuickProductPhotoUpload('${safeCode}')" title="${item.hasPhoto ? 'Subir foto en este dispositivo' : 'Tocar para subir foto rápido'}" aria-label="Subir foto de ${escapeAttr(item.producto)}">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+      <span class="inv-thumb-add-dot">+</span>
+    </button>
   `;
 }
 
-function openProductLightbox(codigo) {
-  const prod = (db.inv || []).find(x => x.codigo === codigo);
-  if (prod && prod.foto) {
-    openLightbox(prod.foto);
+function triggerQuickProductPhotoUpload(codigo) {
+  pendingQuickPhotoCodigo = String(codigo || '').trim().toUpperCase();
+  const input = document.getElementById('inv-quick-photo-input');
+  if (input) {
+    input.value = '';
+    input.click();
+  }
+}
+
+async function handleQuickProductPhotoUpload(event) {
+  const file = event.target.files && event.target.files[0];
+  const targetCode = pendingQuickPhotoCodigo;
+  pendingQuickPhotoCodigo = '';
+  event.target.value = '';
+  if (!file || !targetCode) return;
+
+  const prod = (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === targetCode);
+  if (!prod) return;
+
+  try {
+    const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
+    const rec = { codigo: targetCode, fullDataUrl, thumbDataUrl, updatedAt: Date.now() };
+    invPhotoCache.set(targetCode, rec);
+    await idbPut(MEDIA_STORE_PHOTOS, rec);
+    prod.hasPhoto = true;
+    prod.thumb = thumbDataUrl;
+    delete prod.foto;
+    await persistData();
+    showToast(`📷 Foto guardada en ${prod.producto}`);
+  } catch (err) {
+    console.error('Error subiendo foto rápida:', err);
+    showToast('No se pudo procesar la foto');
+  }
+}
+
+async function openProductLightbox(codigo) {
+  const code = String(codigo || '').trim().toUpperCase();
+  const prod = (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === code);
+  const cached = invPhotoCache.get(code);
+  if (cached && cached.fullDataUrl) {
+    openLightbox(cached.fullDataUrl);
+    return;
+  }
+  const idbRec = await idbGet(MEDIA_STORE_PHOTOS, code);
+  if (idbRec && idbRec.fullDataUrl) {
+    invPhotoCache.set(code, idbRec);
+    openLightbox(idbRec.fullDataUrl);
+    return;
+  }
+  const fallback = (cached && cached.thumbDataUrl) || (prod && (prod.foto || prod.thumb));
+  if (fallback) {
+    openLightbox(fallback);
+  } else {
+    showToast('Este artículo aún no tiene foto guardada en este dispositivo');
   }
 }
 
@@ -6575,9 +6904,11 @@ async function handleProductImageSelect(event) {
   const file = event.target.files && event.target.files[0];
   if (!file) return;
   try {
-    currentProductModalFoto = await compressProductImage(file);
+    const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
+    currentProductModalFoto = fullDataUrl;
+    currentProductModalThumb = thumbDataUrl;
     renderProductModalPhotoPreview();
-    showToast('📷 Foto comprimida y lista');
+    showToast('📷 Foto optimizada y lista');
   } catch (err) {
     console.error('Error procesando imagen de producto:', err);
     showToast('No se pudo procesar la imagen');
@@ -6588,6 +6919,7 @@ async function handleProductImageSelect(event) {
 
 function removeProductModalPhoto() {
   currentProductModalFoto = '';
+  currentProductModalThumb = '';
   const input = document.getElementById('prod-foto-input');
   if (input) input.value = '';
   renderProductModalPhotoPreview();
@@ -7851,7 +8183,9 @@ async function handleInvQuickSinglePhotoSelect(event) {
   const file = event.target.files && event.target.files[0];
   if (!file || !invQuickSingleDraft) return;
   try {
-    invQuickSingleDraft.foto = await compressProductImage(file);
+    const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
+    invQuickSingleDraft.foto = thumbDataUrl;
+    invQuickSingleDraft._fullFoto = fullDataUrl;
     renderInvQuickSingleCard();
     showToast('📷 Foto adjuntada');
   } catch (err) {
@@ -7864,6 +8198,7 @@ async function handleInvQuickSinglePhotoSelect(event) {
 function removeInvQuickSinglePhoto() {
   if (!invQuickSingleDraft) return;
   invQuickSingleDraft.foto = '';
+  invQuickSingleDraft._fullFoto = '';
   renderInvQuickSingleCard();
 }
 
@@ -7871,6 +8206,18 @@ function dismissInvQuickSinglePreview() {
   invQuickSingleDraft = null;
   const box = document.getElementById('inv-quick-single-preview');
   if (box) box.style.display = 'none';
+}
+
+function persistInvActionPhotoToIdb(codigo, act) {
+  if (!codigo || !act) return null;
+  const cleanCode = String(codigo).trim().toUpperCase();
+  const full = act._fullFoto || act.foto || '';
+  const thumb = (act._fullFoto ? act.foto : (act.thumb || (full.length <= 2800 ? full : ''))) || '';
+  if (!full && !thumb) return null;
+  const rec = { codigo: cleanCode, fullDataUrl: full || thumb, thumbDataUrl: thumb || full, updatedAt: Date.now() };
+  invPhotoCache.set(cleanCode, rec);
+  idbPut(MEDIA_STORE_PHOTOS, rec);
+  return rec;
 }
 
 function applySingleInvActionToDb(act) {
@@ -7889,7 +8236,12 @@ function applySingleInvActionToDb(act) {
     if (act.precio !== null && act.precio !== undefined && act.precio !== '' && Number(act.precio) > 0) {
       prod.venta = Math.max(0, Math.round(Number(act.precio) || 0));
     }
-    if (act.foto) prod.foto = act.foto;
+    const rec = persistInvActionPhotoToIdb(prod.codigo, act);
+    if (rec) {
+      prod.hasPhoto = true;
+      prod.thumb = rec.thumbDataUrl;
+      delete prod.foto;
+    }
     return { ok: true, msg: `+${qty} u. en ${prod.producto}` };
   }
 
@@ -7908,7 +8260,12 @@ function applySingleInvActionToDb(act) {
       if (act.precio !== null && act.precio !== undefined && act.precio !== '' && Number(act.precio) > 0) {
         existing.venta = Math.max(0, Math.round(Number(act.precio) || 0));
       }
-      if (act.foto) existing.foto = act.foto;
+      const rec = persistInvActionPhotoToIdb(existing.codigo, act);
+      if (rec) {
+        existing.hasPhoto = true;
+        existing.thumb = rec.thumbDataUrl;
+        delete existing.foto;
+      }
       return { ok: true, msg: `Fusionado en ${existing.producto} (+${addQty} u.)` };
     }
 
@@ -7919,7 +8276,11 @@ function applySingleInvActionToDb(act) {
     const costo = Math.max(0, Math.round(Number(act.costo) || 0));
     const venta = Math.max(0, Math.round(Number(act.precio) || 0));
     const newItem = { codigo: code, producto: nombre, stock, costo, venta };
-    if (act.foto) newItem.foto = act.foto;
+    const rec = persistInvActionPhotoToIdb(code, act);
+    if (rec) {
+      newItem.hasPhoto = true;
+      newItem.thumb = rec.thumbDataUrl;
+    }
     db.inv.unshift(newItem);
     return { ok: true, msg: `Creado ${nombre} (${code})` };
   }
@@ -7941,7 +8302,12 @@ function applySingleInvActionToDb(act) {
     if (act.precio !== null && act.precio !== undefined && act.precio !== '') {
       prod.venta = Math.max(0, Math.round(Number(act.precio) || 0));
     }
-    if (act.foto) prod.foto = act.foto;
+    const rec = persistInvActionPhotoToIdb(prod.codigo, act);
+    if (rec) {
+      prod.hasPhoto = true;
+      prod.thumb = rec.thumbDataUrl;
+      delete prod.foto;
+    }
     return { ok: true, msg: `Actualizado ${prod.producto}` };
   }
 
@@ -7951,6 +8317,8 @@ function applySingleInvActionToDb(act) {
       || findBestInventoryMatch(act.nombre);
     if (!prod) return { ok: false, reason: `No se encontró "${act.nombre || act.targetCodigo || 'producto'}" para eliminar.` };
     db.inv = db.inv.filter(p => p.codigo !== prod.codigo);
+    invPhotoCache.delete(String(prod.codigo || '').toUpperCase());
+    idbDelete(MEDIA_STORE_PHOTOS, String(prod.codigo || '').toUpperCase());
     return { ok: true, msg: `Eliminado ${prod.producto}` };
   }
 
@@ -8118,7 +8486,9 @@ async function handleInvBatchPhotoSelect(event, uid) {
   const act = invPendingBatchOps.find(x => x._uid === uid);
   if (!file || !act) return;
   try {
-    act.foto = await compressProductImage(file);
+    const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
+    act.foto = thumbDataUrl;
+    act._fullFoto = fullDataUrl;
     renderInvBatchReview(invPendingBatchOps);
   } catch (err) {
     showToast('Error procesando la foto');
@@ -8131,6 +8501,7 @@ function removeInvBatchPhoto(uid) {
   const act = invPendingBatchOps.find(x => x._uid === uid);
   if (!act) return;
   act.foto = '';
+  act._fullFoto = '';
   renderInvBatchReview(invPendingBatchOps);
 }
 
@@ -8392,7 +8763,7 @@ async function applyInvBulkImport(e) {
 
     const oldInv = [...(db.inv || [])];
     const nextInv = [];
-    items.forEach(it => {
+    for (const it of items) {
       const oldMatch = oldInv.find(p =>
         (it.codigo && String(p.codigo || '').toUpperCase() === it.codigo) ||
         normalizeProductName(p.producto) === normalizeProductName(it.producto)
@@ -8407,10 +8778,31 @@ async function applyInvBulkImport(e) {
         costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.costo) || 0) : 0),
         venta: Math.max(0, Number(it.venta) || 0)
       };
-      const foto = it.foto || (oldMatch ? oldMatch.foto : '');
-      if (foto) entry.foto = foto;
+      if (it.foto) {
+        const variants = await processProductPhotoVariants(it.foto);
+        const rec = { codigo: code, ...variants, updatedAt: Date.now() };
+        invPhotoCache.set(code, rec);
+        await idbPut(MEDIA_STORE_PHOTOS, rec);
+        entry.hasPhoto = true;
+        entry.thumb = variants.thumbDataUrl;
+      } else if (oldMatch) {
+        const oldCode = String(oldMatch.codigo || '').toUpperCase();
+        const cachedOld = invPhotoCache.get(oldCode) || await idbGet(MEDIA_STORE_PHOTOS, oldCode);
+        if (cachedOld) {
+          if (oldCode !== code) {
+            const movedRec = { ...cachedOld, codigo: code, updatedAt: Date.now() };
+            invPhotoCache.set(code, movedRec);
+            await idbPut(MEDIA_STORE_PHOTOS, movedRec);
+          }
+          entry.hasPhoto = true;
+          if (cachedOld.thumbDataUrl) entry.thumb = cachedOld.thumbDataUrl;
+        } else if (oldMatch.hasPhoto || oldMatch.thumb) {
+          entry.hasPhoto = true;
+          if (oldMatch.thumb) entry.thumb = oldMatch.thumb;
+        }
+      }
       nextInv.push(entry);
-    });
+    }
 
     db.inv = nextInv;
     closeModal('inv-import-modal');
@@ -8421,11 +8813,11 @@ async function applyInvBulkImport(e) {
     return;
   }
 
-  // MODO FUSIONAR (MERGE)
+  // MODO FUSIONAR (MERGE) — conserva siempre fotos existentes en IndexedDB y db.inv
   let updated = 0;
   let added = 0;
 
-  items.forEach(it => {
+  for (const it of items) {
     const existing = findExactInventoryMatch(it.producto, it.codigo);
     if (existing) {
       existing.stock = Math.max(0, Number(it.stock) || 0);
@@ -8436,7 +8828,16 @@ async function applyInvBulkImport(e) {
       }
       if (it.venta > 0) existing.venta = Math.max(0, Number(it.venta) || 0);
       else existing.venta = Math.max(0, Number(existing.venta) || 0);
-      if (it.foto && !existing.foto) existing.foto = it.foto;
+
+      const exCode = String(existing.codigo || '').toUpperCase();
+      if (it.foto && !existing.hasPhoto && !invPhotoCache.has(exCode)) {
+        const variants = await processProductPhotoVariants(it.foto);
+        const rec = { codigo: exCode, ...variants, updatedAt: Date.now() };
+        invPhotoCache.set(exCode, rec);
+        await idbPut(MEDIA_STORE_PHOTOS, rec);
+        existing.hasPhoto = true;
+        existing.thumb = variants.thumbDataUrl;
+      }
       updated++;
     } else {
       const code = (it.codigo && !db.inv.some(p => p.codigo === it.codigo))
@@ -8449,11 +8850,18 @@ async function applyInvBulkImport(e) {
         costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : 0,
         venta: Math.max(0, Number(it.venta) || 0)
       };
-      if (it.foto) entry.foto = it.foto;
+      if (it.foto) {
+        const variants = await processProductPhotoVariants(it.foto);
+        const rec = { codigo: code, ...variants, updatedAt: Date.now() };
+        invPhotoCache.set(code, rec);
+        await idbPut(MEDIA_STORE_PHOTOS, rec);
+        entry.hasPhoto = true;
+        entry.thumb = variants.thumbDataUrl;
+      }
       db.inv.unshift(entry);
       added++;
     }
-  });
+  }
 
   closeModal('inv-import-modal');
   await persistData();
@@ -8718,6 +9126,7 @@ function resetProductModalForm() {
 
 function openProductModal(codigo = null, forcedMode = null) {
   resetProductModalForm();
+  currentProductModalThumb = '';
   const delBtn = document.getElementById('prod-delete-btn');
   const fotoInput = document.getElementById('prod-foto-input');
   if (fotoInput) fotoInput.value = '';
@@ -8738,10 +9147,24 @@ function openProductModal(codigo = null, forcedMode = null) {
       delBtn.style.display = 'block';
       delBtn.textContent = isCombo ? '🗑️ Eliminar combo' : '🗑️ Eliminar artículo';
     }
-    currentProductModalFoto = prod.foto || '';
+    const cleanCode = String(prod.codigo || '').trim().toUpperCase();
+    const cached = invPhotoCache.get(cleanCode);
+    currentProductModalFoto = (cached && cached.fullDataUrl) || prod.foto || prod.thumb || '';
+    currentProductModalThumb = (cached && cached.thumbDataUrl) || prod.thumb || '';
     currentComboComponents = isCombo ? JSON.parse(JSON.stringify(prod.components || [])) : [];
     renderProductModalPhotoPreview();
     setProductModalMode(isCombo ? 'COMBO' : 'SINGLE');
+
+    if (!cached?.fullDataUrl && prod.hasPhoto) {
+      idbGet(MEDIA_STORE_PHOTOS, cleanCode).then(rec => {
+        if (rec && rec.fullDataUrl && document.getElementById('edit-prod-original-code')?.value === prod.codigo) {
+          invPhotoCache.set(cleanCode, rec);
+          currentProductModalFoto = rec.fullDataUrl;
+          currentProductModalThumb = rec.thumbDataUrl || currentProductModalThumb;
+          renderProductModalPhotoPreview();
+        }
+      });
+    }
   } else {
     const mode = forcedMode === 'COMBO' ? 'COMBO' : 'SINGLE';
     document.getElementById('product-modal-title').textContent = mode === 'COMBO' ? '🎁 Nuevo Combo / Pack' : 'Nuevo Artículo de Stock';
@@ -8757,7 +9180,37 @@ function openComboModal(codigo = null) {
   openProductModal(codigo, 'COMBO');
 }
 
-function saveProduct(e) {
+async function applyProductModalPhotoToRecord(prod, targetCode, oldCode = '') {
+  const cleanNew = String(targetCode || '').trim().toUpperCase();
+  const cleanOld = String(oldCode || '').trim().toUpperCase();
+  if (cleanOld && cleanOld !== cleanNew) {
+    invPhotoCache.delete(cleanOld);
+    await idbDelete(MEDIA_STORE_PHOTOS, cleanOld);
+  }
+  if (currentProductModalFoto) {
+    let fullDataUrl = currentProductModalFoto;
+    let thumbDataUrl = currentProductModalThumb;
+    if (!thumbDataUrl || thumbDataUrl.length > 3500) {
+      const variants = await processProductPhotoVariants(fullDataUrl);
+      fullDataUrl = variants.fullDataUrl;
+      thumbDataUrl = variants.thumbDataUrl;
+    }
+    const rec = { codigo: cleanNew, fullDataUrl, thumbDataUrl, updatedAt: Date.now() };
+    invPhotoCache.set(cleanNew, rec);
+    await idbPut(MEDIA_STORE_PHOTOS, rec);
+    prod.hasPhoto = true;
+    prod.thumb = thumbDataUrl;
+    delete prod.foto;
+  } else {
+    delete prod.hasPhoto;
+    delete prod.thumb;
+    delete prod.foto;
+    invPhotoCache.delete(cleanNew);
+    await idbDelete(MEDIA_STORE_PHOTOS, cleanNew);
+  }
+}
+
+async function saveProduct(e) {
   e.preventDefault();
   const mode = document.getElementById('prod-modal-mode')?.value === 'COMBO' ? 'COMBO' : 'SINGLE';
   const originalCode = document.getElementById('edit-prod-original-code').value;
@@ -8786,13 +9239,13 @@ function saveProduct(e) {
     if (originalCode) {
       const prod = db.inv.find(x => x.codigo === originalCode);
       if (prod) {
-        prod.codigo = customCode || originalCode;
+        const nextCode = customCode || originalCode;
+        prod.codigo = nextCode;
         prod.producto = nombre;
         prod.isCombo = true;
         prod.components = cleanComponents;
         prod.venta = venta;
-        if (currentProductModalFoto) prod.foto = currentProductModalFoto;
-        else delete prod.foto;
+        await applyProductModalPhotoToRecord(prod, nextCode, originalCode);
       }
       syncComboDerivedFields();
       showInvStockFeedback(`✅ Combo actualizado (${nombre})`);
@@ -8808,7 +9261,7 @@ function saveProduct(e) {
         venta,
         stock: 0
       };
-      if (currentProductModalFoto) newCombo.foto = currentProductModalFoto;
+      await applyProductModalPhotoToRecord(newCombo, newCode);
       db.inv.unshift(newCombo);
       syncComboDerivedFields();
       showInvStockFeedback(`✅ Combo creado (${nombre}: ${getComboAvailableStock(newCombo)} disponibles)`);
@@ -8838,8 +9291,7 @@ function saveProduct(e) {
         prod.stock = stock;
         prod.costo = costo;
         prod.venta = venta;
-        if (currentProductModalFoto) prod.foto = currentProductModalFoto;
-        else delete prod.foto;
+        await applyProductModalPhotoToRecord(prod, nextCode, originalCode);
       }
       syncComboDerivedFields();
       showInvStockFeedback(`✅ Stock actualizado (${nombre}: ${stock} u.)`);
@@ -8853,7 +9305,7 @@ function saveProduct(e) {
         costo,
         venta
       };
-      if (currentProductModalFoto) newProd.foto = currentProductModalFoto;
+      await applyProductModalPhotoToRecord(newProd, newCode);
       db.inv.unshift(newProd);
       showInvStockFeedback(`✅ Producto agregado al stock (${nombre}: ${stock} u.)`);
       showToast('✅ Producto agregado al stock');
@@ -8861,15 +9313,19 @@ function saveProduct(e) {
   }
 
   resetProductModalForm();
+  currentProductModalThumb = '';
   closeModal('product-modal');
-  persistData();
+  await persistData();
 }
 
 function deleteProduct(codigo) {
   const prod = db.inv.find(x => x.codigo === codigo);
   if (!prod) return false;
   if (!confirm(`¿Eliminar "${prod.producto}" (${prod.codigo}) del inventario?`)) return false;
+  const cleanCode = String(prod.codigo || '').trim().toUpperCase();
   db.inv = db.inv.filter(x => x.codigo !== codigo);
+  invPhotoCache.delete(cleanCode);
+  idbDelete(MEDIA_STORE_PHOTOS, cleanCode);
   syncComboDerivedFields();
   persistData();
   showInvStockFeedback(`🗑️ Artículo eliminado (${prod.producto})`);
@@ -8995,19 +9451,20 @@ function updateComboModalSummary() {
   `;
 }
 
-/* --- FACTURAS DE LAS 3 EMPRESAS (WMARK, VGR, MOSKU) --- */
+/* --- FACTURAS (WMARK, VGR, MOSKU, OTRA) + ADJUNTOS MULTI-FORMATO + IA --- */
 function getInvoiceBrandMeta(empresa) {
   const clean = stripAccents(String(empresa || '')).trim().toUpperCase();
   if (clean === 'WMARK') return INVOICE_BRANDS.WMARK;
   if (clean === 'VGR') return INVOICE_BRANDS.VGR;
   if (clean === 'MOSKU') return INVOICE_BRANDS.MOSKU;
+  if (clean === 'OTRA' || clean === 'OTRO' || clean === 'EXTERNA') return INVOICE_BRANDS.OTRA;
   return null;
 }
 
 function getNextInvoiceNumber(empresa) {
   const meta = getInvoiceBrandMeta(empresa);
   const prefix = meta ? meta.prefix : 'FAC';
-  const count = (db.invoices || []).filter(inv => (inv.empresa || '').toUpperCase() === (meta ? meta.key : '')).length + 1;
+  const count = (db.invoices || []).filter(inv => (getInvoiceBrandMeta(inv.empresa)?.key || 'OTRA') === (meta ? meta.key : 'OTRA')).length + 1;
   return `${prefix}-${String(count).padStart(4, '0')}`;
 }
 
@@ -9023,27 +9480,697 @@ function setInvoiceBrandFilter(brand, btnEl = null) {
   renderInvoices();
 }
 
+function formatFileSizeShort(bytes) {
+  const b = Number(bytes) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function clearActivePreviewBlobUrls() {
+  while (activePreviewBlobUrls.length) {
+    const u = activePreviewBlobUrls.pop();
+    try { URL.revokeObjectURL(u); } catch (e) {}
+  }
+}
+
+function dataUrlToBlobUrl(dataUrl, fallbackMime = 'application/octet-stream') {
+  try {
+    const parts = String(dataUrl || '').split(',');
+    if (parts.length < 2) return dataUrl;
+    const mimeMatch = parts[0].match(/data:([^;]+);/i);
+    const mime = mimeMatch ? mimeMatch[1] : fallbackMime;
+    const bin = atob(parts[1]);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    const blob = new Blob([arr], { type: mime });
+    const url = URL.createObjectURL(blob);
+    activePreviewBlobUrls.push(url);
+    return url;
+  } catch (e) {
+    return dataUrl;
+  }
+}
+
+function detectInvoiceFileKind(fileName = '', mimeType = '') {
+  const name = String(fileName || '').toLowerCase();
+  const mime = String(mimeType || '').toLowerCase();
+  if (mime.includes('pdf') || name.endsWith('.pdf')) return 'PDF';
+  if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(name)) return 'IMAGE';
+  if (/\.(xlsx|xls|csv)$/i.test(name) || mime.includes('spreadsheet') || mime.includes('excel') || mime.includes('csv')) return 'EXCEL';
+  if (name.endsWith('.docx') || mime.includes('wordprocessingml')) return 'DOCX';
+  if (name.endsWith('.doc') || mime.includes('msword')) return 'DOC';
+  if (name.endsWith('.txt') || mime.startsWith('text/')) return 'TXT';
+  return 'OTHER';
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+function readFileAsTextUtf8(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = reject;
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function extractReadableTextFromLegacyDoc(arrayBuffer) {
+  try {
+    const bytes = new Uint8Array(arrayBuffer);
+    let asciiRun = '';
+    const lines = [];
+    for (let i = 0; i < bytes.length; i++) {
+      const ch = bytes[i];
+      if ((ch >= 32 && ch <= 126) || ch === 10 || ch === 13 || (ch >= 160 && ch <= 255)) {
+        asciiRun += String.fromCharCode(ch);
+      } else {
+        if (asciiRun.trim().length >= 4) lines.push(asciiRun.trim());
+        asciiRun = '';
+      }
+    }
+    if (asciiRun.trim().length >= 4) lines.push(asciiRun.trim());
+    const joined = lines.filter(l => /[a-zA-Z0-9]{3,}/.test(l)).join('\n');
+    return joined.slice(0, 12000);
+  } catch (e) {
+    return '';
+  }
+}
+
+function sanitizeSheetTableHtml(rawHtml) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(String(rawHtml || ''), 'text/html');
+  const table = doc.querySelector('table');
+  if (!table) return '';
+  table.className = 'invoice-excel-table';
+  const rows = Array.from(table.querySelectorAll('tr'));
+  rows.slice(180).forEach(r => r.remove());
+  table.querySelectorAll('script, style, iframe, object, embed').forEach(el => el.remove());
+  table.querySelectorAll('*').forEach(el => {
+    Array.from(el.attributes).forEach(attr => {
+      if (attr.name.toLowerCase().startsWith('on')) el.removeAttribute(attr.name);
+    });
+  });
+  return table.outerHTML;
+}
+
+async function parseInvoiceAttachmentFile(file) {
+  const fileName = file.name || 'comprobante';
+  const fileType = file.type || '';
+  const fileSize = file.size || 0;
+  const kind = detectInvoiceFileKind(fileName, fileType);
+  const dataUrl = await readFileAsDataUrl(file);
+  let previewText = '';
+  let previewTableHtml = '';
+
+  if (kind === 'EXCEL') {
+    if (typeof XLSX !== 'undefined') {
+      const buf = await file.arrayBuffer();
+      const wb = XLSX.read(buf, { type: 'array' });
+      const sheetNames = wb.SheetNames.slice(0, 2);
+      const htmlBlocks = [];
+      const textBlocks = [];
+      sheetNames.forEach(sheetName => {
+        const ws = wb.Sheets[sheetName];
+        if (!ws) return;
+        const rawTbl = XLSX.utils.sheet_to_html(ws, { editable: false });
+        const cleanTbl = sanitizeSheetTableHtml(rawTbl);
+        if (cleanTbl) {
+          htmlBlocks.push(`<div class="invoice-sheet-title">Hoja: ${escapeAttr(sheetName)}</div>${cleanTbl}`);
+        }
+        const csvTxt = XLSX.utils.sheet_to_csv(ws);
+        if (csvTxt && csvTxt.trim()) {
+          textBlocks.push(`--- HOJA: ${sheetName} ---\n${csvTxt}`);
+        }
+      });
+      previewTableHtml = htmlBlocks.join('');
+      previewText = textBlocks.join('\n\n').slice(0, 24000);
+    } else if (/\.csv$/i.test(fileName)) {
+      previewText = await readFileAsTextUtf8(file);
+    }
+  } else if (kind === 'DOCX') {
+    if (typeof mammoth !== 'undefined') {
+      const buf = await file.arrayBuffer();
+      const res = await mammoth.extractRawText({ arrayBuffer: buf });
+      previewText = String(res.value || '').trim().slice(0, 24000);
+    }
+  } else if (kind === 'TXT') {
+    previewText = (await readFileAsTextUtf8(file)).slice(0, 24000);
+  } else if (kind === 'DOC') {
+    const buf = await file.arrayBuffer();
+    previewText = extractReadableTextFromLegacyDoc(buf);
+  }
+
+  return {
+    fileName,
+    fileType: fileType || kind,
+    fileSize,
+    kind,
+    dataUrl,
+    previewText,
+    previewTableHtml,
+    updatedAt: Date.now()
+  };
+}
+
+function renderInvoicePreviewIntoElement(containerEl, att) {
+  if (!containerEl) return;
+  if (!att) {
+    containerEl.style.display = 'none';
+    containerEl.innerHTML = '';
+    return;
+  }
+
+  const kind = att.kind || detectInvoiceFileKind(att.fileName, att.fileType);
+  containerEl.style.display = 'block';
+
+  if (kind === 'PDF') {
+    const pdfUrl = dataUrlToBlobUrl(att.dataUrl, 'application/pdf');
+    containerEl.innerHTML = `
+      <div class="invoice-preview-head">Vista previa PDF · ${escapeAttr(att.fileName)}</div>
+      <iframe class="invoice-preview-iframe" src="${pdfUrl}" title="Vista previa de factura PDF"></iframe>
+    `;
+    return;
+  }
+
+  if (kind === 'IMAGE') {
+    containerEl.innerHTML = `
+      <div class="invoice-preview-head">Vista previa de Imagen · Tocá para ampliar</div>
+      <img src="${att.dataUrl}" class="invoice-preview-img" alt="${escapeAttr(att.fileName)}" onclick="openLightbox('${att.dataUrl}')" />
+    `;
+    return;
+  }
+
+  if (kind === 'EXCEL' && att.previewTableHtml) {
+    containerEl.innerHTML = `
+      <div class="invoice-preview-head">Planilla Excel / CSV · ${escapeAttr(att.fileName)}</div>
+      <div class="invoice-preview-table-wrap">${att.previewTableHtml}</div>
+    `;
+    return;
+  }
+
+  if (att.previewText) {
+    containerEl.innerHTML = `
+      <div class="invoice-preview-head">Contenido del documento · ${escapeAttr(att.fileName)}</div>
+      <pre class="invoice-preview-text">${escapeAttr(att.previewText)}</pre>
+    `;
+    return;
+  }
+
+  containerEl.innerHTML = `
+    <div class="invoice-preview-head">${escapeAttr(att.fileName)}</div>
+    <div class="muted" style="font-size:12.5px; padding:10px;">Archivo adjuntado correctamente (${escapeAttr(formatFileSizeShort(att.fileSize))}). Podés analizarlo con IA o guardarlo con la factura.</div>
+  `;
+}
+
+function renderInvoiceModalAttachmentUI() {
+  const dropzone = document.getElementById('invoice-file-dropzone');
+  const bar = document.getElementById('invoice-attached-file-bar');
+  const badgeEl = document.getElementById('invoice-attached-badge');
+  const nameEl = document.getElementById('invoice-attached-name');
+  const sizeEl = document.getElementById('invoice-attached-size');
+  const previewBox = document.getElementById('invoice-file-preview-box');
+
+  if (!currentInvoiceAttachment) {
+    if (dropzone) dropzone.style.display = 'flex';
+    if (bar) bar.style.display = 'none';
+    if (previewBox) {
+      previewBox.style.display = 'none';
+      previewBox.innerHTML = '';
+    }
+    return;
+  }
+
+  const kind = currentInvoiceAttachment.kind || detectInvoiceFileKind(currentInvoiceAttachment.fileName, currentInvoiceAttachment.fileType);
+  if (dropzone) dropzone.style.display = 'none';
+  if (bar) bar.style.display = 'flex';
+  if (badgeEl) badgeEl.textContent = kind;
+  if (nameEl) nameEl.textContent = currentInvoiceAttachment.fileName || 'Documento adjunto';
+  if (sizeEl) sizeEl.textContent = formatFileSizeShort(currentInvoiceAttachment.fileSize);
+  renderInvoicePreviewIntoElement(previewBox, currentInvoiceAttachment);
+}
+
+function setInvoiceModalMode(mode) {
+  activeInvoiceModalMode = mode === 'MANUAL' ? 'MANUAL' : 'ATTACH';
+  const btnAttach = document.getElementById('inv-mode-btn-attach');
+  const btnManual = document.getElementById('inv-mode-btn-manual');
+  const attachPanel = document.getElementById('invoice-attach-panel');
+  const notasGroup = document.getElementById('invoice-notas-group');
+  if (btnAttach) btnAttach.classList.toggle('active', activeInvoiceModalMode === 'ATTACH');
+  if (btnManual) btnManual.classList.toggle('active', activeInvoiceModalMode === 'MANUAL');
+  if (attachPanel) attachPanel.style.display = activeInvoiceModalMode === 'ATTACH' ? 'flex' : 'none';
+  if (notasGroup) notasGroup.style.display = activeInvoiceModalMode === 'MANUAL' ? 'flex' : 'none';
+}
+
+function handleInvoiceDropzoneDrag(event, isOver) {
+  event.preventDefault();
+  event.stopPropagation();
+  const dz = document.getElementById('invoice-file-dropzone');
+  if (dz) dz.classList.toggle('is-dragover', Boolean(isOver));
+}
+
+async function handleInvoiceFileDrop(event) {
+  event.preventDefault();
+  event.stopPropagation();
+  handleInvoiceDropzoneDrag(event, false);
+  const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+  if (file) await loadInvoiceFileIntoModal(file);
+}
+
+async function handleInvoiceFileSelect(event) {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = '';
+  if (file) await loadInvoiceFileIntoModal(file);
+}
+
+async function loadInvoiceFileIntoModal(file) {
+  try {
+    clearActivePreviewBlobUrls();
+    const parsed = await parseInvoiceAttachmentFile(file);
+    currentInvoiceAttachment = parsed;
+    currentInvoiceAttachmentRemoved = false;
+    renderInvoiceModalAttachmentUI();
+    showToast(`📎 Archivo listo: ${parsed.fileName}`);
+  } catch (err) {
+    console.error('Error leyendo archivo de factura:', err);
+    showToast('No se pudo leer ese archivo');
+  }
+}
+
+function removeInvoiceModalAttachment() {
+  clearActivePreviewBlobUrls();
+  currentInvoiceAttachment = null;
+  currentInvoiceAttachmentRemoved = true;
+  const input = document.getElementById('invoice-file-input');
+  if (input) input.value = '';
+  renderInvoiceModalAttachmentUI();
+}
+
+function getInlineDataPayloadFromDataUrl(dataUrl, fallbackMime = 'application/pdf') {
+  const raw = String(dataUrl || '');
+  const idx = raw.indexOf(',');
+  if (idx === -1) return null;
+  const header = raw.slice(0, idx);
+  const base64Data = raw.slice(idx + 1);
+  const mimeMatch = header.match(/data:([^;]+);/i);
+  return {
+    mime_type: mimeMatch ? mimeMatch[1] : fallbackMime,
+    data: base64Data
+  };
+}
+
+function buildMatchedAiInvoiceItems(rawItems) {
+  const items = Array.isArray(rawItems) ? rawItems : [];
+  const virtualInv = [...(db.inv || [])];
+
+  return items.map((it, idx) => {
+    const rawName = String(it.nombre || it.producto || it.descripcion || '').trim().toUpperCase();
+    const qty = Math.max(1, Math.round(Number(it.cantidad ?? it.qty) || 1));
+    const costoU = Math.max(0, Math.round(Number(it.costoUnitario ?? it.costo ?? it.precioUnitario) || 0));
+    const subtotal = Math.max(0, Math.round(Number(it.subtotal) || (qty * costoU)));
+    const matched = rawName ? findBestInventoryMatch(rawName) : null;
+
+    let predictedCode = '';
+    if (!matched) {
+      predictedCode = getNextProductCode(virtualInv);
+      virtualInv.push({ codigo: predictedCode });
+    }
+
+    return {
+      _uid: 'FACIT-' + (idx + 1) + '-' + Date.now(),
+      nombre: rawName || 'PRODUCTO SIN NOMBRE',
+      cantidad: qty,
+      costoUnitario: costoU || (qty > 0 ? Math.round(subtotal / qty) : 0),
+      subtotal,
+      matchedCodigo: matched ? matched.codigo : '__NEW__',
+      predictedNewCode: predictedCode,
+      ventaSugerida: matched ? Math.max(0, Number(matched.venta) || 0) : ''
+    };
+  });
+}
+
+function syncInvoiceAiDraftToFormFields() {
+  if (!currentInvoiceAiDraft) return;
+  const d = currentInvoiceAiDraft;
+  if (d.empresa) selectInvoiceFormBrand(d.empresa);
+  if (d.fecha && document.getElementById('invoice-fecha')) {
+    document.getElementById('invoice-fecha').value = d.fecha;
+  }
+  if (d.numero && document.getElementById('invoice-numero')) {
+    document.getElementById('invoice-numero').value = d.numero;
+  }
+  if (d.proveedorOCliente && document.getElementById('invoice-cliente')) {
+    document.getElementById('invoice-cliente').value = d.proveedorOCliente;
+  }
+  if (d.estado && document.getElementById('invoice-estado')) {
+    document.getElementById('invoice-estado').value = d.estado === 'PENDIENTE' ? 'PENDIENTE' : 'PAGADA';
+  }
+  if (d.montoTotal > 0 && document.getElementById('invoice-monto')) {
+    document.getElementById('invoice-monto').value = Math.round(d.montoTotal);
+  }
+  if (document.getElementById('invoice-detalle')) {
+    const summaryItems = (d.items || []).map(it => `${it.cantidad}x ${it.nombre}`).join(', ');
+    document.getElementById('invoice-detalle').value = summaryItems || d.observaciones || '';
+  }
+  if (d.observaciones && document.getElementById('invoice-notas')) {
+    document.getElementById('invoice-notas').value = d.observaciones;
+  }
+}
+
+function updateInvoiceSaveButtonLabel() {
+  const btn = document.getElementById('invoice-save-btn');
+  if (!btn) return;
+  const willImpact = Boolean(
+    currentInvoiceAiDraft &&
+    currentInvoiceAiDraft.impactStock &&
+    Array.isArray(currentInvoiceAiDraft.items) &&
+    currentInvoiceAiDraft.items.length > 0
+  );
+  btn.textContent = willImpact ? '✅ Guardar Factura e Impactar en Stock' : '💾 Guardar Factura';
+}
+
+function renderInvoiceAiReview() {
+  const card = document.getElementById('invoice-ai-review-card');
+  if (!card) return;
+  if (!currentInvoiceAiDraft) {
+    card.style.display = 'none';
+    card.innerHTML = '';
+    updateInvoiceSaveButtonLabel();
+    return;
+  }
+
+  const d = currentInvoiceAiDraft;
+  const isCompra = d.direccion === 'COMPRA_PROVEEDOR';
+  const physProducts = (db.inv || []).filter(p => !isInvCombo(p));
+
+  const itemsHtml = (d.items || []).length
+    ? d.items.map(it => {
+        const matchedProd = (it.matchedCodigo && it.matchedCodigo !== '__NEW__')
+          ? physProducts.find(p => p.codigo === it.matchedCodigo)
+          : null;
+        const isExisting = Boolean(matchedProd);
+        const newStockVal = isExisting ? ((Number(matchedProd.stock) || 0) + (Number(it.cantidad) || 0)) : it.cantidad;
+        const prodOpts = [
+          `<option value="__NEW__" ${!isExisting ? 'selected' : ''}>✨ Crear producto nuevo (${escapeAttr(it.predictedNewCode || 'AUTO')})</option>`,
+          ...physProducts.map(p => `<option value="${escapeAttr(p.codigo)}" ${matchedProd && p.codigo === matchedProd.codigo ? 'selected' : ''}>${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)} (Stock: ${Number(p.stock) || 0})</option>`)
+        ].join('');
+
+        return `
+          <div class="invoice-ai-item-row ${isExisting ? 'is-existing' : 'is-new'}">
+            <div class="invoice-ai-item-head">
+              <span class="kpi-badge ${isExisting ? 'badge-green' : 'badge-amber'}">
+                ${isExisting ? `Ya existe en Stock (${escapeAttr(matchedProd.codigo)})` : `✨ Producto Nuevo (${escapeAttr(it.predictedNewCode || 'AUTO')})`}
+              </span>
+              ${isExisting
+                ? `<span class="invoice-ai-stock-diff">Stock: ${Number(matchedProd.stock) || 0} → <strong>${newStockVal}</strong> · Costo: ${fmtMoney(matchedProd.costo || 0)} → <strong>${fmtMoney(it.costoUnitario)}</strong></span>`
+                : `<span class="invoice-ai-stock-diff">Stock inicial: <strong>${it.cantidad}</strong></span>`}
+              <button type="button" class="btn-icon btn-icon-del" onclick="removeInvoiceAiItem('${it._uid}')" title="Quitar ítem">✕</button>
+            </div>
+
+            <div class="invoice-ai-item-grid">
+              <div class="invoice-ai-field invoice-ai-field-wide">
+                <label>Vincular en Stock</label>
+                <select onchange="updateInvoiceAiItemField('${it._uid}', 'matchedCodigo', this.value)">${prodOpts}</select>
+              </div>
+              ${!isExisting ? `
+              <div class="invoice-ai-field invoice-ai-field-wide">
+                <label>Nombre del nuevo producto</label>
+                <input type="text" value="${escapeAttr(it.nombre)}" oninput="updateInvoiceAiItemField('${it._uid}', 'nombre', this.value)" />
+              </div>` : ''}
+              <div class="invoice-ai-field">
+                <label>Cant.</label>
+                <input type="number" min="1" step="1" value="${it.cantidad}" oninput="updateInvoiceAiItemField('${it._uid}', 'cantidad', this.value)" />
+              </div>
+              <div class="invoice-ai-field">
+                <label>Costo u. ($)</label>
+                <input type="number" min="0" step="any" value="${it.costoUnitario}" oninput="updateInvoiceAiItemField('${it._uid}', 'costoUnitario', this.value)" />
+              </div>
+              <div class="invoice-ai-field">
+                <label>${isExisting ? 'Venta u. (opc.)' : 'Precio Venta ($)'}</label>
+                <input type="number" min="0" step="any" value="${it.ventaSugerida !== '' ? it.ventaSugerida : ''}" placeholder="${isExisting ? fmtMoney(matchedProd.venta || 0) : '0'}" oninput="updateInvoiceAiItemField('${it._uid}', 'ventaSugerida', this.value)" />
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('')
+    : `<div class="muted" style="font-size:12.5px; padding:8px 0;">No se detectaron renglones individuales de productos; los datos generales de la factura ya están cargados abajo.</div>`;
+
+  card.style.display = 'flex';
+  card.innerHTML = `
+    <div class="invoice-ai-review-head">
+      <div class="invoice-ai-direction-pills">
+        <button type="button" class="inv-seg-btn ${isCompra ? 'active' : ''}" onclick="setInvoiceAiDirection('COMPRA_PROVEEDOR')">📥 Compra a Proveedor → Ingresa a Stock</button>
+        <button type="button" class="inv-seg-btn ${!isCompra ? 'active' : ''}" onclick="setInvoiceAiDirection('VENTA_CLIENTE')">📤 Factura a Cliente</button>
+      </div>
+      <button type="button" class="btn-icon" onclick="dismissInvoiceAiReview()" title="Ocultar análisis IA">✕</button>
+    </div>
+
+    <div class="invoice-ai-items-list">${itemsHtml}</div>
+
+    ${(d.items || []).length ? `
+    <label class="invoice-ai-impact-check">
+      <input type="checkbox" id="invoice-impact-stock-chk" ${d.impactStock ? 'checked' : ''} onchange="toggleInvoiceAiImpactStock(this.checked)" />
+      <span><strong>Impactar en Stock</strong> (crear productos nuevos, sumar cantidades y actualizar costos)</span>
+    </label>` : ''}
+  `;
+  updateInvoiceSaveButtonLabel();
+}
+
+function setInvoiceAiDirection(dir) {
+  if (!currentInvoiceAiDraft) return;
+  currentInvoiceAiDraft.direccion = dir === 'VENTA_CLIENTE' ? 'VENTA_CLIENTE' : 'COMPRA_PROVEEDOR';
+  currentInvoiceAiDraft.impactStock = currentInvoiceAiDraft.direccion === 'COMPRA_PROVEEDOR' && (currentInvoiceAiDraft.items || []).length > 0;
+  renderInvoiceAiReview();
+}
+
+function toggleInvoiceAiImpactStock(checked) {
+  if (!currentInvoiceAiDraft) return;
+  currentInvoiceAiDraft.impactStock = Boolean(checked);
+  updateInvoiceSaveButtonLabel();
+}
+
+function updateInvoiceAiItemField(uid, field, val) {
+  if (!currentInvoiceAiDraft) return;
+  const item = (currentInvoiceAiDraft.items || []).find(x => x._uid === uid);
+  if (!item) return;
+
+  if (field === 'matchedCodigo') {
+    item.matchedCodigo = val || '__NEW__';
+    if (item.matchedCodigo !== '__NEW__') {
+      const m = (db.inv || []).find(p => p.codigo === item.matchedCodigo);
+      if (m) item.ventaSugerida = Math.max(0, Number(m.venta) || 0);
+    }
+    renderInvoiceAiReview();
+    return;
+  }
+  if (field === 'nombre') item.nombre = String(val || '').toUpperCase();
+  if (field === 'cantidad') {
+    item.cantidad = Math.max(1, Math.round(Number(val) || 1));
+    item.subtotal = item.cantidad * item.costoUnitario;
+  }
+  if (field === 'costoUnitario') {
+    item.costoUnitario = Math.max(0, Math.round(Number(val) || 0));
+    item.subtotal = item.cantidad * item.costoUnitario;
+  }
+  if (field === 'ventaSugerida') {
+    item.ventaSugerida = val === '' ? '' : Math.max(0, Math.round(Number(val) || 0));
+  }
+}
+
+function removeInvoiceAiItem(uid) {
+  if (!currentInvoiceAiDraft) return;
+  currentInvoiceAiDraft.items = (currentInvoiceAiDraft.items || []).filter(x => x._uid !== uid);
+  if (!currentInvoiceAiDraft.items.length) currentInvoiceAiDraft.impactStock = false;
+  renderInvoiceAiReview();
+}
+
+function dismissInvoiceAiReview() {
+  currentInvoiceAiDraft = null;
+  renderInvoiceAiReview();
+}
+
+async function analyzeInvoiceWithAI() {
+  if (!config.geminiKey) {
+    showToast('Configurá tu Gemini API Key en Nube & IA para usar la IA');
+    closeModal('invoice-modal');
+    switchTab('nube');
+    return;
+  }
+
+  const rawText = (document.getElementById('invoice-raw-text')?.value || '').trim();
+  const att = currentInvoiceAttachment;
+  if (!att && !rawText) {
+    showToast('Adjuntá un archivo o pegá el texto de la factura para analizarla');
+    return;
+  }
+
+  const btn = document.getElementById('btn-analyze-invoice-ai');
+  const prevBtnText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Analizando factura...';
+  }
+
+  try {
+    const invCatalog = (db.inv || []).filter(p => !isInvCombo(p)).slice(0, 120).map(p => `${p.codigo}:${p.producto}`).join(' | ');
+    const promptText = `Analizá esta factura o comprobante comercial argentino de insumos de barbería (Rapibarbe) y devolvé ÚNICAMENTE un objeto JSON válido (sin markdown ni texto extra).
+
+Catálogo actual de referencia: ${invCatalog || 'Sin productos aún'}
+
+Esquema JSON obligatorio:
+{
+  "direccion": "COMPRA_PROVEEDOR" | "VENTA_CLIENTE",
+  "empresa": "WMARK" | "VGR" | "MOSKU" | "OTRA",
+  "proveedorOCliente": "Nombre del proveedor o cliente",
+  "fecha": "YYYY-MM-DD",
+  "numero": "Número de comprobante o factura",
+  "montoTotal": 0,
+  "estado": "PAGADA" | "PENDIENTE",
+  "observaciones": "Resumen breve opcional",
+  "items": [
+    { "nombre": "Nombre del producto en mayúsculas", "cantidad": 1, "costoUnitario": 0, "subtotal": 0 }
+  ]
+}
+
+Reglas:
+- Si la factura es de compra a proveedor / distribuidor (Wmark, VGR, Mosku u otro mayorista), usá direccion="COMPRA_PROVEEDOR".
+- Si es una factura emitida hacia una barbería o cliente final, usá direccion="VENTA_CLIENTE".
+- Si el emisor/marca es Wmark -> "WMARK", VGR -> "VGR", Mosku -> "MOSKU", cualquier otro proveedor -> "OTRA".
+- Todos los montos deben ser números enteros o decimales positivos en ARS (sin símbolo $ ni separadores de miles).
+- Si falta la fecha, usá "${todayISO()}".
+- En "items", incluí cada producto detectado con su cantidad real y precio unitario (costoUnitario).`;
+
+    const parts = [];
+    if (att) {
+      const kind = att.kind || detectInvoiceFileKind(att.fileName, att.fileType);
+      if (kind === 'PDF' || kind === 'IMAGE') {
+        const inlineObj = getInlineDataPayloadFromDataUrl(att.dataUrl, kind === 'PDF' ? 'application/pdf' : 'image/jpeg');
+        if (inlineObj) parts.push({ inline_data: inlineObj });
+      }
+      if (att.previewText) {
+        parts.push({ text: `CONTENIDO EXTRAÍDO DEL ARCHIVO (${att.fileName}):\n${att.previewText.slice(0, 22000)}` });
+      }
+    }
+    if (rawText) {
+      parts.push({ text: `TEXTO / ACLARACIÓN ADICIONAL DEL USUARIO:\n${rawText}` });
+    }
+    parts.push({ text: promptText });
+
+    const rawAi = await callGeminiWithFallback(parts);
+    const data = Array.isArray(rawAi?.operaciones) ? (rawAi.operaciones[0] || {}) : (rawAi || {});
+
+    const dir = String(data.direccion || '').toUpperCase().includes('VENTA') ? 'VENTA_CLIENTE' : 'COMPRA_PROVEEDOR';
+    const brandMeta = getInvoiceBrandMeta(data.empresa) || INVOICE_BRANDS.OTRA;
+    const rawDate = String(data.fecha || '').trim();
+    const validDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayISO();
+    const matchedItems = buildMatchedAiInvoiceItems(data.items);
+    const itemsSum = matchedItems.reduce((acc, it) => acc + (Number(it.subtotal) || 0), 0);
+    const montoTotal = Math.max(0, Math.round(Number(data.montoTotal) || itemsSum || 0));
+
+    currentInvoiceAiDraft = {
+      direccion: dir,
+      empresa: brandMeta.key,
+      proveedorOCliente: String(data.proveedorOCliente || data.cliente || data.proveedor || '').trim().toUpperCase(),
+      fecha: validDate,
+      numero: String(data.numero || '').trim().toUpperCase(),
+      montoTotal,
+      estado: String(data.estado || '').toUpperCase().includes('PEND') ? 'PENDIENTE' : 'PAGADA',
+      observaciones: String(data.observaciones || '').trim(),
+      items: matchedItems,
+      impactStock: dir === 'COMPRA_PROVEEDOR' && matchedItems.length > 0
+    };
+
+    syncInvoiceAiDraftToFormFields();
+    renderInvoiceAiReview();
+    showToast(`✨ Factura analizada: ${matchedItems.length} ítem(s) detectado(s)`);
+  } catch (err) {
+    console.error('Error analizando factura con IA:', err);
+    showToast(`⚠️ ${err.message || 'No se pudo analizar la factura con IA'}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevBtnText || '✨ Analizar Factura con IA';
+    }
+  }
+}
+
+function applyInvoiceAiStockImpact() {
+  if (!currentInvoiceAiDraft || !currentInvoiceAiDraft.impactStock) return { updated: 0, created: 0 };
+  let updated = 0;
+  let created = 0;
+
+  for (const it of (currentInvoiceAiDraft.items || [])) {
+    const qty = Math.max(1, Math.round(Number(it.cantidad) || 1));
+    const costo = Math.max(0, Math.round(Number(it.costoUnitario) || 0));
+    const hasVenta = it.ventaSugerida !== '' && it.ventaSugerida !== null && it.ventaSugerida !== undefined && Number(it.ventaSugerida) > 0;
+    const ventaVal = hasVenta ? Math.max(0, Math.round(Number(it.ventaSugerida) || 0)) : 0;
+
+    if (it.matchedCodigo && it.matchedCodigo !== '__NEW__') {
+      const prod = (db.inv || []).find(p => p.codigo === it.matchedCodigo && !isInvCombo(p));
+      if (prod) {
+        prod.stock = (Number(prod.stock) || 0) + qty;
+        if (costo > 0) prod.costo = costo;
+        if (hasVenta) prod.venta = ventaVal;
+        updated++;
+        continue;
+      }
+    }
+
+    const nombre = String(it.nombre || '').trim().toUpperCase();
+    if (!nombre) continue;
+    const exact = findExactInventoryMatch(nombre);
+    if (exact && !isInvCombo(exact)) {
+      exact.stock = (Number(exact.stock) || 0) + qty;
+      if (costo > 0) exact.costo = costo;
+      if (hasVenta) exact.venta = ventaVal;
+      updated++;
+    } else {
+      const newCode = (it.predictedNewCode && !db.inv.some(p => p.codigo === it.predictedNewCode))
+        ? it.predictedNewCode
+        : getNextProductCode(db.inv);
+      db.inv.unshift({
+        codigo: newCode,
+        producto: nombre,
+        stock: qty,
+        costo,
+        venta: ventaVal
+      });
+      created++;
+    }
+  }
+
+  if (updated > 0 || created > 0) {
+    syncComboDerivedFields(db.inv);
+  }
+  return { updated, created };
+}
+
 function renderInvoices() {
   const all = Array.isArray(db.invoices) ? db.invoices : [];
-  const totals = { TODAS: 0, WMARK: 0, VGR: 0, MOSKU: 0 };
-  const counts = { TODAS: 0, WMARK: 0, VGR: 0, MOSKU: 0 };
+  const totals = { TODAS: 0, WMARK: 0, VGR: 0, MOSKU: 0, OTRA: 0 };
+  const counts = { TODAS: 0, WMARK: 0, VGR: 0, MOSKU: 0, OTRA: 0 };
 
   all.forEach(inv => {
     const monto = Math.max(0, Number(inv.monto) || 0);
-    const meta = getInvoiceBrandMeta(inv.empresa);
+    const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
     totals.TODAS += monto;
     counts.TODAS += 1;
-    if (meta) {
-      totals[meta.key] += monto;
-      counts[meta.key] += 1;
-    }
+    totals[meta.key] = (totals[meta.key] || 0) + monto;
+    counts[meta.key] = (counts[meta.key] || 0) + 1;
   });
 
-  ['TODAS', 'WMARK', 'VGR', 'MOSKU'].forEach(key => {
+  ['TODAS', 'WMARK', 'VGR', 'MOSKU', 'OTRA'].forEach(key => {
     const tEl = document.getElementById(`inv-brand-total-${key}`);
     const cEl = document.getElementById(`inv-brand-count-${key}`);
-    if (tEl) tEl.textContent = fmtMoney(totals[key]);
-    if (cEl) cEl.textContent = `${counts[key]} ${counts[key] === 1 ? 'fac.' : 'facs.'}`;
+    if (tEl) tEl.textContent = fmtMoney(totals[key] || 0);
+    if (cEl) cEl.textContent = `${counts[key] || 0} ${(counts[key] || 0) === 1 ? 'fac.' : 'facs.'}`;
   });
 
   const countPill = document.getElementById('invoices-count-pill');
@@ -9054,10 +10181,10 @@ function renderInvoices() {
 
   const filtered = all
     .filter(inv => {
-      const meta = getInvoiceBrandMeta(inv.empresa);
-      if (activeInvoiceBrandFilter !== 'TODAS' && (!meta || meta.key !== activeInvoiceBrandFilter)) return false;
+      const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
+      if (activeInvoiceBrandFilter !== 'TODAS' && meta.key !== activeInvoiceBrandFilter) return false;
       if (!q) return true;
-      const haystack = stripAccents(`${inv.empresa || ''} ${inv.numero || ''} ${inv.cliente || ''} ${inv.detalle || ''} ${inv.notas || ''}`).toUpperCase();
+      const haystack = stripAccents(`${inv.empresa || ''} ${inv.numero || ''} ${inv.cliente || ''} ${inv.detalle || ''} ${inv.notas || ''} ${inv.fileName || ''}`).toUpperCase();
       return haystack.includes(q);
     })
     .sort((a, b) => {
@@ -9078,13 +10205,23 @@ function renderInvoices() {
   const tbody = document.getElementById('invoices-body');
   if (tbody) {
     tbody.innerHTML = filtered.length ? filtered.map(inv => {
-      const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.WMARK;
+      const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
       const statusCls = inv.estado === 'PENDIENTE' ? 'badge-amber' : 'badge-green';
       const statusTxt = inv.estado === 'PENDIENTE' ? '⏳ Pendiente' : '✅ Pagada';
       const safeId = escapeAttr(inv.id);
+      const hasAttachment = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
+      const dirBadge = inv.direccion === 'COMPRA_PROVEEDOR'
+        ? `<span class="inv-dir-badge is-compra">📥 Compra</span>`
+        : (inv.direccion === 'VENTA_CLIENTE' ? `<span class="inv-dir-badge is-venta">📤 Venta</span>` : '');
+
       return `
         <tr>
-          <td><span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span></td>
+          <td>
+            <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
+              <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
+              ${dirBadge}
+            </div>
+          </td>
           <td>
             <div class="font-bold">${escapeAttr(inv.numero || '-')}</div>
             <div class="muted" style="font-size:11.5px;">${escapeAttr(formatDateDMY(inv.fecha || ''))}</div>
@@ -9092,12 +10229,14 @@ function renderInvoices() {
           <td class="font-bold">${escapeAttr(inv.cliente || '-')}</td>
           <td>
             <div>${escapeAttr(inv.detalle || '-')}</div>
+            ${inv.fileName ? `<div class="invoice-file-inline-tag">📎 ${escapeAttr(inv.fileName)}</div>` : ''}
             ${inv.notas ? `<div class="muted" style="font-size:11px;">${escapeAttr(inv.notas)}</div>` : ''}
           </td>
           <td><span class="kpi-badge ${statusCls}">${statusTxt}</span></td>
           <td class="text-right font-bold">${fmtMoney(inv.monto)}</td>
           <td class="text-right" style="white-space:nowrap;">
             <div class="action-icon-group">
+              ${hasAttachment ? `<button type="button" class="btn-sm btn-view-file" onclick="openInvoiceAttachmentViewer('${safeId}')" title="Ver archivo adjunto">👁️ Ver archivo</button>` : ''}
               <button type="button" class="btn-sm btn-pay" onclick="openInvoicePrintPreview('${safeId}')" title="Exportar o imprimir comprobante">🖨️ Exportar</button>
               <button type="button" class="btn-icon" onclick="openInvoiceModal('${safeId}')" title="Editar factura">✏️</button>
               <button type="button" class="btn-icon btn-icon-del" onclick="deleteInvoice('${safeId}')" title="Eliminar factura">🗑</button>
@@ -9105,20 +10244,28 @@ function renderInvoices() {
           </td>
         </tr>
       `;
-    }).join('') : `<tr><td colspan="7" class="text-center muted" style="padding:24px;">No hay facturas registradas para este filtro. Tocá "+ Nueva Factura" para emitir una.</td></tr>`;
+    }).join('') : `<tr><td colspan="7" class="text-center muted" style="padding:24px;">No hay facturas registradas para este filtro. Tocá "+ Nueva Factura" para cargar o analizar una.</td></tr>`;
   }
 
   const cardsEl = document.getElementById('invoices-cards-list');
   if (cardsEl) {
     cardsEl.innerHTML = filtered.length ? filtered.map(inv => {
-      const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.WMARK;
+      const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
       const statusCls = inv.estado === 'PENDIENTE' ? 'badge-amber' : 'badge-green';
       const statusTxt = inv.estado === 'PENDIENTE' ? '⏳ Pendiente' : '✅ Pagada';
       const safeId = escapeAttr(inv.id);
+      const hasAttachment = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
+      const dirBadge = inv.direccion === 'COMPRA_PROVEEDOR'
+        ? `<span class="inv-dir-badge is-compra">📥 Compra</span>`
+        : (inv.direccion === 'VENTA_CLIENTE' ? `<span class="inv-dir-badge is-venta">📤 Venta</span>` : '');
+
       return `
         <div class="inv-card invoice-mobile-card">
           <div class="invoice-mobile-card-head">
-            <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
+              ${dirBadge}
+            </div>
             <span class="kpi-badge ${statusCls}">${statusTxt}</span>
           </div>
           <div class="invoice-mobile-card-main">
@@ -9129,9 +10276,11 @@ function renderInvoices() {
             <strong class="invoice-mobile-amount">${fmtMoney(inv.monto)}</strong>
           </div>
           <div class="invoice-mobile-detail">${escapeAttr(inv.detalle || '-')}</div>
+          ${inv.fileName ? `<div class="invoice-file-inline-tag">📎 ${escapeAttr(inv.fileName)}</div>` : ''}
           ${inv.notas ? `<div class="muted" style="font-size:11.5px;">Nota: ${escapeAttr(inv.notas)}</div>` : ''}
           <div class="invoice-mobile-actions">
-            <button type="button" class="btn-sm btn-pay" onclick="openInvoicePrintPreview('${safeId}')">🖨️ Imprimir / Exportar</button>
+            ${hasAttachment ? `<button type="button" class="btn-sm btn-view-file" onclick="openInvoiceAttachmentViewer('${safeId}')">👁️ Ver archivo</button>` : ''}
+            <button type="button" class="btn-sm btn-pay" onclick="openInvoicePrintPreview('${safeId}')">🖨️ Exportar</button>
             <button type="button" class="btn-icon" onclick="openInvoiceModal('${safeId}')" title="Editar">✏️</button>
             <button type="button" class="btn-icon btn-icon-del" onclick="deleteInvoice('${safeId}')" title="Eliminar">🗑</button>
           </div>
@@ -9155,13 +10304,14 @@ function selectInvoiceFormBrand(brandKey) {
   const numEl = document.getElementById('invoice-numero');
   if (!editId && numEl && meta) {
     const curVal = numEl.value.trim();
-    if (!curVal || /^(WM|VGR|MK|FAC)-\d+$/i.test(curVal)) {
+    if (curVal && /^(WM|VGR|MK|FAC)-\d+$/i.test(curVal)) {
       numEl.value = getNextInvoiceNumber(meta.key);
     }
   }
 }
 
 function resetInvoiceModalForm() {
+  clearActivePreviewBlobUrls();
   const form = document.getElementById('invoice-form');
   if (form) form.reset();
   if (document.getElementById('edit-invoice-id')) document.getElementById('edit-invoice-id').value = '';
@@ -9169,20 +10319,27 @@ function resetInvoiceModalForm() {
   if (document.getElementById('invoice-fecha')) document.getElementById('invoice-fecha').value = todayISO();
   if (document.getElementById('invoice-numero')) document.getElementById('invoice-numero').value = '';
   if (document.getElementById('invoice-estado')) document.getElementById('invoice-estado').value = 'PAGADA';
+  if (document.getElementById('invoice-raw-text')) document.getElementById('invoice-raw-text').value = '';
   hideSuggestionBox('invoice-client-suggestions');
   document.querySelectorAll('#invoice-brand-selector .brand-select-btn').forEach(btn => btn.classList.remove('active'));
   const errEl = document.getElementById('invoice-brand-error');
   if (errEl) errEl.style.display = 'none';
+  currentInvoiceAttachment = null;
+  currentInvoiceAttachmentRemoved = false;
+  currentInvoiceAiDraft = null;
+  renderInvoiceModalAttachmentUI();
+  renderInvoiceAiReview();
+  setInvoiceModalMode('ATTACH');
 }
 
-function openInvoiceModal(id = null) {
+async function openInvoiceModal(id = null) {
   resetInvoiceModalForm();
   if (id) {
     const inv = (db.invoices || []).find(x => x.id === id);
     if (!inv) return;
     document.getElementById('invoice-modal-title').textContent = '✏️ Editar Factura';
     document.getElementById('edit-invoice-id').value = inv.id;
-    selectInvoiceFormBrand(inv.empresa);
+    selectInvoiceFormBrand(inv.empresa || 'OTRA');
     document.getElementById('invoice-fecha').value = inv.fecha || todayISO();
     document.getElementById('invoice-numero').value = inv.numero || '';
     document.getElementById('invoice-cliente').value = inv.cliente || '';
@@ -9190,8 +10347,21 @@ function openInvoiceModal(id = null) {
     document.getElementById('invoice-detalle').value = inv.detalle || '';
     document.getElementById('invoice-monto').value = Math.max(0, Number(inv.monto) || 0);
     document.getElementById('invoice-notas').value = inv.notas || '';
+
+    if (inv.hasFile || invoiceFileCache.has(inv.id)) {
+      setInvoiceModalMode('ATTACH');
+      const cachedFile = invoiceFileCache.get(inv.id) || await idbGet(MEDIA_STORE_INVOICES, inv.id);
+      if (cachedFile) {
+        invoiceFileCache.set(inv.id, cachedFile);
+        currentInvoiceAttachment = cachedFile;
+        renderInvoiceModalAttachmentUI();
+      }
+    } else {
+      setInvoiceModalMode('MANUAL');
+    }
   } else {
     document.getElementById('invoice-modal-title').textContent = '🧾 Nueva Factura';
+    setInvoiceModalMode('ATTACH');
     if (activeInvoiceBrandFilter !== 'TODAS') {
       selectInvoiceFormBrand(activeInvoiceBrandFilter);
     }
@@ -9206,37 +10376,43 @@ async function saveInvoice(e) {
   if (!meta) {
     const errEl = document.getElementById('invoice-brand-error');
     if (errEl) errEl.style.display = 'block';
-    showToast('Seleccioná la empresa (Wmark, VGR o Mosku)');
+    showToast('Seleccioná una empresa (Wmark, VGR, Mosku u Otra)');
     return;
   }
 
   const editId = document.getElementById('edit-invoice-id')?.value || '';
   const fecha = document.getElementById('invoice-fecha').value || todayISO();
   const numero = document.getElementById('invoice-numero').value.trim().toUpperCase() || getNextInvoiceNumber(meta.key);
-  const cliente = document.getElementById('invoice-cliente').value.trim().toUpperCase();
+  const cliente = (document.getElementById('invoice-cliente').value.trim() || meta.label).toUpperCase();
   const estado = document.getElementById('invoice-estado').value || 'PAGADA';
-  const detalle = document.getElementById('invoice-detalle').value.trim();
+  const rawDetalle = document.getElementById('invoice-detalle').value.trim();
+  const detalle = rawDetalle || (currentInvoiceAttachment ? `Adjunto: ${currentInvoiceAttachment.fileName}` : 'Comprobante comercial');
   const monto = Math.max(0, Number(document.getElementById('invoice-monto').value) || 0);
   const notas = document.getElementById('invoice-notas').value.trim();
+  const direccion = currentInvoiceAiDraft ? currentInvoiceAiDraft.direccion : '';
+
+  let targetInvoiceId = editId;
+  let invRecord = null;
 
   if (editId) {
-    const inv = (db.invoices || []).find(x => x.id === editId);
-    if (inv) {
-      inv.empresa = meta.key;
-      inv.fecha = fecha;
-      inv.numero = numero;
-      inv.cliente = cliente;
-      inv.estado = estado;
-      inv.detalle = detalle;
-      inv.monto = monto;
-      inv.notas = notas;
-      inv.updatedAt = Date.now();
+    invRecord = (db.invoices || []).find(x => x.id === editId);
+    if (invRecord) {
+      invRecord.empresa = meta.key;
+      invRecord.fecha = fecha;
+      invRecord.numero = numero;
+      invRecord.cliente = cliente;
+      invRecord.estado = estado;
+      invRecord.detalle = detalle;
+      invRecord.monto = monto;
+      invRecord.notas = notas;
+      if (direccion) invRecord.direccion = direccion;
+      invRecord.updatedAt = Date.now();
     }
-    showToast(`✅ Factura ${meta.label} actualizada`);
   } else {
     const ts = Date.now();
-    db.invoices.unshift({
-      id: 'FAC-' + ts,
+    targetInvoiceId = 'FAC-' + ts;
+    invRecord = {
+      id: targetInvoiceId,
       empresa: meta.key,
       fecha,
       numero,
@@ -9246,13 +10422,54 @@ async function saveInvoice(e) {
       monto,
       notas,
       createdAt: ts
-    });
-    showToast(`🧾 Factura ${meta.label} (${numero}) guardada`);
+    };
+    if (direccion) invRecord.direccion = direccion;
+    db.invoices.unshift(invRecord);
+  }
+
+  if (invRecord) {
+    if (currentInvoiceAttachment) {
+      const fileRecord = {
+        invoiceId: targetInvoiceId,
+        fileName: currentInvoiceAttachment.fileName,
+        fileType: currentInvoiceAttachment.fileType,
+        fileSize: currentInvoiceAttachment.fileSize,
+        kind: currentInvoiceAttachment.kind || detectInvoiceFileKind(currentInvoiceAttachment.fileName, currentInvoiceAttachment.fileType),
+        dataUrl: currentInvoiceAttachment.dataUrl,
+        previewText: currentInvoiceAttachment.previewText || '',
+        previewTableHtml: currentInvoiceAttachment.previewTableHtml || '',
+        updatedAt: Date.now()
+      };
+      invoiceFileCache.set(targetInvoiceId, fileRecord);
+      await idbPut(MEDIA_STORE_INVOICES, fileRecord);
+      invRecord.hasFile = true;
+      invRecord.fileName = fileRecord.fileName;
+      invRecord.fileType = fileRecord.fileType;
+      invRecord.fileSize = fileRecord.fileSize;
+    } else if (currentInvoiceAttachmentRemoved) {
+      invoiceFileCache.delete(targetInvoiceId);
+      await idbDelete(MEDIA_STORE_INVOICES, targetInvoiceId);
+      delete invRecord.hasFile;
+      delete invRecord.fileName;
+      delete invRecord.fileType;
+      delete invRecord.fileSize;
+    }
+  }
+
+  const stockRes = applyInvoiceAiStockImpact();
+  if (invRecord && (stockRes.updated > 0 || stockRes.created > 0)) {
+    invRecord.stockImpacted = true;
   }
 
   resetInvoiceModalForm();
   closeModal('invoice-modal');
   await persistData();
+
+  if (stockRes.updated > 0 || stockRes.created > 0) {
+    showToast(`✅ Factura ${numero} guardada · Stock: ${stockRes.updated} actualizados, ${stockRes.created} nuevos`);
+  } else {
+    showToast(editId ? `✅ Factura ${meta.label} actualizada` : `🧾 Factura ${meta.label} (${numero}) guardada`);
+  }
 }
 
 function deleteInvoice(id) {
@@ -9260,12 +10477,48 @@ function deleteInvoice(id) {
   if (!inv) return;
   if (!confirm(`¿Eliminar la factura ${inv.numero} (${inv.empresa})?`)) return;
   db.invoices = (db.invoices || []).filter(x => x.id !== id);
+  invoiceFileCache.delete(id);
+  idbDelete(MEDIA_STORE_INVOICES, id);
   persistData();
   showToast('Factura eliminada');
 }
 
+async function openInvoiceAttachmentViewer(id) {
+  const inv = (db.invoices || []).find(x => x.id === id);
+  if (!inv) return;
+  let att = invoiceFileCache.get(id) || await idbGet(MEDIA_STORE_INVOICES, id);
+  if (!att) {
+    showToast('El archivo adjunto se guardó en otro dispositivo y no está en este navegador');
+    return;
+  }
+  invoiceFileCache.set(id, att);
+  currentViewedInvoiceFileId = id;
+  clearActivePreviewBlobUrls();
+
+  const titleEl = document.getElementById('invoice-viewer-title');
+  const subEl = document.getElementById('invoice-viewer-subtitle');
+  const bodyEl = document.getElementById('invoice-viewer-body');
+  if (titleEl) titleEl.textContent = `👁️ ${att.fileName || 'Documento Adjunto'}`;
+  if (subEl) subEl.textContent = `${inv.numero || ''} · ${inv.cliente || ''} · ${formatFileSizeShort(att.fileSize)}`;
+  renderInvoicePreviewIntoElement(bodyEl, att);
+  document.getElementById('invoice-file-viewer-modal').style.display = 'flex';
+}
+
+function downloadViewedInvoiceAttachment() {
+  const att = invoiceFileCache.get(currentViewedInvoiceFileId);
+  if (!att || !att.dataUrl) {
+    showToast('No hay archivo para descargar');
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = att.dataUrl;
+  a.download = att.fileName || 'factura_adjunta';
+  a.click();
+  showToast(`⬇ Descargando ${att.fileName || 'archivo'}`);
+}
+
 function buildPrintableInvoiceHtml(inv) {
-  const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.WMARK;
+  const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
   return `
     <div class="inv-sheet-inner inv-sheet-${meta.key.toLowerCase()}">
       <div class="inv-sheet-header">
@@ -9282,7 +10535,7 @@ function buildPrintableInvoiceHtml(inv) {
       </div>
 
       <div class="inv-sheet-client-box">
-        <div><span>Cliente / Destinatario:</span> <strong>${escapeAttr(inv.cliente || '-')}</strong></div>
+        <div><span>Cliente / Proveedor:</span> <strong>${escapeAttr(inv.cliente || '-')}</strong></div>
         <div><span>Estado:</span> <strong>${inv.estado === 'PENDIENTE' ? 'Pendiente de pago' : 'Pagada'}</strong></div>
       </div>
 
@@ -9316,9 +10569,9 @@ function printInvoiceSheet() {
 function downloadCurrentInvoiceHtml() {
   const inv = (db.invoices || []).find(x => x.id === currentPrintInvoiceId);
   if (!inv) return;
-  const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.WMARK;
+  const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
   const bodyHtml = buildPrintableInvoiceHtml(inv);
-  const fullHtml = `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Factura ${meta.label} ${inv.numero}</title><style>body{font-family:Arial,sans-serif;background:#f8fafc;padding:24px;color:#0f172a}.inv-sheet-inner{max-width:720px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:28px}.inv-sheet-header{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #0284c7;padding-bottom:16px;margin-bottom:18px}.inv-sheet-vgr .inv-sheet-header{border-bottom-color:#d97706}.inv-sheet-mosku .inv-sheet-header{border-bottom-color:#7e22ce}.inv-sheet-brand-title{font-size:26px;font-weight:800}.inv-sheet-brand-sub{font-size:12px;color:#475569;margin-top:2px}.inv-sheet-issuer{font-size:11px;color:#64748b;margin-top:6px}.inv-sheet-doc-meta{text-align:right}.inv-sheet-doc-type{font-size:11px;font-weight:700;color:#475569}.inv-sheet-doc-num{font-size:18px;font-weight:800;margin:4px 0}.inv-sheet-doc-date{font-size:12px;color:#334155}.inv-sheet-client-box{display:flex;justify-content:space-between;gap:12px;background:#f1f5f9;padding:12px 14px;border-radius:8px;margin-bottom:16px;font-size:13px}.inv-sheet-detail-box{border:1px solid #e2e8f0;border-radius:8px;padding:14px;margin-bottom:18px}.inv-sheet-detail-label{font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:6px}.inv-sheet-detail-text{font-size:14px;line-height:1.5;white-space:pre-line}.inv-sheet-notes{font-size:12px;color:#475569;margin-top:10px;padding-top:8px;border-top:1px dashed #cbd5e1}.inv-sheet-total-row{display:flex;justify-content:space-between;align-items:center;background:#0f172a;color:#fff;padding:14px 18px;border-radius:8px;font-size:15px}.inv-sheet-total-row strong{font-size:22px}</style></head><body>${bodyHtml}</body></html>`;
+  const fullHtml = `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Factura ${meta.label} ${inv.numero}</title><style>body{font-family:Arial,sans-serif;background:#f8fafc;padding:24px;color:#0f172a}.inv-sheet-inner{max-width:720px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:28px}.inv-sheet-header{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #0284c7;padding-bottom:16px;margin-bottom:18px}.inv-sheet-vgr .inv-sheet-header{border-bottom-color:#d97706}.inv-sheet-mosku .inv-sheet-header{border-bottom-color:#7e22ce}.inv-sheet-otra .inv-sheet-header{border-bottom-color:#475569}.inv-sheet-brand-title{font-size:26px;font-weight:800}.inv-sheet-brand-sub{font-size:12px;color:#475569;margin-top:2px}.inv-sheet-issuer{font-size:11px;color:#64748b;margin-top:6px}.inv-sheet-doc-meta{text-align:right}.inv-sheet-doc-type{font-size:11px;font-weight:700;color:#475569}.inv-sheet-doc-num{font-size:18px;font-weight:800;margin:4px 0}.inv-sheet-doc-date{font-size:12px;color:#334155}.inv-sheet-client-box{display:flex;justify-content:space-between;gap:12px;background:#f1f5f9;padding:12px 14px;border-radius:8px;margin-bottom:16px;font-size:13px}.inv-sheet-detail-box{border:1px solid #e2e8f0;border-radius:8px;padding:14px;margin-bottom:18px}.inv-sheet-detail-label{font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:6px}.inv-sheet-detail-text{font-size:14px;line-height:1.5;white-space:pre-line}.inv-sheet-notes{font-size:12px;color:#475569;margin-top:10px;padding-top:8px;border-top:1px dashed #cbd5e1}.inv-sheet-total-row{display:flex;justify-content:space-between;align-items:center;background:#0f172a;color:#fff;padding:14px 18px;border-radius:8px;font-size:15px}.inv-sheet-total-row strong{font-size:22px}</style></head><body>${bodyHtml}</body></html>`;
   const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -9327,36 +10580,6 @@ function downloadCurrentInvoiceHtml() {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast(`⬇ Factura ${meta.label} descargada`);
-}
-
-/* --- ACTUALIZACIONES / NOVEDADES --- */
-function openUpdatesModal() {
-  const body = document.getElementById('updates-changelog-body');
-  if (body) {
-    body.innerHTML = APP_UPDATES_LOG.map(entry => `
-      <div class="update-release-card ${entry.isNew ? 'is-latest' : ''}">
-        <div class="update-release-head">
-          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-            <span class="kpi-badge ${entry.isNew ? 'badge-blue' : 'badge-purple'}">${escapeAttr(entry.version)}</span>
-            <strong>${escapeAttr(entry.title)}</strong>
-          </div>
-          <span class="muted" style="font-size:12px;">📅 ${escapeAttr(entry.date)}</span>
-        </div>
-        <div class="update-items-list">
-          ${entry.items.map(it => `
-            <div class="update-item-row">
-              <span class="update-item-tag">${escapeAttr(it.tag)}</span>
-              <div>
-                <div class="font-bold" style="font-size:13px;">${escapeAttr(it.title)}</div>
-                <div class="muted" style="font-size:12px; line-height:1.45; margin-top:2px;">${escapeAttr(it.desc)}</div>
-              </div>
-            </div>
-          `).join('')}
-        </div>
-      </div>
-    `).join('');
-  }
-  document.getElementById('updates-modal').style.display = 'flex';
 }
 
 function closeModal(id) {
@@ -9368,6 +10591,7 @@ function closeModal(id) {
     resetDeudaBaseModalForm();
   } else if (id === 'product-modal') {
     resetProductModalForm();
+    currentProductModalThumb = '';
   } else if (id === 'quick-add-stock-modal') {
     resetQuickAddStockForm();
   } else if (id === 'inv-import-modal') {
@@ -9378,6 +10602,11 @@ function closeModal(id) {
     resetEditOpModalForm();
   } else if (id === 'invoice-modal') {
     resetInvoiceModalForm();
+  } else if (id === 'invoice-file-viewer-modal') {
+    clearActivePreviewBlobUrls();
+    currentViewedInvoiceFileId = '';
+    const bodyEl = document.getElementById('invoice-viewer-body');
+    if (bodyEl) bodyEl.innerHTML = '';
   }
   const modalEl = document.getElementById(id);
   if (modalEl) modalEl.style.display = 'none';
