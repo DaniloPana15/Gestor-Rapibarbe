@@ -68,6 +68,7 @@ let activeOrderGroupBy = 'ZONA';
 const collapsedOrderGroups = new Set();
 let activeTaskFilter = 'PENDIENTES';
 let activeReportZone = 'TODAS';
+let activeReportPreset = 'ALL';
 let activeInvFilter = 'TODOS';
 let activeInvoiceBrandFilter = 'TODAS';
 let currentPrintInvoiceId = '';
@@ -78,7 +79,6 @@ let activeInvSummaryScope = 'ALL';
 let activeInvSummaryBasis = 'STOCK';
 let lastEditedInvFlash = null;
 let currentProductModalFoto = '';
-let currentComboModalFoto = '';
 let currentComboComponents = [];
 let invQuickSingleDraft = null;
 let invPendingBatchOps = [];
@@ -250,11 +250,12 @@ document.addEventListener('DOMContentLoaded', () => {
   loadLocalData();
   document.getElementById('mov-fecha').value = todayISO();
   if (document.getElementById('report-start-date')) {
-    document.getElementById('report-start-date').value = todayISO();
+    document.getElementById('report-start-date').value = '';
   }
   if (document.getElementById('report-end-date')) {
-    document.getElementById('report-end-date').value = todayISO();
+    document.getElementById('report-end-date').value = '';
   }
+  activeReportPreset = 'ALL';
   if (document.getElementById('task-fecha')) {
     document.getElementById('task-fecha').value = todayISO();
   }
@@ -262,6 +263,11 @@ document.addEventListener('DOMContentLoaded', () => {
   setupAudioDropzone();
   setupInvAudioDropzone();
   renderCloudStatusPanel();
+
+  document.addEventListener('click', (ev) => {
+    const insideWrap = ev.target && ev.target.closest && ev.target.closest('.autocomplete-wrap');
+    if (!insideWrap) hideAllSuggestionDropdowns();
+  });
 
   if (sessionStorage.getItem('rapibarbe_unlocked') === '1') {
     showApp();
@@ -1281,7 +1287,7 @@ function getUnifiedOperationsList() {
   });
 }
 
-/* --- PRESETS DE FECHA INICIO Y FINAL --- */
+/* --- PRESETS DE FECHA INICIO Y FINAL UNIFICADOS --- */
 function getPresetStartDateISO(preset) {
   const now = new Date();
   const endStr = todayISO();
@@ -1305,48 +1311,44 @@ function getPresetStartDateISO(preset) {
 function setReportRangePreset(preset) {
   const startEl = document.getElementById('report-start-date');
   const endEl = document.getElementById('report-end-date');
-  if (!startEl || !endEl) return;
-
-  startEl.value = getPresetStartDateISO(preset);
-  endEl.value = todayISO();
+  activeReportPreset = preset || 'ALL';
+  if (startEl && endEl) {
+    if (activeReportPreset === 'ALL') {
+      startEl.value = '';
+      endEl.value = '';
+    } else {
+      startEl.value = getPresetStartDateISO(activeReportPreset);
+      endEl.value = todayISO();
+    }
+  }
   renderMovements();
 }
 
-function applyHistoryDatePreset(preset) {
-  const rangeChk = document.getElementById('filter-movs-by-range');
-  const datePicker = document.getElementById('history-date-picker');
-  if (preset === 'ALL') {
-    if (rangeChk) rangeChk.checked = false;
-    if (datePicker) datePicker.value = '';
-    renderMovements();
-    return;
+function onReportDateRangeChange() {
+  const startVal = (document.getElementById('report-start-date')?.value || '').trim();
+  const endVal = (document.getElementById('report-end-date')?.value || '').trim();
+  const todayStr = todayISO();
+  if (!startVal && !endVal) {
+    activeReportPreset = 'ALL';
+  } else if (startVal === todayStr && endVal === todayStr) {
+    activeReportPreset = 'TODAY';
+  } else if (startVal === getPresetStartDateISO('WEEK') && endVal === todayStr) {
+    activeReportPreset = 'WEEK';
+  } else if (startVal === getPresetStartDateISO('30D') && endVal === todayStr) {
+    activeReportPreset = '30D';
+  } else if (startVal === getPresetStartDateISO('MONTH') && endVal === todayStr) {
+    activeReportPreset = 'MONTH';
+  } else {
+    activeReportPreset = 'CUSTOM';
   }
-
-  if (rangeChk) rangeChk.checked = true;
-  setReportRangePreset(preset);
-}
-
-function applyHistorySingleDate(dateStr) {
-  const cleanDate = (dateStr || '').trim();
-  const rangeChk = document.getElementById('filter-movs-by-range');
-  const startEl = document.getElementById('report-start-date');
-  const endEl = document.getElementById('report-end-date');
-
-  if (!cleanDate) {
-    if (rangeChk) rangeChk.checked = false;
-    renderMovements();
-    return;
-  }
-
-  if (startEl) startEl.value = cleanDate;
-  if (endEl) endEl.value = cleanDate;
-  if (rangeChk) rangeChk.checked = true;
   renderMovements();
 }
 
 /* --- EDICIÓN COMPLETA DE CUALQUIER OPERACIÓN (VENTA, COBRO O PEDIDO) --- */
 function openEditOperationModal(id, isOrder) {
   editOpCart = [];
+  hideSuggestionBox('edit-op-client-suggestions');
+  hideSuggestionBox('edit-op-prod-suggestions');
   document.getElementById('edit-op-id').value = id;
   document.getElementById('edit-op-was-order').value = isOrder ? '1' : '0';
 
@@ -1400,22 +1402,30 @@ function toggleEditOpOrderStatus() {
   }
 }
 
-function addEditOpCartItem() {
-  const raw = document.getElementById('edit-op-prod-search').value.trim();
-  const qty = Math.max(1, Number(document.getElementById('edit-op-prod-qty').value) || 1);
+function addEditOpCartItem(forcedCode = null) {
+  const searchEl = document.getElementById('edit-op-prod-search');
+  const qtyEl = document.getElementById('edit-op-prod-qty');
+  const raw = (forcedCode || searchEl?.value || '').trim();
+  const qty = Math.max(1, Number(qtyEl?.value) || 1);
   if (!raw) return;
 
   const code = raw.split('|')[0].trim().toUpperCase();
-  const prod = db.inv.find(p => p.codigo === code || p.producto.toUpperCase().includes(raw.toUpperCase()));
+  let prod = db.inv.find(p => String(p.codigo || '').toUpperCase() === code);
+  if (!prod) {
+    const matches = findProductSuggestions(raw, 1);
+    if (matches.length) prod = matches[0].product;
+  }
   if (!prod) return showToast('Seleccioná un producto válido de la lista');
 
   const existing = editOpCart.find(x => x.codigo === prod.codigo);
   if (existing) existing.qty += qty;
   else editOpCart.push({ codigo: prod.codigo, producto: prod.producto, qty, precio: Number(prod.venta) || 0 });
 
-  document.getElementById('edit-op-prod-search').value = '';
-  document.getElementById('edit-op-prod-qty').value = 1;
+  if (searchEl) searchEl.value = '';
+  if (qtyEl) qtyEl.value = 1;
+  hideSuggestionBox('edit-op-prod-suggestions');
   renderEditOpCart(true);
+  if (searchEl) searchEl.focus();
 }
 
 function removeEditOpCartItem(idx) {
@@ -1635,6 +1645,8 @@ function resetEditOpModalForm() {
   if (document.getElementById('edit-op-medio')) document.getElementById('edit-op-medio').value = 'EFECTIVO';
   if (document.getElementById('edit-op-detalle')) document.getElementById('edit-op-detalle').value = '';
   if (document.getElementById('edit-op-obs')) document.getElementById('edit-op-obs').value = '';
+  hideSuggestionBox('edit-op-client-suggestions');
+  hideSuggestionBox('edit-op-prod-suggestions');
   renderEditOpCart(false);
 }
 
@@ -1800,6 +1812,7 @@ function resetTaskForm() {
   if (document.getElementById('task-tipo')) document.getElementById('task-tipo').value = 'GENERAL';
   if (document.getElementById('task-cliente')) document.getElementById('task-cliente').value = '';
   if (document.getElementById('task-images-input')) document.getElementById('task-images-input').value = '';
+  hideSuggestionBox('task-client-suggestions');
   newTaskImages = [];
   renderTaskImagePreviews('new');
 }
@@ -1814,6 +1827,7 @@ function resetEditTaskForm() {
   if (document.getElementById('edit-task-tipo')) document.getElementById('edit-task-tipo').value = 'GENERAL';
   if (document.getElementById('edit-task-cliente')) document.getElementById('edit-task-cliente').value = '';
   if (document.getElementById('edit-task-images-input')) document.getElementById('edit-task-images-input').value = '';
+  hideSuggestionBox('edit-task-client-suggestions');
   editTaskImages = [];
   renderTaskImagePreviews('edit');
 }
@@ -1965,14 +1979,21 @@ function quickPayment(barberia, barbero, saldo) {
 }
 
 function populateDatalists() {
-  document.getElementById('clientes-datalist').innerHTML = db.clients
-    .map(c => `<option value="${escapeAttr(c.barberia)} | ${escapeAttr(c.barbero)}">${escapeAttr(c.zona)} (${escapeAttr(c.ruta)})</option>`).join('');
-  document.getElementById('productos-datalist').innerHTML = db.inv
-    .map(p => {
-      const st = getEffectiveInvStock(p);
-      const label = isInvCombo(p) ? `🎁 Combo · ${st} disp.` : `Stock: ${st}`;
-      return `<option value="${escapeAttr(p.codigo)} | ${escapeAttr(p.producto)}">${label} · ${fmtMoney(p.venta)}</option>`;
-    }).join('');
+  /* Reemplazado por el motor unificado de sugerencias azul (.cli-suggest-list) */
+}
+
+function hideSuggestionBox(boxId) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  box.style.display = 'none';
+  box.innerHTML = '';
+}
+
+function hideAllSuggestionDropdowns() {
+  document.querySelectorAll('.cli-suggest-list').forEach(box => {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  });
 }
 
 function showMovClientAlert(msg) {
@@ -2035,7 +2056,7 @@ function findClientSuggestions(rawQuery, limit = 6) {
   if (!raw || isAnonymousClientName(raw)) return [];
 
   const normFullQuery = cleanClientQueryText(raw);
-  if (normFullQuery.length < 2) return [];
+  if (normFullQuery.length < 1) return [];
 
   const hasPipe = raw.includes('|');
   const pipeParts = hasPipe ? raw.split('|') : [raw, ''];
@@ -2047,6 +2068,7 @@ function findClientSuggestions(rawQuery, limit = 6) {
   const rightTokens = qRight ? tokenizeClientQuery(qRight) : [];
 
   const scored = [];
+  const seenKeys = new Set();
 
   (db.clients || []).forEach(c => {
     const b1 = cleanClientQueryText(c.barberia || '');
@@ -2058,6 +2080,8 @@ function findClientSuggestions(rawQuery, limit = 6) {
     const compositeSpaced = `${b1} ${b2}`.trim();
     const allFields = `${b1} ${b2} ${z} ${r} ${n}`.trim();
     const fieldWords = allFields.split(/\s+/).filter(Boolean);
+    const dedupKey = c.id ? `ID:${c.id}` : `COMP:${compositeNorm}`;
+    if (!compositeNorm || seenKeys.has(dedupKey)) return;
 
     let score = 0;
     let isExact = false;
@@ -2091,7 +2115,7 @@ function findClientSuggestions(rawQuery, limit = 6) {
     if (!score) {
       if (b1.startsWith(qNoPipe) || b2.startsWith(qNoPipe) || compositeNorm.startsWith(normFullQuery)) {
         score = 620;
-      } else if (b1.includes(qNoPipe) || b2.includes(qNoPipe) || n.includes(qNoPipe)) {
+      } else if (b1.includes(qNoPipe) || b2.includes(qNoPipe) || z.includes(qNoPipe) || n.includes(qNoPipe)) {
         score = 480;
       }
     }
@@ -2102,7 +2126,7 @@ function findClientSuggestions(rawQuery, limit = 6) {
       let matchedNameToken = false;
 
       queryTokens.forEach(tok => {
-        if (tok.length < 2) return;
+        if (tok.length < 1) return;
         const inB1Exact = b1.split(/\s+/).includes(tok);
         const inB2Exact = b2.split(/\s+/).includes(tok);
         const inNameStarts = b1.split(/\s+/).some(w => w.startsWith(tok)) || b2.split(/\s+/).some(w => w.startsWith(tok));
@@ -2150,6 +2174,7 @@ function findClientSuggestions(rawQuery, limit = 6) {
     }
 
     if (score > 0) {
+      seenKeys.add(dedupKey);
       scored.push({
         client: c,
         composite: c.barbero ? `${c.barberia} | ${c.barbero}` : c.barberia,
@@ -2193,7 +2218,7 @@ function findLiveClientMatchInfo(rawCli) {
 function renderClientSuggestionsHtml(rawQuery, onSelectFnName, prefixArg = '') {
   const raw = String(rawQuery || '').trim();
   if (!raw || isAnonymousClientName(raw)) return '';
-  const suggestions = findClientSuggestions(raw, 5);
+  const suggestions = findClientSuggestions(raw, 6);
   if (!suggestions.length) return '';
 
   const exactTop = suggestions[0];
@@ -2207,8 +2232,91 @@ function renderClientSuggestionsHtml(rawQuery, onSelectFnName, prefixArg = '') {
     metaParts.push(s.deuda > 0 ? `Deuda ${fmtMoney(s.deuda)}` : '$0');
     const safeArg = s.composite.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const argsStr = prefixArg ? `'${prefixArg}', '${safeArg}'` : `'${safeArg}'`;
-    return `<button type="button" class="cli-suggest-chip" onclick="${onSelectFnName}(${argsStr})">${escapeAttr(s.composite)} <span class="cli-suggest-chip-meta">· ${escapeAttr(metaParts.join(' · '))}</span></button>`;
+    return `<button type="button" class="cli-suggest-chip" data-suggest-value="${escapeAttr(s.composite)}" onclick="${onSelectFnName}(${argsStr})">${escapeAttr(s.composite)} <span class="cli-suggest-chip-meta">· ${escapeAttr(metaParts.join(' · '))}</span></button>`;
   }).join('');
+}
+
+function renderGenericClientSuggestionsHtml(rawQuery, inputId, boxId, mode) {
+  const raw = String(rawQuery || '').trim();
+  if (!raw || isAnonymousClientName(raw)) return '';
+  const suggestions = findClientSuggestions(raw, 6);
+  if (!suggestions.length) return '';
+
+  const exactTop = suggestions[0];
+  if (exactTop && exactTop.isExact && cleanClientQueryText(raw) === cleanClientQueryText(exactTop.composite)) {
+    return '';
+  }
+
+  const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  return suggestions.map(s => {
+    const metaParts = [];
+    if (s.zona && s.zona !== 'SIN ZONA') metaParts.push(s.zona);
+    metaParts.push(s.deuda > 0 ? `Deuda ${fmtMoney(s.deuda)}` : '$0');
+    return `<button type="button" class="cli-suggest-chip" data-suggest-value="${escapeAttr(s.composite)}" onclick="selectGenericClientChip('${escJs(inputId)}', '${escJs(boxId)}', '${escJs(s.composite)}', '${escJs(mode)}')">${escapeAttr(s.composite)} <span class="cli-suggest-chip-meta">· ${escapeAttr(metaParts.join(' · '))}</span></button>`;
+  }).join('');
+}
+
+function onGenericClientSearchInput(inputId, boxId, opts = {}) {
+  const input = document.getElementById(inputId);
+  const box = document.getElementById(boxId);
+  if (!input || !box) return;
+  const mode = inputId === 'task-cliente' ? 'task'
+    : inputId === 'edit-task-cliente' ? 'edit-task'
+      : inputId === 'quick-order-cli' ? 'quick-order'
+        : inputId === 'edit-op-cliente' ? 'edit-op'
+          : inputId === 'invoice-cliente' ? 'invoice'
+            : (opts.mode || 'generic');
+  const html = renderGenericClientSuggestionsHtml(input.value, inputId, boxId, mode);
+  if (!html) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  } else {
+    box.innerHTML = html;
+    box.style.display = 'flex';
+  }
+  if (typeof opts.onChange === 'function') opts.onChange();
+}
+
+function selectGenericClientChip(inputId, boxId, composite, mode = '') {
+  const input = document.getElementById(inputId);
+  if (input) input.value = composite;
+  hideSuggestionBox(boxId);
+
+  if (mode === 'mov') {
+    selectMovFormClient(composite);
+  } else if (mode === 'task') {
+    autoFillTaskTitle();
+  } else if (mode === 'quick-preview') {
+    selectQuickPreviewClient(composite);
+  } else if (mode && mode.startsWith('batch:')) {
+    selectBatchItemClient(mode.slice(6), composite);
+  }
+}
+
+function handleClientAutocompleteKeydown(e, inputId, boxId, mode = '') {
+  if (!e || e.key !== 'Enter') return;
+  const box = document.getElementById(boxId);
+  const input = document.getElementById(inputId);
+  if (!box || !input) return;
+
+  const isVisible = box.style.display !== 'none';
+  const firstChip = isVisible ? box.querySelector('.cli-suggest-chip') : null;
+  if (firstChip) {
+    e.preventDefault();
+    e.stopPropagation();
+    firstChip.click();
+    return;
+  }
+
+  const val = input.value.trim();
+  if (val && isVisible) {
+    const suggestions = findClientSuggestions(val, 1);
+    if (suggestions.length) {
+      e.preventDefault();
+      e.stopPropagation();
+      selectGenericClientChip(inputId, boxId, suggestions[0].composite, mode);
+    }
+  }
 }
 
 function renderMovClientSuggestions() {
@@ -2231,7 +2339,128 @@ function selectMovFormClient(composite) {
   hideMovClientAlert();
   updateAbonoParcialVisibility();
   updateMovClientBalanceNotice();
-  renderMovClientSuggestions();
+  hideSuggestionBox('mov-client-suggestions');
+}
+
+/* --- MOTOR UNIFICADO DE AUTOCOMPLETADO AZUL DE PRODUCTOS --- */
+function findProductSuggestions(rawQuery, limit = 8, opts = {}) {
+  const raw = String(rawQuery || '').trim();
+  const qNorm = stripAccents(raw).toUpperCase().replace(/\s+/g, ' ').trim();
+  if (!qNorm) return [];
+  const tokens = qNorm.split(/\s+/).filter(Boolean);
+  const excludeCombos = Boolean(opts && opts.excludeCombos);
+
+  const scored = [];
+  const seenCodes = new Set();
+
+  (db.inv || []).forEach(p => {
+    if (excludeCombos && isInvCombo(p)) return;
+    const codigo = String(p.codigo || '').trim().toUpperCase();
+    if (!codigo || seenCodes.has(codigo)) return;
+
+    const nombre = stripAccents(String(p.producto || '')).toUpperCase().replace(/\s+/g, ' ').trim();
+    const cat = stripAccents(String(p.categoria || '')).toUpperCase().replace(/\s+/g, ' ').trim();
+    const words = `${nombre} ${cat}`.split(/\s+/).filter(Boolean);
+
+    let score = 0;
+    if (codigo === qNorm) score = 1200;
+    else if (codigo.startsWith(qNorm)) score = 960;
+    else if (nombre === qNorm) score = 940;
+    else if (nombre.startsWith(qNorm)) score = 780;
+    else if (words.some(w => w.startsWith(qNorm))) score = 640;
+    else if (nombre.includes(qNorm) || codigo.includes(qNorm) || cat.includes(qNorm)) score = 500;
+    else if (tokens.length > 1) {
+      const hay = `${codigo} ${nombre} ${cat}`;
+      const matchedCount = tokens.filter(t => hay.includes(t)).length;
+      if (matchedCount === tokens.length) score = 420;
+      else if (matchedCount > 0 && matchedCount >= Math.ceil(tokens.length * 0.6)) score = 260 + matchedCount * 40;
+    }
+
+    if (score > 0) {
+      seenCodes.add(codigo);
+      scored.push({ product: p, codigo, score });
+    }
+  });
+
+  scored.sort((a, b) => b.score - a.score || String(a.product.producto || '').localeCompare(String(b.product.producto || '')));
+  return scored.slice(0, limit);
+}
+
+function renderProductSuggestions(inputId, boxId, selectFnName, opts = {}) {
+  const input = document.getElementById(inputId);
+  const box = document.getElementById(boxId);
+  if (!input || !box) return;
+  const raw = input.value.trim();
+  if (!raw) {
+    hideSuggestionBox(boxId);
+    return;
+  }
+
+  const matches = findProductSuggestions(raw, 8, opts);
+  if (!matches.length) {
+    hideSuggestionBox(boxId);
+    return;
+  }
+
+  const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  box.innerHTML = matches.map(({ product: p }) => {
+    const st = getEffectiveInvStock(p);
+    const isCombo = isInvCombo(p);
+    const stockMeta = isCombo ? `🎁 Combo · ${st} disp.` : `Stock: ${st} u.`;
+    const priceMeta = fmtMoney(p.venta);
+    return `<button type="button" class="cli-suggest-chip" data-prod-code="${escapeAttr(p.codigo)}" onclick="${selectFnName}('${escJs(p.codigo)}')">${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)} <span class="cli-suggest-chip-meta">· ${escapeAttr(stockMeta)} · ${escapeAttr(priceMeta)}</span></button>`;
+  }).join('');
+  box.style.display = 'flex';
+}
+
+function selectMovProductChip(codigo) {
+  addCartItem(codigo);
+}
+
+function selectEditOpProductChip(codigo) {
+  addEditOpCartItem(codigo);
+}
+
+function selectComboProductChip(codigo) {
+  addComboComponentRow(codigo);
+}
+
+function handleProductPickerKeydown(e, inputId, boxId, fallbackAddFn, mode = 'mov') {
+  if (!e || e.key !== 'Enter') return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  const input = document.getElementById(inputId);
+  const raw = (input?.value || '').trim();
+  if (!raw) return;
+
+  const opts = { excludeCombos: mode === 'combo' };
+  const code = raw.split('|')[0].trim().toUpperCase();
+  const exact = db.inv.find(p => (!opts.excludeCombos || !isInvCombo(p)) && String(p.codigo || '').toUpperCase() === code);
+  if (exact) {
+    if (mode === 'combo') addComboComponentRow(exact.codigo);
+    else if (mode === 'edit-op') addEditOpCartItem(exact.codigo);
+    else addCartItem(exact.codigo);
+    return;
+  }
+
+  const matches = findProductSuggestions(raw, 1, opts);
+  if (matches.length) {
+    const pickedCode = matches[0].codigo;
+    if (mode === 'combo') addComboComponentRow(pickedCode);
+    else if (mode === 'edit-op') addEditOpCartItem(pickedCode);
+    else addCartItem(pickedCode);
+    return;
+  }
+
+  if (typeof fallbackAddFn === 'function') fallbackAddFn();
+}
+
+function handleProductQtyKeydown(e, fallbackAddFn) {
+  if (!e || e.key !== 'Enter') return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (typeof fallbackAddFn === 'function') fallbackAddFn();
 }
 
 function computeOpBalanceSummary({ tipo, cliente, monto = 0, abonoParcial = 0 }) {
@@ -2488,7 +2717,8 @@ function resetMovementForm() {
   toggleProductPicker();
   hideMovClientAlert();
   updateMovClientBalanceNotice();
-  renderMovClientSuggestions();
+  hideSuggestionBox('mov-client-suggestions');
+  hideSuggestionBox('prod-pick-suggestions');
 }
 
 /* --- CARRITO DE PRODUCTOS Y DESCUENTO AUTOMÁTICO DE STOCK --- */
@@ -2527,27 +2757,36 @@ function fillConsumidorFinal() {
     cliInput.value = CONSUMIDOR_FINAL_COMPOSITE;
   }
   hideMovClientAlert();
+  hideSuggestionBox('mov-client-suggestions');
   updateAbonoParcialVisibility();
   updateMovClientBalanceNotice();
   showToast('⚡ Listo: Venta Rápida / Consumidor Final');
 }
 
-function addCartItem() {
-  const raw = document.getElementById('prod-pick-search').value.trim();
-  const qty = Math.max(1, Number(document.getElementById('prod-pick-qty').value) || 1);
+function addCartItem(forcedCode = null) {
+  const searchEl = document.getElementById('prod-pick-search');
+  const qtyEl = document.getElementById('prod-pick-qty');
+  const raw = (forcedCode || searchEl?.value || '').trim();
+  const qty = Math.max(1, Number(qtyEl?.value) || 1);
   if (!raw) return;
 
   const code = raw.split('|')[0].trim().toUpperCase();
-  const prod = db.inv.find(p => p.codigo === code || p.producto.toUpperCase().includes(raw.toUpperCase()));
+  let prod = db.inv.find(p => String(p.codigo || '').toUpperCase() === code);
+  if (!prod) {
+    const matches = findProductSuggestions(raw, 1);
+    if (matches.length) prod = matches[0].product;
+  }
   if (!prod) return showToast('Seleccioná un producto válido de la lista');
 
   const existing = currentCart.find(x => x.codigo === prod.codigo);
   if (existing) existing.qty += qty;
   else currentCart.push({ codigo: prod.codigo, producto: prod.producto, qty, precio: Number(prod.venta) || 0 });
 
-  document.getElementById('prod-pick-search').value = '';
-  document.getElementById('prod-pick-qty').value = 1;
+  if (searchEl) searchEl.value = '';
+  if (qtyEl) qtyEl.value = 1;
+  hideSuggestionBox('prod-pick-suggestions');
   renderCart();
+  if (searchEl) searchEl.focus();
 }
 
 function removeCartItem(idx) {
@@ -3564,12 +3803,12 @@ function showQuickSinglePreview(op) {
         </select>
       </div>
 
-      <div class="quick-preview-field quick-preview-field-full">
+      <div class="quick-preview-field quick-preview-field-full autocomplete-wrap">
         <label for="quick-preview-cliente">
           <span>Cliente</span>
           <button type="button" class="btn-sm btn-pay" style="padding:2px 8px; font-size:10.5px;" onclick="fillQuickPreviewConsumidorFinal()">⚡ Mostrador</button>
         </label>
-        <input type="text" id="quick-preview-cliente" list="clientes-datalist" value="${escapeAttr(isAnon && normTipo === 'VENTA CONTADO' ? '' : cli)}" placeholder="Escribí nombre, barbería, apodo o elegí..." oninput="updateQuickSingleField('cliente', this.value)" onchange="updateQuickSingleField('cliente', this.value)" />
+        <input type="text" id="quick-preview-cliente" autocomplete="off" value="${escapeAttr(isAnon && normTipo === 'VENTA CONTADO' ? '' : cli)}" placeholder="Escribí nombre, barbería, apodo o elegí..." oninput="updateQuickSingleField('cliente', this.value)" onchange="updateQuickSingleField('cliente', this.value)" onkeydown="handleClientAutocompleteKeydown(event, 'quick-preview-cliente', 'quick-preview-client-suggestions', 'quick-preview')" />
         <div id="quick-preview-client-suggestions" class="cli-suggest-list" style="${suggestionsHtml ? 'display:flex;' : 'display:none;'}">${suggestionsHtml}</div>
       </div>
 
@@ -3642,6 +3881,7 @@ function selectQuickPreviewClient(composite) {
   const cliInput = document.getElementById('quick-preview-cliente');
   if (cliInput) cliInput.value = composite;
   updateQuickSingleCardUI();
+  hideSuggestionBox('quick-preview-client-suggestions');
 }
 
 function fillQuickPreviewConsumidorFinal() {
@@ -4171,6 +4411,7 @@ function selectBatchItemClient(uid, composite) {
   const cliInput = document.getElementById(`batch-card-${uid}-cliente`);
   if (cliInput) cliInput.value = composite;
   updateBatchCardUI(uid);
+  hideSuggestionBox(`batch-card-${uid}-suggestions`);
 }
 
 function fillBatchItemPendingDebt(uid) {
@@ -4252,7 +4493,7 @@ function renderBatchReview(ops) {
           const suggestHtml = renderClientSuggestionsHtml(op.cliente, 'selectBatchItemClient', uid);
 
           return `
-            <div class="batch-card" data-batch-uid="${uid}">
+            <div class="batch-card autocomplete-wrap" data-batch-uid="${uid}">
               <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
                 <select onchange="updateBatchItemField('${uid}', 'tipo', this.value)" style="padding:5px 8px; font-size:11.5px; font-weight:700; width:auto;">
                   <option value="VENTA A CREDITO" ${op.tipo === 'VENTA A CREDITO' ? 'selected' : ''}>📝 VENTA A CRÉDITO</option>
@@ -4271,7 +4512,7 @@ function renderBatchReview(ops) {
                 <button type="button" class="btn-icon btn-icon-del" onclick="removeBatchItemByUid('${uid}')" style="font-size:14px; margin-left:auto;" title="Quitar">🗑</button>
               </div>
               <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-                <input type="text" id="batch-card-${uid}-cliente" list="clientes-datalist" value="${escapeAttr(op.cliente)}" oninput="updateBatchItemField('${uid}', 'cliente', this.value)" onchange="updateBatchItemField('${uid}', 'cliente', this.value)" placeholder="Cliente (Mostrador / Varios)" style="padding:6px 9px; font-size:12.5px; font-weight:700; flex:1; min-width:160px;" />
+                <input type="text" id="batch-card-${uid}-cliente" autocomplete="off" value="${escapeAttr(op.cliente)}" oninput="updateBatchItemField('${uid}', 'cliente', this.value)" onchange="updateBatchItemField('${uid}', 'cliente', this.value)" onkeydown="handleClientAutocompleteKeydown(event, 'batch-card-${uid}-cliente', 'batch-card-${uid}-suggestions', 'batch:${uid}')" placeholder="Cliente (Mostrador / Varios)" style="padding:6px 9px; font-size:12.5px; font-weight:700; flex:1; min-width:160px;" />
                 <div class="date-input-with-dmy">
                   <input type="date" value="${escapeAttr(op.fecha)}" title="Fecha de la operación" onchange="updateBatchItemField('${uid}', 'fecha', this.value)" />
                   <span id="batch-card-${uid}-fecha-dmy" class="date-dmy-chip">${escapeAttr(formatDateDMY(op.fecha))}</span>
@@ -5022,14 +5263,17 @@ function resetMovementsFilters() {
   toggleSearchClearBtn('movs-history-search');
   const typeEl = document.getElementById('movs-type-filter');
   if (typeEl) typeEl.value = 'TODOS';
-  const rangeChk = document.getElementById('filter-movs-by-range');
-  if (rangeChk) rangeChk.checked = false;
-  const datePicker = document.getElementById('history-date-picker');
-  if (datePicker) datePicker.value = '';
+  const chkContado = document.getElementById('chk-sum-contado');
+  const chkCredito = document.getElementById('chk-sum-credito');
+  const chkPedido = document.getElementById('chk-sum-pedido');
+  if (chkContado) chkContado.checked = true;
+  if (chkCredito) chkCredito.checked = true;
+  if (chkPedido) chkPedido.checked = true;
   const startEl = document.getElementById('report-start-date');
-  if (startEl) startEl.value = todayISO();
+  if (startEl) startEl.value = '';
   const endEl = document.getElementById('report-end-date');
-  if (endEl) endEl.value = todayISO();
+  if (endEl) endEl.value = '';
+  activeReportPreset = 'ALL';
   activeReportZone = 'TODAS';
   const zoneSel = document.getElementById('report-zone-filter');
   if (zoneSel) zoneSel.value = 'TODAS';
@@ -5067,19 +5311,57 @@ function populateReportZoneDropdown() {
 function renderMovements() {
   const startInput = document.getElementById('report-start-date');
   const endInput = document.getElementById('report-end-date');
-  let startDate = (startInput && startInput.value) ? startInput.value : todayISO();
-  let endDate = (endInput && endInput.value) ? endInput.value : todayISO();
+  let startDate = (startInput && startInput.value) ? startInput.value.trim() : '';
+  let endDate = (endInput && endInput.value) ? endInput.value.trim() : '';
 
-  if (startDate > endDate) {
+  if (startDate && endDate && startDate > endDate) {
     const tmp = startDate;
     startDate = endDate;
     endDate = tmp;
+  }
+
+  const hasDateFilter = Boolean(startDate || endDate);
+  const todayStr = todayISO();
+  let detectedPreset = 'ALL';
+  if (hasDateFilter) {
+    if (startDate === todayStr && endDate === todayStr) detectedPreset = 'TODAY';
+    else if (startDate === getPresetStartDateISO('WEEK') && endDate === todayStr) detectedPreset = 'WEEK';
+    else if (startDate === getPresetStartDateISO('30D') && endDate === todayStr) detectedPreset = '30D';
+    else if (startDate === getPresetStartDateISO('MONTH') && endDate === todayStr) detectedPreset = 'MONTH';
+    else detectedPreset = 'CUSTOM';
+  }
+  activeReportPreset = detectedPreset;
+
+  document.querySelectorAll('#report-date-presets .chip').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset?.preset === activeReportPreset);
+  });
+
+  const isInDateRange = (fechaStr) => {
+    if (!hasDateFilter) return true;
+    const f = String(fechaStr || '').trim();
+    if (!f) return false;
+    if (startDate && f < startDate) return false;
+    if (endDate && f > endDate) return false;
+    return true;
+  };
+
+  let rangeHumanLabel = 'Todo el historial';
+  if (hasDateFilter) {
+    if (detectedPreset === 'TODAY') rangeHumanLabel = `Hoy (${formatDateDMY(startDate)})`;
+    else if (detectedPreset === 'WEEK') rangeHumanLabel = 'Últimos 7 días';
+    else if (detectedPreset === '30D') rangeHumanLabel = 'Últimos 30 días';
+    else if (detectedPreset === 'MONTH') rangeHumanLabel = 'Este mes';
+    else if (startDate && endDate && startDate === endDate) rangeHumanLabel = formatDateDMY(startDate);
+    else if (startDate && endDate) rangeHumanLabel = `${formatDateDMY(startDate)} → ${formatDateDMY(endDate)}`;
+    else if (startDate) rangeHumanLabel = `Desde ${formatDateDMY(startDate)}`;
+    else rangeHumanLabel = `Hasta ${formatDateDMY(endDate)}`;
   }
 
   populateReportZoneDropdown();
   const selZoneEl = document.getElementById('report-zone-filter');
   activeReportZone = selZoneEl ? (selZoneEl.value || 'TODAS') : 'TODAS';
 
+  const typeFilter = document.getElementById('movs-type-filter')?.value || 'TODOS';
   const incContado = document.getElementById('chk-sum-contado')?.checked ?? true;
   const incCredito = document.getElementById('chk-sum-credito')?.checked ?? true;
   const incPedido = document.getElementById('chk-sum-pedido')?.checked ?? true;
@@ -5091,7 +5373,7 @@ function renderMovements() {
   const zoneSalesMap = {};
 
   (db.movs || []).forEach(m => {
-    if (m.fecha < startDate || m.fecha > endDate) return;
+    if (!isInDateRange(m.fecha)) return;
     const monto = Number(m.monto) || 0;
     const normTipo = normalizeOpType(m.tipo);
     const zona = resolveOperationZona(m);
@@ -5111,7 +5393,7 @@ function renderMovements() {
   });
 
   (db.orders || []).forEach(o => {
-    if (o.fecha < startDate || o.fecha > endDate) return;
+    if (!isInDateRange(o.fecha)) return;
     const monto = Number(o.totalEstimado) || 0;
     const zona = resolveOperationZona(o);
 
@@ -5162,11 +5444,44 @@ function renderMovements() {
     document.getElementById('report-pedido-monto').textContent = fmtMoney(rangePedido);
     document.getElementById('report-pedido-count').textContent = `${rangePedidoCount} ${rangePedidoCount === 1 ? 'pedido' : 'pedidos'}`;
 
-    document.getElementById('report-range-label').textContent = startDate === endDate ? formatDateDMY(startDate) : `${formatDateDMY(startDate)} → ${formatDateDMY(endDate)}`;
+    document.getElementById('report-range-label').textContent = rangeHumanLabel;
 
-    document.getElementById('card-chk-contado')?.classList.toggle('report-card-off', !incContado);
-    document.getElementById('card-chk-credito')?.classList.toggle('report-card-off', !incCredito);
-    document.getElementById('card-chk-pedido')?.classList.toggle('report-card-off', !incPedido);
+    const cardContado = document.getElementById('card-chk-contado');
+    const cardCredito = document.getElementById('card-chk-credito');
+    const cardPedido = document.getElementById('card-chk-pedido');
+    if (cardContado) {
+      cardContado.classList.toggle('report-card-off', !incContado);
+      cardContado.classList.toggle('is-kpi-highlighted', typeFilter === 'VENTAS' || typeFilter === 'VENTA CONTADO');
+      cardContado.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'VENTAS' && typeFilter !== 'VENTA CONTADO');
+    }
+    if (cardCredito) {
+      cardCredito.classList.toggle('report-card-off', !incCredito);
+      cardCredito.classList.toggle('is-kpi-highlighted', typeFilter === 'VENTAS' || typeFilter === 'VENTA A CREDITO');
+      cardCredito.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'VENTAS' && typeFilter !== 'VENTA A CREDITO');
+    }
+    if (cardPedido) {
+      cardPedido.classList.toggle('report-card-off', !incPedido);
+      cardPedido.classList.toggle('is-kpi-highlighted', typeFilter === 'PEDIDO');
+      cardPedido.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'PEDIDO');
+    }
+  }
+
+  const activeChipEl = document.getElementById('report-active-filter-chip');
+  if (activeChipEl) {
+    const typeLabelMap = {
+      TODOS: '',
+      VENTAS: 'Solo Ventas',
+      'VENTA CONTADO': 'Solo Contado',
+      'VENTA A CREDITO': 'Solo Crédito',
+      PEDIDO: 'Solo Pedidos',
+      'ABONO / PAGO': 'Solo Abonos'
+    };
+    const chipParts = [
+      rangeHumanLabel,
+      activeReportZone === 'TODAS' ? 'Todas las zonas' : activeReportZone
+    ];
+    if (typeLabelMap[typeFilter]) chipParts.push(typeLabelMap[typeFilter]);
+    activeChipEl.textContent = chipParts.join(' · ');
   }
 
   const zoneListEl = document.getElementById('sales-by-zone-list');
@@ -5191,32 +5506,13 @@ function renderMovements() {
   const tbody = document.getElementById('all-movs-body');
   if (!tbody) return;
 
-  const q = (document.getElementById('movs-history-search')?.value || '').toLowerCase();
+  const qRaw = (document.getElementById('movs-history-search')?.value || '').trim();
+  const q = stripAccents(qRaw).toLowerCase();
   toggleSearchClearBtn('movs-history-search');
-  const typeFilter = document.getElementById('movs-type-filter')?.value || 'TODOS';
-  const onlySelectedRange = document.getElementById('filter-movs-by-range')?.checked || false;
-
-  const todayStr = todayISO();
-  let activeHistoryPreset = 'ALL';
-  if (onlySelectedRange) {
-    if (startDate === todayStr && endDate === todayStr) activeHistoryPreset = 'TODAY';
-    else if (startDate === getPresetStartDateISO('WEEK') && endDate === todayStr) activeHistoryPreset = 'WEEK';
-    else if (startDate === getPresetStartDateISO('30D') && endDate === todayStr) activeHistoryPreset = '30D';
-    else activeHistoryPreset = 'CUSTOM';
-  }
-
-  document.querySelectorAll('#history-date-presets .chip').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset?.preset === activeHistoryPreset);
-  });
-
-  const historyDatePicker = document.getElementById('history-date-picker');
-  if (historyDatePicker) {
-    historyDatePicker.value = (onlySelectedRange && startDate === endDate) ? startDate : '';
-  }
 
   const unifiedList = getUnifiedOperationsList().filter(item => {
     const itemFecha = item.fecha || '';
-    if (onlySelectedRange && (!itemFecha || itemFecha < startDate || itemFecha > endDate)) return false;
+    if (hasDateFilter && !isInDateRange(itemFecha)) return false;
     if (activeReportZone !== 'TODAS' && item.zona !== activeReportZone) return false;
 
     const normTipo = normalizeOpType(item.tipo);
@@ -5227,7 +5523,7 @@ function renderMovements() {
     if (typeFilter === 'ABONO / PAGO' && normTipo !== 'ABONO / PAGO') return false;
 
     if (q) {
-      const hay = `${item.barberia} ${item.barbero} ${item.zona || ''} ${item.detalle} ${getOpTypeLabel(item.tipo)} ${itemFecha} ${formatDateDMY(itemFecha)}`.toLowerCase();
+      const hay = stripAccents(`${item.barberia} ${item.barbero} ${item.zona || ''} ${item.detalle} ${getOpTypeLabel(item.tipo)} ${itemFecha} ${formatDateDMY(itemFecha)}`).toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -5236,15 +5532,7 @@ function renderMovements() {
   const historyCountEl = document.getElementById('movs-history-count');
   if (historyCountEl) {
     const opsCountLabel = `${unifiedList.length} ${unifiedList.length === 1 ? 'operación' : 'operaciones'}`;
-    let rangeTag = '';
-    if (onlySelectedRange) {
-      if (activeHistoryPreset === 'TODAY') rangeTag = `Hoy (${formatDateDMY(startDate)})`;
-      else if (activeHistoryPreset === 'WEEK') rangeTag = 'Últimos 7 días';
-      else if (activeHistoryPreset === '30D') rangeTag = 'Últimos 30 días';
-      else if (startDate === endDate) rangeTag = formatDateDMY(startDate);
-      else rangeTag = `${formatDateDMY(startDate)} → ${formatDateDMY(endDate)}`;
-    }
-    historyCountEl.textContent = rangeTag ? `${opsCountLabel} · ${rangeTag}` : opsCountLabel;
+    historyCountEl.textContent = hasDateFilter ? `${opsCountLabel} · ${rangeHumanLabel}` : opsCountLabel;
   }
 
   tbody.innerHTML = unifiedList.length ? unifiedList.map(m => {
@@ -5652,6 +5940,7 @@ function resetQuickOrderForm() {
   if (document.getElementById('quick-order-detail')) document.getElementById('quick-order-detail').value = '';
   if (document.getElementById('quick-order-total')) document.getElementById('quick-order-total').value = 0;
   if (document.getElementById('quick-order-nota')) document.getElementById('quick-order-nota').value = '';
+  hideSuggestionBox('quick-order-client-suggestions');
 }
 
 async function saveQuickOrder(e) {
@@ -6682,7 +6971,7 @@ function renderInventory() {
       const flashVentaCls = isInvCellFlashing(i.codigo, 'venta') ? 'inv-cell-flash' : '';
       const flashProfitCls = (flashCostoCls || flashVentaCls) ? 'inv-cell-flash' : '';
       const comboSub = isCombo ? renderComboComponentsText(i) : '';
-      const editAction = isCombo ? `openComboModal('${safeCode}')` : `openProductModal('${safeCode}')`;
+      const editAction = `openProductModal('${safeCode}')`;
 
       return `
         <tr class="${isChecked ? 'inv-row-selected' : ''} ${isCombo ? 'inv-row-combo' : ''}">
@@ -6748,7 +7037,7 @@ function renderInventory() {
       const gan = ventaNum - costoNum;
       const profitTileState = costoNum <= 0 ? '' : (gan > 0 ? 'is-positive' : (gan < 0 ? 'is-negative' : ''));
       const comboSub = isCombo ? renderComboComponentsText(i) : '';
-      const editAction = isCombo ? `openComboModal('${safeCode}')` : `openProductModal('${safeCode}')`;
+      const editAction = `openProductModal('${safeCode}')`;
 
       return `
         <div class="inv-card ${isChecked ? 'inv-card-selected' : ''} ${isCombo ? 'inv-card-combo' : ''}">
@@ -8350,40 +8639,94 @@ function updateProductModalProfitPreview() {
   el.innerHTML = `Por cada unidad ganás <strong class="${cls}">${ganUnitTxt}${pctStr}</strong>. Con tu stock actual de <strong>${stock}</strong> unidades, tu ganancia total estimada es <strong class="${cls}">${ganTotalTxt}</strong>.`;
 }
 
+function setProductModalMode(mode = 'SINGLE') {
+  const normalized = mode === 'COMBO' ? 'COMBO' : 'SINGLE';
+  const modeInput = document.getElementById('prod-modal-mode');
+  if (modeInput) modeInput.value = normalized;
+
+  const btnSingle = document.getElementById('prod-mode-btn-single');
+  const btnCombo = document.getElementById('prod-mode-btn-combo');
+  if (btnSingle) btnSingle.classList.toggle('active', normalized === 'SINGLE');
+  if (btnCombo) btnCombo.classList.toggle('active', normalized === 'COMBO');
+
+  const stockGroup = document.getElementById('prod-stock-group');
+  const stockInput = document.getElementById('prod-stock');
+  const costoGroup = document.getElementById('prod-costo-group');
+  const comboSection = document.getElementById('prod-combo-section');
+  const singleProfit = document.getElementById('prod-profit-preview');
+  const comboSummary = document.getElementById('combo-live-summary');
+  const nombreLabel = document.getElementById('prod-nombre-label');
+  const ventaLabel = document.getElementById('prod-venta-label');
+  const fotoLabel = document.getElementById('prod-foto-section-label');
+  const submitBtn = document.getElementById('prod-save-submit-btn');
+  const editCode = (document.getElementById('edit-prod-original-code')?.value || '').trim();
+
+  if (normalized === 'COMBO') {
+    if (stockGroup) stockGroup.style.display = 'none';
+    if (stockInput) stockInput.required = false;
+    if (costoGroup) costoGroup.style.display = 'none';
+    if (comboSection) comboSection.style.display = 'block';
+    if (singleProfit) singleProfit.style.display = 'none';
+    if (comboSummary) comboSummary.style.display = 'block';
+    if (nombreLabel) nombreLabel.textContent = 'Nombre del Combo / Pack *';
+    if (ventaLabel) ventaLabel.textContent = 'Precio de Venta del Combo ($) *';
+    if (fotoLabel) fotoLabel.textContent = 'Foto del Combo (opcional)';
+    if (submitBtn) submitBtn.textContent = editCode ? 'Guardar Cambios del Combo' : 'Guardar Combo';
+    renderComboComponentsList();
+  } else {
+    if (stockGroup) stockGroup.style.display = 'flex';
+    if (stockInput) stockInput.required = true;
+    if (costoGroup) costoGroup.style.display = 'flex';
+    if (comboSection) comboSection.style.display = 'none';
+    if (singleProfit) singleProfit.style.display = 'block';
+    if (comboSummary) comboSummary.style.display = 'none';
+    if (nombreLabel) nombreLabel.textContent = 'Nombre del Producto *';
+    if (ventaLabel) ventaLabel.textContent = 'A cuánto lo vendés · Venta ($) *';
+    if (fotoLabel) fotoLabel.textContent = 'Foto del Producto (opcional)';
+    if (submitBtn) submitBtn.textContent = editCode ? 'Guardar Cambios' : 'Guardar Artículo';
+    updateProductModalProfitPreview();
+  }
+}
+
+function onProductModalPriceInput() {
+  const mode = document.getElementById('prod-modal-mode')?.value === 'COMBO' ? 'COMBO' : 'SINGLE';
+  if (mode === 'COMBO') updateComboModalSummary();
+  else updateProductModalProfitPreview();
+}
+
 function resetProductModalForm() {
   const form = document.getElementById('product-form');
   if (form) form.reset();
   if (document.getElementById('edit-prod-original-code')) document.getElementById('edit-prod-original-code').value = '';
+  if (document.getElementById('prod-modal-mode')) document.getElementById('prod-modal-mode').value = 'SINGLE';
   if (document.getElementById('prod-codigo')) document.getElementById('prod-codigo').value = '';
   if (document.getElementById('prod-nombre')) document.getElementById('prod-nombre').value = '';
   if (document.getElementById('prod-stock')) document.getElementById('prod-stock').value = 0;
   if (document.getElementById('prod-costo')) document.getElementById('prod-costo').value = 0;
   if (document.getElementById('prod-venta')) document.getElementById('prod-venta').value = 0;
   if (document.getElementById('prod-foto-input')) document.getElementById('prod-foto-input').value = '';
+  if (document.getElementById('combo-comp-search')) document.getElementById('combo-comp-search').value = '';
+  if (document.getElementById('combo-comp-qty')) document.getElementById('combo-comp-qty').value = 1;
+  hideSuggestionBox('combo-comp-suggestions');
   const delBtn = document.getElementById('prod-delete-btn');
   if (delBtn) delBtn.style.display = 'none';
   currentProductModalFoto = '';
+  currentComboComponents = [];
   renderProductModalPhotoPreview();
-  updateProductModalProfitPreview();
+  setProductModalMode('SINGLE');
 }
 
-function openProductModal(codigo = null) {
-  if (codigo) {
-    const existing = db.inv.find(x => x.codigo === codigo);
-    if (existing && isInvCombo(existing)) {
-      openComboModal(codigo);
-      return;
-    }
-  }
-
-  document.getElementById('product-modal').style.display = 'flex';
+function openProductModal(codigo = null, forcedMode = null) {
+  resetProductModalForm();
   const delBtn = document.getElementById('prod-delete-btn');
   const fotoInput = document.getElementById('prod-foto-input');
   if (fotoInput) fotoInput.value = '';
+
   if (codigo) {
     const prod = db.inv.find(x => x.codigo === codigo);
     if (!prod) return;
-    document.getElementById('product-modal-title').textContent = '✏️ Editar Artículo de Stock';
+    const isCombo = isInvCombo(prod);
+    document.getElementById('product-modal-title').textContent = isCombo ? '✏️ Editar Combo de Inventario' : '✏️ Editar Artículo de Stock';
     document.getElementById('edit-prod-original-code').value = prod.codigo;
     document.getElementById('prod-codigo').value = prod.codigo;
     document.getElementById('prod-nombre').value = prod.producto;
@@ -8391,64 +8734,130 @@ function openProductModal(codigo = null) {
     const costoEl = document.getElementById('prod-costo');
     if (costoEl) costoEl.value = Math.max(0, Number(prod.costo) || 0);
     document.getElementById('prod-venta').value = Math.max(0, Number(prod.venta) || 0);
-    if (delBtn) delBtn.style.display = 'block';
+    if (delBtn) {
+      delBtn.style.display = 'block';
+      delBtn.textContent = isCombo ? '🗑️ Eliminar combo' : '🗑️ Eliminar artículo';
+    }
     currentProductModalFoto = prod.foto || '';
+    currentComboComponents = isCombo ? JSON.parse(JSON.stringify(prod.components || [])) : [];
     renderProductModalPhotoPreview();
-    updateProductModalProfitPreview();
+    setProductModalMode(isCombo ? 'COMBO' : 'SINGLE');
   } else {
-    document.getElementById('product-modal-title').textContent = 'Nuevo Artículo de Stock';
-    resetProductModalForm();
+    const mode = forcedMode === 'COMBO' ? 'COMBO' : 'SINGLE';
+    document.getElementById('product-modal-title').textContent = mode === 'COMBO' ? '🎁 Nuevo Combo / Pack' : 'Nuevo Artículo de Stock';
+    document.getElementById('prod-codigo').value = getNextProductCode(db.inv);
     if (delBtn) delBtn.style.display = 'none';
-    updateProductModalProfitPreview();
+    setProductModalMode(mode);
   }
+
+  document.getElementById('product-modal').style.display = 'flex';
+}
+
+function openComboModal(codigo = null) {
+  openProductModal(codigo, 'COMBO');
 }
 
 function saveProduct(e) {
   e.preventDefault();
+  const mode = document.getElementById('prod-modal-mode')?.value === 'COMBO' ? 'COMBO' : 'SINGLE';
   const originalCode = document.getElementById('edit-prod-original-code').value;
   const customCode = document.getElementById('prod-codigo').value.trim().toUpperCase();
   const nombre = document.getElementById('prod-nombre').value.trim().toUpperCase();
-  const stock = Number(document.getElementById('prod-stock').value) || 0;
-  const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
   const venta = Math.max(0, Number(document.getElementById('prod-venta').value) || 0);
 
-  if (originalCode) {
-    const prod = db.inv.find(x => x.codigo === originalCode);
-    if (prod) {
-      const nextCode = customCode || originalCode;
-      if (nextCode !== originalCode) {
-        (db.inv || []).forEach(c => {
-          if (isInvCombo(c) && Array.isArray(c.components)) {
-            c.components.forEach(comp => {
-              if (comp.codigo === originalCode) comp.codigo = nextCode;
-            });
-          }
-        });
-      }
-      prod.codigo = nextCode;
-      prod.producto = nombre;
-      prod.stock = stock;
-      prod.costo = costo;
-      prod.venta = venta;
-      if (currentProductModalFoto) prod.foto = currentProductModalFoto;
-      else delete prod.foto;
+  if (!nombre) {
+    showToast('Ingresá el nombre del artículo');
+    document.getElementById('prod-nombre')?.focus();
+    return;
+  }
+
+  if (mode === 'COMBO') {
+    if (!currentComboComponents.length) {
+      showToast('Agregá al menos 1 producto existente al combo');
+      document.getElementById('combo-comp-search')?.focus();
+      return;
     }
-    syncComboDerivedFields();
-    showInvStockFeedback(`✅ Stock actualizado (${nombre}: ${stock} u.)`);
-    showToast('✅ Artículo actualizado');
+    const cleanComponents = currentComboComponents.map(c => ({
+      codigo: String(c.codigo).trim().toUpperCase(),
+      producto: String(c.producto).trim().toUpperCase(),
+      qty: Math.max(1, Math.round(Number(c.qty) || 1))
+    }));
+
+    if (originalCode) {
+      const prod = db.inv.find(x => x.codigo === originalCode);
+      if (prod) {
+        prod.codigo = customCode || originalCode;
+        prod.producto = nombre;
+        prod.isCombo = true;
+        prod.components = cleanComponents;
+        prod.venta = venta;
+        if (currentProductModalFoto) prod.foto = currentProductModalFoto;
+        else delete prod.foto;
+      }
+      syncComboDerivedFields();
+      showInvStockFeedback(`✅ Combo actualizado (${nombre})`);
+      showToast('✅ Combo actualizado');
+    } else {
+      const newCode = (customCode && !db.inv.some(p => p.codigo === customCode)) ? customCode : getNextProductCode(db.inv);
+      const newCombo = {
+        codigo: newCode,
+        producto: nombre,
+        isCombo: true,
+        components: cleanComponents,
+        costo: 0,
+        venta,
+        stock: 0
+      };
+      if (currentProductModalFoto) newCombo.foto = currentProductModalFoto;
+      db.inv.unshift(newCombo);
+      syncComboDerivedFields();
+      showInvStockFeedback(`✅ Combo creado (${nombre}: ${getComboAvailableStock(newCombo)} disponibles)`);
+      showToast('✅ Combo creado en inventario');
+    }
   } else {
-    const newCode = customCode || getNextProductCode(db.inv);
-    const newProd = {
-      codigo: newCode,
-      producto: nombre,
-      stock,
-      costo,
-      venta
-    };
-    if (currentProductModalFoto) newProd.foto = currentProductModalFoto;
-    db.inv.unshift(newProd);
-    showInvStockFeedback(`✅ Producto agregado al stock (${nombre}: ${stock} u.)`);
-    showToast('✅ Producto agregado al stock');
+    const stock = Number(document.getElementById('prod-stock').value) || 0;
+    const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
+
+    if (originalCode) {
+      const prod = db.inv.find(x => x.codigo === originalCode);
+      if (prod) {
+        const nextCode = customCode || originalCode;
+        if (nextCode !== originalCode) {
+          (db.inv || []).forEach(c => {
+            if (isInvCombo(c) && Array.isArray(c.components)) {
+              c.components.forEach(comp => {
+                if (comp.codigo === originalCode) comp.codigo = nextCode;
+              });
+            }
+          });
+        }
+        prod.codigo = nextCode;
+        prod.producto = nombre;
+        delete prod.isCombo;
+        delete prod.components;
+        prod.stock = stock;
+        prod.costo = costo;
+        prod.venta = venta;
+        if (currentProductModalFoto) prod.foto = currentProductModalFoto;
+        else delete prod.foto;
+      }
+      syncComboDerivedFields();
+      showInvStockFeedback(`✅ Stock actualizado (${nombre}: ${stock} u.)`);
+      showToast('✅ Artículo actualizado');
+    } else {
+      const newCode = (customCode && !db.inv.some(p => p.codigo === customCode)) ? customCode : getNextProductCode(db.inv);
+      const newProd = {
+        codigo: newCode,
+        producto: nombre,
+        stock,
+        costo,
+        venta
+      };
+      if (currentProductModalFoto) newProd.foto = currentProductModalFoto;
+      db.inv.unshift(newProd);
+      showInvStockFeedback(`✅ Producto agregado al stock (${nombre}: ${stock} u.)`);
+      showToast('✅ Producto agregado al stock');
+    }
   }
 
   resetProductModalForm();
@@ -8476,83 +8885,7 @@ function deleteProductFromModal() {
   }
 }
 
-/* --- COMBOS DINÁMICOS EN INVENTARIO --- */
-function getNextComboCode(list = db.inv) {
-  let maxNum = 0;
-  const used = new Set();
-  (list || []).forEach(p => {
-    const code = String(p.codigo || '').trim().toUpperCase();
-    if (code) used.add(code);
-    const m = code.match(/^CMB-(\d+)$/i);
-    if (m) {
-      const n = Number(m[1]);
-      if (Number.isFinite(n) && n > maxNum) maxNum = n;
-    }
-  });
-  let nextNum = maxNum + 1;
-  let candidate = 'CMB-' + String(nextNum).padStart(3, '0');
-  while (used.has(candidate)) {
-    nextNum++;
-    candidate = 'CMB-' + String(nextNum).padStart(3, '0');
-  }
-  return candidate;
-}
-
-function populateComboProductSelect() {
-  const sel = document.getElementById('combo-comp-select');
-  if (!sel) return;
-  const physicalProducts = (db.inv || []).filter(p => !isInvCombo(p));
-  if (!physicalProducts.length) {
-    sel.innerHTML = '<option value="">No hay productos físicos cargados aún</option>';
-    return;
-  }
-  sel.innerHTML = physicalProducts
-    .map(p => `<option value="${escapeAttr(p.codigo)}">${escapeAttr(p.producto)} (${escapeAttr(p.codigo)} · Stock: ${Number(p.stock) || 0} u.)</option>`)
-    .join('');
-}
-
-function renderComboModalPhotoPreview() {
-  const wrap = document.getElementById('combo-foto-preview-wrap');
-  const img = document.getElementById('combo-foto-preview-img');
-  const lbl = document.getElementById('combo-foto-btn-label');
-  if (!wrap || !img) return;
-  if (currentComboModalFoto) {
-    img.src = currentComboModalFoto;
-    wrap.style.display = 'inline-flex';
-    if (lbl) lbl.textContent = 'Cambiar foto';
-  } else {
-    img.src = '';
-    wrap.style.display = 'none';
-    if (lbl) lbl.textContent = 'Subir foto';
-  }
-}
-
-async function handleComboImageSelect(event) {
-  const file = event.target.files && event.target.files[0];
-  if (!file) return;
-  try {
-    currentComboModalFoto = await compressProductImage(file);
-    renderComboModalPhotoPreview();
-    showToast('📷 Foto del combo lista');
-  } catch (err) {
-    console.error('Error procesando foto de combo:', err);
-    showToast('No se pudo procesar la imagen');
-  } finally {
-    event.target.value = '';
-  }
-}
-
-function removeComboModalPhoto() {
-  currentComboModalFoto = '';
-  const input = document.getElementById('combo-foto-input');
-  if (input) input.value = '';
-  renderComboModalPhotoPreview();
-}
-
-function openCurrentComboModalLightbox() {
-  if (currentComboModalFoto) openLightbox(currentComboModalFoto);
-}
-
+/* --- COMBOS DINÁMICOS EN INVENTARIO (INTEGRADOS EN MODAL DE PRODUCTO) --- */
 function renderComboComponentsList() {
   const listEl = document.getElementById('combo-components-list');
   if (!listEl) return;
@@ -8586,24 +8919,38 @@ function renderComboComponentsList() {
   updateComboModalSummary();
 }
 
-function addComboComponentRow() {
-  const sel = document.getElementById('combo-comp-select');
+function addComboComponentRow(forcedCode = null) {
+  const searchEl = document.getElementById('combo-comp-search');
   const qtyEl = document.getElementById('combo-comp-qty');
-  const codigo = sel ? sel.value : '';
+  const raw = (forcedCode || searchEl?.value || '').trim();
   const qty = Math.max(1, Math.round(Number(qtyEl?.value) || 1));
-  if (!codigo) {
-    showToast('Primero tenés que tener productos cargados en el stock');
+
+  if (!raw) {
+    showToast('Buscá y seleccioná un producto del stock');
+    if (searchEl) searchEl.focus();
     return;
   }
-  const prod = (db.inv || []).find(p => p.codigo === codigo && !isInvCombo(p));
-  if (!prod) return;
+
+  const code = raw.split('|')[0].trim().toUpperCase();
+  let prod = (db.inv || []).find(p => !isInvCombo(p) && String(p.codigo || '').toUpperCase() === code);
+  if (!prod) {
+    const matches = findProductSuggestions(raw, 1, { excludeCombos: true });
+    if (matches.length) prod = matches[0].product;
+  }
+  if (!prod) {
+    showToast('No se encontró un producto físico coincidente');
+    return;
+  }
 
   const existing = currentComboComponents.find(c => c.codigo === prod.codigo);
   if (existing) existing.qty += qty;
   else currentComboComponents.push({ codigo: prod.codigo, producto: prod.producto, qty });
 
+  if (searchEl) searchEl.value = '';
   if (qtyEl) qtyEl.value = 1;
+  hideSuggestionBox('combo-comp-suggestions');
   renderComboComponentsList();
+  if (searchEl) searchEl.focus();
 }
 
 function updateComboComponentQty(idx, delta) {
@@ -8631,7 +8978,7 @@ function updateComboModalSummary() {
   const tempCombo = { isCombo: true, components: currentComboComponents };
   const avail = getComboAvailableStock(tempCombo);
   const costoTotal = computeComboCost(tempCombo);
-  const venta = Math.max(0, Number(document.getElementById('combo-venta')?.value) || 0);
+  const venta = Math.max(0, Number(document.getElementById('prod-venta')?.value) || 0);
   const ganancia = venta - costoTotal;
   const marginPct = calcInvMarginPct(costoTotal, venta);
   const pctStr = marginPct !== null ? ` (${marginPct > 0 ? '+' : ''}${marginPct}%)` : '';
@@ -8646,113 +8993,6 @@ function updateComboModalSummary() {
     <div>💵 Costo sumado de componentes: <strong>${costoTotal > 0 ? fmtMoney(costoTotal) : '$0 (sin costos cargados)'}</strong></div>
     <div>📈 Ganancia estimada por combo: <strong class="${ganCls}">${costoTotal > 0 ? `${ganancia > 0 ? '+' : ''}${fmtInvProfit(ganancia)}${pctStr}` : '—'}</strong></div>
   `;
-}
-
-function resetComboModalForm() {
-  const form = document.getElementById('combo-form');
-  if (form) form.reset();
-  if (document.getElementById('edit-combo-original-code')) document.getElementById('edit-combo-original-code').value = '';
-  if (document.getElementById('combo-codigo')) document.getElementById('combo-codigo').value = '';
-  if (document.getElementById('combo-nombre')) document.getElementById('combo-nombre').value = '';
-  if (document.getElementById('combo-venta')) document.getElementById('combo-venta').value = 0;
-  if (document.getElementById('combo-comp-qty')) document.getElementById('combo-comp-qty').value = 1;
-  if (document.getElementById('combo-foto-input')) document.getElementById('combo-foto-input').value = '';
-  const delBtn = document.getElementById('combo-delete-btn');
-  if (delBtn) delBtn.style.display = 'none';
-  currentComboComponents = [];
-  currentComboModalFoto = '';
-  renderComboModalPhotoPreview();
-  renderComboComponentsList();
-}
-
-function openComboModal(codigo = null) {
-  populateComboProductSelect();
-  const delBtn = document.getElementById('combo-delete-btn');
-  const fotoInput = document.getElementById('combo-foto-input');
-  if (fotoInput) fotoInput.value = '';
-
-  if (codigo) {
-    const combo = db.inv.find(x => x.codigo === codigo && isInvCombo(x));
-    if (!combo) return;
-    document.getElementById('combo-modal-title').textContent = '✏️ Editar Combo de Inventario';
-    document.getElementById('edit-combo-original-code').value = combo.codigo;
-    document.getElementById('combo-codigo').value = combo.codigo;
-    document.getElementById('combo-nombre').value = combo.producto;
-    document.getElementById('combo-venta').value = Math.max(0, Number(combo.venta) || 0);
-    currentComboComponents = JSON.parse(JSON.stringify(combo.components || []));
-    currentComboModalFoto = combo.foto || '';
-    if (delBtn) delBtn.style.display = 'block';
-    renderComboModalPhotoPreview();
-    renderComboComponentsList();
-  } else {
-    resetComboModalForm();
-    document.getElementById('combo-modal-title').textContent = '🎁 Nuevo Combo de Inventario';
-    document.getElementById('combo-codigo').value = getNextComboCode();
-  }
-
-  document.getElementById('combo-modal').style.display = 'flex';
-}
-
-function saveCombo(e) {
-  e.preventDefault();
-  if (!currentComboComponents.length) {
-    showToast('Agregá al menos 1 producto existente al combo');
-    return;
-  }
-
-  const originalCode = document.getElementById('edit-combo-original-code').value;
-  const customCode = document.getElementById('combo-codigo').value.trim().toUpperCase();
-  const nombre = document.getElementById('combo-nombre').value.trim().toUpperCase();
-  const venta = Math.max(0, Number(document.getElementById('combo-venta').value) || 0);
-  const cleanComponents = currentComboComponents.map(c => ({
-    codigo: String(c.codigo).trim().toUpperCase(),
-    producto: String(c.producto).trim().toUpperCase(),
-    qty: Math.max(1, Math.round(Number(c.qty) || 1))
-  }));
-
-  if (originalCode) {
-    const combo = db.inv.find(x => x.codigo === originalCode);
-    if (combo) {
-      combo.codigo = customCode || originalCode;
-      combo.producto = nombre;
-      combo.isCombo = true;
-      combo.components = cleanComponents;
-      combo.venta = venta;
-      if (currentComboModalFoto) combo.foto = currentComboModalFoto;
-      else delete combo.foto;
-    }
-    syncComboDerivedFields();
-    showInvStockFeedback(`✅ Combo actualizado (${nombre})`);
-    showToast('✅ Combo actualizado');
-  } else {
-    const newCode = (customCode && !db.inv.some(p => p.codigo === customCode)) ? customCode : getNextComboCode(db.inv);
-    const newCombo = {
-      codigo: newCode,
-      producto: nombre,
-      isCombo: true,
-      components: cleanComponents,
-      costo: 0,
-      venta,
-      stock: 0
-    };
-    if (currentComboModalFoto) newCombo.foto = currentComboModalFoto;
-    db.inv.unshift(newCombo);
-    syncComboDerivedFields();
-    showInvStockFeedback(`✅ Combo creado (${nombre}: ${getComboAvailableStock(newCombo)} disponibles)`);
-    showToast('✅ Combo creado en inventario');
-  }
-
-  resetComboModalForm();
-  closeModal('combo-modal');
-  persistData();
-}
-
-function deleteComboFromModal() {
-  const originalCode = document.getElementById('edit-combo-original-code')?.value;
-  if (!originalCode) return;
-  if (deleteProduct(originalCode)) {
-    closeModal('combo-modal');
-  }
 }
 
 /* --- FACTURAS DE LAS 3 EMPRESAS (WMARK, VGR, MOSKU) --- */
@@ -8929,6 +9169,7 @@ function resetInvoiceModalForm() {
   if (document.getElementById('invoice-fecha')) document.getElementById('invoice-fecha').value = todayISO();
   if (document.getElementById('invoice-numero')) document.getElementById('invoice-numero').value = '';
   if (document.getElementById('invoice-estado')) document.getElementById('invoice-estado').value = 'PAGADA';
+  hideSuggestionBox('invoice-client-suggestions');
   document.querySelectorAll('#invoice-brand-selector .brand-select-btn').forEach(btn => btn.classList.remove('active'));
   const errEl = document.getElementById('invoice-brand-error');
   if (errEl) errEl.style.display = 'none';
@@ -9119,6 +9360,7 @@ function openUpdatesModal() {
 }
 
 function closeModal(id) {
+  hideAllSuggestionDropdowns();
   if (id === 'client-modal') {
     returnNewClientToSaleForm = false;
     resetClientModalForm();
@@ -9126,8 +9368,6 @@ function closeModal(id) {
     resetDeudaBaseModalForm();
   } else if (id === 'product-modal') {
     resetProductModalForm();
-  } else if (id === 'combo-modal') {
-    resetComboModalForm();
   } else if (id === 'quick-add-stock-modal') {
     resetQuickAddStockForm();
   } else if (id === 'inv-import-modal') {
