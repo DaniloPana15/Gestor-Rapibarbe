@@ -248,6 +248,14 @@ function ensureDbArrays() {
   if (!Array.isArray(db.clients)) db.clients = [];
   if (!Array.isArray(db.movs)) db.movs = [];
   if (!Array.isArray(db.inv)) db.inv = [];
+  else {
+    db.inv.forEach(p => {
+      if (p && typeof p === 'object') {
+        p.costo = Math.max(0, Number(p.costo) || 0);
+        p.venta = Math.max(0, Number(p.venta) || 0);
+      }
+    });
+  }
   if (!Array.isArray(db.orders)) db.orders = [];
   if (!Array.isArray(db.tasks)) db.tasks = [];
 }
@@ -5896,7 +5904,7 @@ function pruneInvSelection() {
 
 function setInvSummaryScope(scope) {
   activeInvSummaryScope = scope === 'SELECTED' ? 'SELECTED' : 'ALL';
-  renderInventorySummary();
+  renderInventory();
 }
 
 function setInvSummaryBasis(basis) {
@@ -5918,7 +5926,6 @@ function toggleInvRowSelection(codigo, checked) {
     activeInvSummaryScope = 'SELECTED';
   } else {
     selectedInvCodes.delete(code);
-    if (selectedInvCodes.size === 0) activeInvSummaryScope = 'ALL';
   }
   renderInventory();
 }
@@ -5933,8 +5940,6 @@ function toggleSelectAllVisibleInv(checked) {
   });
   if (checked && selectedInvCodes.size > 0) {
     activeInvSummaryScope = 'SELECTED';
-  } else if (selectedInvCodes.size === 0) {
-    activeInvSummaryScope = 'ALL';
   }
   renderInventory();
 }
@@ -5949,18 +5954,34 @@ function renderInventorySummary(filteredItemsArg = null) {
     ? (db.inv || []).filter(i => selectedInvCodes.has(String(i.codigo || '')))
     : visibleItems;
 
+  const invTabEl = document.getElementById('tab-inventario');
+  if (invTabEl) invTabEl.classList.toggle('inv-selection-active', isSelectedScope);
+
   const scopeAllBtn = document.getElementById('inv-scope-all-btn');
   const scopeSelBtn = document.getElementById('inv-scope-selected-btn');
   const clearSelBtn = document.getElementById('inv-clear-selection-btn');
   const selCountEl = document.getElementById('inv-selected-count');
-  const emptyHintEl = document.getElementById('inv-selection-empty-hint');
+  const selBarEl = document.getElementById('inv-selection-bar');
+  const selBarTextEl = document.getElementById('inv-selection-bar-text');
+  const selBarClearBtn = document.getElementById('inv-bar-clear-btn');
   const scopeDescEl = document.getElementById('inv-summary-scope-desc');
 
   if (selCountEl) selCountEl.textContent = String(selectedCount);
   if (scopeAllBtn) scopeAllBtn.classList.toggle('active', !isSelectedScope);
   if (scopeSelBtn) scopeSelBtn.classList.toggle('active', isSelectedScope);
   if (clearSelBtn) clearSelBtn.style.display = selectedCount > 0 ? 'inline-flex' : 'none';
-  if (emptyHintEl) emptyHintEl.style.display = (isSelectedScope && selectedCount === 0) ? 'block' : 'none';
+
+  if (selBarEl) {
+    selBarEl.style.display = isSelectedScope ? 'flex' : 'none';
+    if (selBarTextEl) {
+      selBarTextEl.textContent = selectedCount > 0
+        ? `☑️ ${selectedCount} ${selectedCount === 1 ? 'producto seleccionado' : 'productos seleccionados'}`
+        : '☑️ Modo selección activo · Marcá los casilleros en la lista de abajo';
+    }
+    if (selBarClearBtn) {
+      selBarClearBtn.style.display = selectedCount > 0 ? 'inline-flex' : 'none';
+    }
+  }
 
   const basisStockBtn = document.getElementById('inv-basis-stock-btn');
   const basisUnitBtn = document.getElementById('inv-basis-unit-btn');
@@ -5970,9 +5991,16 @@ function renderInventorySummary(filteredItemsArg = null) {
 
   if (scopeDescEl) {
     const qtyTxt = `${targetItems.length} ${targetItems.length === 1 ? 'producto' : 'productos'}`;
-    scopeDescEl.textContent = isSelectedScope
-      ? `Sumando ${qtyTxt} marcados manualmente`
-      : `Sumando ${qtyTxt}${visibleItems.length < (db.inv || []).length ? ' (según filtro actual)' : ''}`;
+    if (isSelectedScope) {
+      scopeDescEl.textContent = isUnitBasis
+        ? `Calculando suma de 1 unidad de cada producto marcado (${qtyTxt})`
+        : `Calculando valor total de los productos marcados según su stock (${qtyTxt})`;
+    } else {
+      const filterSuffix = visibleItems.length < (db.inv || []).length ? ` · filtro activo: ${qtyTxt}` : '';
+      scopeDescEl.textContent = isUnitBasis
+        ? `Calculando suma de 1 unidad de cada producto de tu stock${filterSuffix}`
+        : `Calculando valor total de todo tu stock (multiplicado por las unidades disponibles)${filterSuffix}`;
+    }
   }
 
   let stockCosto = 0;
@@ -5982,12 +6010,14 @@ function renderInventorySummary(filteredItemsArg = null) {
   let unitVenta = 0;
   let unitGanancia = 0;
   let totalUnidades = 0;
+  let countWithCost = 0;
 
   targetItems.forEach(item => {
     const st = Math.max(0, Number(item.stock) || 0);
     const costo = Math.max(0, Number(item.costo) || 0);
     const venta = Math.max(0, Number(item.venta) || 0);
-    const gan = venta - costo;
+    const gan = costo > 0 ? (venta - costo) : 0;
+    if (costo > 0) countWithCost++;
 
     totalUnidades += st;
     stockCosto += costo * st;
@@ -6058,11 +6088,19 @@ function renderInventorySummary(filteredItemsArg = null) {
   const ganValEl = document.getElementById('inv-sum-ganancia-val');
   const ganEquivEl = document.getElementById('inv-sum-ganancia-equiv');
   if (ganValEl) {
-    ganValEl.textContent = fmtInvProfit(mainGanancia);
+    ganValEl.textContent = (targetItems.length > 0 && countWithCost === 0) ? '—' : fmtInvProfit(mainGanancia);
     ganValEl.classList.remove('text-green', 'text-red', 'muted');
-    ganValEl.classList.add(mainGanancia > 0 ? 'text-green' : (mainGanancia < 0 ? 'text-red' : 'muted'));
+    if (targetItems.length > 0 && countWithCost === 0) {
+      ganValEl.classList.add('muted');
+    } else {
+      ganValEl.classList.add(mainGanancia > 0 ? 'text-green' : (mainGanancia < 0 ? 'text-red' : 'muted'));
+    }
   }
-  if (ganEquivEl) ganEquivEl.textContent = isUnitBasis ? `Por stock: ${fmtInvProfit(stockGanancia)}` : `1 unidad c/u: ${fmtInvProfit(unitGanancia)}`;
+  if (ganEquivEl) {
+    ganEquivEl.textContent = (targetItems.length > 0 && countWithCost === 0)
+      ? 'Cargá costos para calcular'
+      : (isUnitBasis ? `Por stock: ${fmtInvProfit(stockGanancia)}` : `1 unidad c/u: ${fmtInvProfit(unitGanancia)}`);
+  }
 
   document.getElementById('inv-card-chk-costo')?.classList.toggle('report-card-off', !incCosto);
   document.getElementById('inv-card-chk-venta')?.classList.toggle('report-card-off', !incVenta);
@@ -6080,14 +6118,14 @@ function isInvCellFlashing(codigo, field) {
 
 function renderInvPriceButtonHtml(item, field, isMobile = false) {
   const safeCode = escapeAttr(item.codigo);
-  const val = Math.max(0, Math.round(Number(item[field]) || 0));
+  const val = Math.max(0, Number(item[field]) || 0);
   const isCosto = field === 'costo';
   const titleTxt = isCosto
     ? 'Lo que pagás (Costo) · Tocá para editar rápido'
     : 'A cuánto lo vendés (Venta) · Tocá para editar rápido';
 
   if (isCosto && val <= 0) {
-    return `<button type="button" class="inv-inline-price-btn inv-inline-price-btn--empty ${isMobile ? 'inv-inline-price-btn--mobile' : ''}" data-inv-code="${safeCode}" data-inv-field="costo" onclick="startInlinePriceEdit(this, '${safeCode}', 'costo')" title="${titleTxt}"><span>Sin costo cargado · Tocá para agregar</span> <span class="inv-pencil-hint" aria-hidden="true">✎</span></button>`;
+    return `<button type="button" class="inv-inline-price-btn inv-inline-price-btn--empty ${isMobile ? 'inv-inline-price-btn--mobile' : ''}" data-inv-code="${safeCode}" data-inv-field="costo" onclick="startInlinePriceEdit(this, '${safeCode}', 'costo')" title="${titleTxt}"><span>+$ Costo</span></button>`;
   }
 
   return `<button type="button" class="inv-inline-price-btn ${isMobile ? 'inv-inline-price-btn--mobile' : ''}" data-inv-code="${safeCode}" data-inv-field="${field}" onclick="startInlinePriceEdit(this, '${safeCode}', '${field}')" title="${titleTxt}"><span>${fmtMoney(val)}</span> <span class="inv-pencil-hint" aria-hidden="true">✎</span></button>`;
@@ -6096,26 +6134,34 @@ function renderInvPriceButtonHtml(item, field, isMobile = false) {
 function renderInvProfitHtml(item, isMobile = false) {
   const costo = Math.max(0, Number(item.costo) || 0);
   const venta = Math.max(0, Number(item.venta) || 0);
+
+  if (costo <= 0) {
+    return isMobile
+      ? `<div class="inv-profit-val inv-profit-empty muted" title="Cargá el costo para ver ganancia">—</div>`
+      : `<div class="inv-profit-cell-wrap"><span class="inv-profit-val inv-profit-empty muted" title="Cargá el costo para ver ganancia">—</span></div>`;
+  }
+
   const gan = venta - costo;
   const marginPct = calcInvMarginPct(costo, venta);
   const colorCls = gan > 0 ? 'text-green' : (gan < 0 ? 'text-red' : 'muted');
-  const marginStr = marginPct !== null ? `${marginPct > 0 ? '+' : ''}${marginPct}% margen` : '';
+  const ganStr = gan > 0 ? `+${fmtMoney(gan)}` : fmtInvProfit(gan);
+  const marginStr = marginPct !== null ? `${marginPct > 0 ? '+' : ''}${marginPct}%` : '';
 
   if (isMobile) {
     return `
-      <div class="inv-profit-val ${colorCls}">${fmtInvProfit(gan)}</div>
+      <div class="inv-profit-val ${colorCls}">${ganStr}</div>
       ${gan < 0
-        ? `<div class="inv-profit-warn">Estás perdiendo dinero en este ítem</div>`
-        : (marginStr ? `<div class="inv-profit-margin">${marginStr}</div>` : `<div class="inv-profit-margin muted">Sin costo base</div>`)
+        ? `<div class="inv-profit-warn">Pérdida (${marginStr})</div>`
+        : (marginStr ? `<div class="inv-profit-margin">${marginStr}</div>` : '')
       }
     `;
   }
 
   return `
     <div class="inv-profit-cell-wrap">
-      <span class="inv-profit-val ${colorCls}">${fmtInvProfit(gan)}</span>
+      <span class="inv-profit-val ${colorCls}">${ganStr}</span>
       ${marginStr ? `<span class="inv-profit-margin ${gan < 0 ? 'text-red' : ''}">${marginStr}</span>` : ''}
-      ${gan < 0 ? `<div class="inv-profit-warn">Estás perdiendo dinero en este ítem</div>` : ''}
+      ${gan < 0 ? `<div class="inv-profit-warn">Estás perdiendo dinero</div>` : ''}
     </div>
   `;
 }
@@ -6123,6 +6169,7 @@ function renderInvProfitHtml(item, isMobile = false) {
 function renderInventory() {
   pruneInvSelection();
   const items = getFilteredInventoryItems();
+  const isSelectionMode = activeInvSummaryScope === 'SELECTED';
 
   const countEl = document.getElementById('inv-filter-count');
   if (countEl) {
@@ -6186,7 +6233,7 @@ function renderInventory() {
           </td>
         </tr>
       `;
-    }).join('') : `<tr><td colspan="8" class="text-center muted" style="padding:24px;">No hay productos que coincidan con este filtro.</td></tr>`;
+    }).join('') : `<tr><td colspan="${isSelectionMode ? 8 : 7}" class="text-center muted" style="padding:24px;">No hay productos que coincidan con este filtro.</td></tr>`;
   }
 
   const cardsEl = document.getElementById('inv-cards-list');
@@ -6202,8 +6249,10 @@ function renderInventory() {
       const flashCostoCls = isInvCellFlashing(i.codigo, 'costo') ? 'inv-cell-flash' : '';
       const flashVentaCls = isInvCellFlashing(i.codigo, 'venta') ? 'inv-cell-flash' : '';
       const flashProfitCls = (flashCostoCls || flashVentaCls) ? 'inv-cell-flash' : '';
-      const gan = (Number(i.venta) || 0) - (Number(i.costo) || 0);
-      const profitTileState = gan > 0 ? 'is-positive' : (gan < 0 ? 'is-negative' : '');
+      const costoNum = Math.max(0, Number(i.costo) || 0);
+      const ventaNum = Math.max(0, Number(i.venta) || 0);
+      const gan = ventaNum - costoNum;
+      const profitTileState = costoNum <= 0 ? '' : (gan > 0 ? 'is-positive' : (gan < 0 ? 'is-negative' : ''));
 
       return `
         <div class="inv-card ${isChecked ? 'inv-card-selected' : ''}">
@@ -6261,7 +6310,7 @@ function startInlinePriceEdit(triggerEl, codigo, field = 'venta') {
   if (container.querySelector('.inv-inline-price-input')) return;
 
   const inMobileCards = !!container.closest('#inv-cards-list');
-  const currentVal = Math.max(0, Math.round(Number(prod[cleanField]) || 0));
+  const currentVal = Math.max(0, Number(prod[cleanField]) || 0);
 
   const wrap = document.createElement('div');
   wrap.className = 'inv-inline-edit-wrap';
@@ -6289,7 +6338,7 @@ function startInlinePriceEdit(triggerEl, codigo, field = 'venta') {
     if (finished) return;
     finished = true;
     if (save) {
-      const nextVal = Math.max(0, Math.round(Number(input.value) || 0));
+      const nextVal = Math.max(0, Number(input.value) || 0);
       if (nextVal !== currentVal) {
         prod[cleanField] = nextVal;
         lastEditedInvFlash = { codigo: prod.codigo, field: cleanField, until: Date.now() + 1800 };
@@ -7562,7 +7611,7 @@ async function applyInvBulkImport(e) {
         codigo: code,
         producto: it.producto,
         stock: Math.max(0, Number(it.stock) || 0),
-        costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : (oldMatch ? (Number(oldMatch.costo) || 0) : 0),
+        costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.costo) || 0) : 0),
         venta: Math.max(0, Number(it.venta) || 0)
       };
       const foto = it.foto || (oldMatch ? oldMatch.foto : '');
@@ -7587,8 +7636,13 @@ async function applyInvBulkImport(e) {
     const existing = findExactInventoryMatch(it.producto, it.codigo);
     if (existing) {
       existing.stock = Math.max(0, Number(it.stock) || 0);
-      if (it.costo !== null && it.costo !== undefined) existing.costo = Math.max(0, Number(it.costo) || 0);
-      if (it.venta > 0) existing.venta = Number(it.venta);
+      if (it.costo !== null && it.costo !== undefined) {
+        existing.costo = Math.max(0, Number(it.costo) || 0);
+      } else {
+        existing.costo = Math.max(0, Number(existing.costo) || 0);
+      }
+      if (it.venta > 0) existing.venta = Math.max(0, Number(it.venta) || 0);
+      else existing.venta = Math.max(0, Number(existing.venta) || 0);
       if (it.foto && !existing.foto) existing.foto = it.foto;
       updated++;
     } else {
@@ -7737,6 +7791,13 @@ function updateProductModalProfitPreview() {
   const stock = Math.max(0, Math.round(Number(document.getElementById('prod-stock')?.value) || 0));
   const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
   const venta = Math.max(0, Number(document.getElementById('prod-venta')?.value) || 0);
+
+  if (costo <= 0) {
+    el.className = 'field-hint-box inv-modal-profit-preview';
+    el.innerHTML = `Cargá el <strong>Costo</strong> para ver tu ganancia real por unidad y sobre tus <strong>${stock}</strong> unidades (Venta actual: <strong>${fmtMoney(venta)}</strong>).`;
+    return;
+  }
+
   const ganUnit = venta - costo;
   const ganTotal = ganUnit * stock;
   const marginPct = calcInvMarginPct(costo, venta);
@@ -7749,12 +7810,10 @@ function updateProductModalProfitPreview() {
     return;
   }
 
+  const ganUnitTxt = ganUnit > 0 ? `+${fmtMoney(ganUnit)}` : fmtInvProfit(ganUnit);
+  const ganTotalTxt = ganTotal > 0 ? `+${fmtMoney(ganTotal)}` : fmtInvProfit(ganTotal);
   el.className = 'field-hint-box inv-modal-profit-preview';
-  if (costo <= 0) {
-    el.innerHTML = `Por cada unidad ganás <strong class="${cls}">${fmtInvProfit(ganUnit)}</strong> (sin costo cargado aún). Con tu stock actual de <strong>${stock}</strong> unidades, tu ganancia total estimada es <strong class="${cls}">${fmtInvProfit(ganTotal)}</strong>.`;
-  } else {
-    el.innerHTML = `Por cada unidad ganás <strong class="${cls}">${fmtInvProfit(ganUnit)}${pctStr}</strong>. Con tu stock actual de <strong>${stock}</strong> unidades, tu ganancia total estimada es <strong class="${cls}">${fmtInvProfit(ganTotal)}</strong>.`;
-  }
+  el.innerHTML = `Por cada unidad ganás <strong class="${cls}">${ganUnitTxt}${pctStr}</strong>. Con tu stock actual de <strong>${stock}</strong> unidades, tu ganancia total estimada es <strong class="${cls}">${ganTotalTxt}</strong>.`;
 }
 
 function resetProductModalForm() {
@@ -7777,6 +7836,8 @@ function resetProductModalForm() {
 function openProductModal(codigo = null) {
   document.getElementById('product-modal').style.display = 'flex';
   const delBtn = document.getElementById('prod-delete-btn');
+  const fotoInput = document.getElementById('prod-foto-input');
+  if (fotoInput) fotoInput.value = '';
   if (codigo) {
     const prod = db.inv.find(x => x.codigo === codigo);
     if (!prod) return;
@@ -7785,8 +7846,9 @@ function openProductModal(codigo = null) {
     document.getElementById('prod-codigo').value = prod.codigo;
     document.getElementById('prod-nombre').value = prod.producto;
     document.getElementById('prod-stock').value = Number(prod.stock) || 0;
-    if (document.getElementById('prod-costo')) document.getElementById('prod-costo').value = Number(prod.costo) || 0;
-    document.getElementById('prod-venta').value = Number(prod.venta) || 0;
+    const costoEl = document.getElementById('prod-costo');
+    if (costoEl) costoEl.value = Math.max(0, Number(prod.costo) || 0);
+    document.getElementById('prod-venta').value = Math.max(0, Number(prod.venta) || 0);
     if (delBtn) delBtn.style.display = 'block';
     currentProductModalFoto = prod.foto || '';
     renderProductModalPhotoPreview();

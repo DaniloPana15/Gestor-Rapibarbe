@@ -775,25 +775,36 @@
         <!-- PANEL DE RESUMEN VALORIZADO Y CALCULADORA RÁPIDA -->
         <section class="glass-card panel-box daily-papa-card inv-summary-card" id="inv-summary-panel" aria-label="Resumen Valorizado de Inventario">
           <div class="panel-head inv-summary-head">
-            <div>
+            <div class="inv-summary-title-col">
               <h3>📊 Resumen Valorizado de Inventario</h3>
-              <p class="inv-summary-helper" id="inv-summary-scope-desc">Sumando 0 productos</p>
+              <p class="inv-summary-helper" id="inv-summary-scope-desc">Calculando valor total de todo tu stock (multiplicado por las unidades disponibles)</p>
             </div>
+
             <div class="inv-summary-controls">
-              <div class="inv-scope-pills" role="group" aria-label="Alcance de productos">
-                <button type="button" class="chip active" id="inv-scope-all-btn" onclick="setInvSummaryScope('ALL')">Todo el inventario</button>
-                <button type="button" class="chip" id="inv-scope-selected-btn" onclick="setInvSummaryScope('SELECTED')">Solo los marcados (<span id="inv-selected-count">0</span>)</button>
-                <button type="button" class="btn-clear-filter inv-clear-sel-btn" id="inv-clear-selection-btn" onclick="clearInvSelection()" style="display:none;">✕ Limpiar selección</button>
+              <div class="inv-seg-group">
+                <span class="inv-seg-label">¿Qué sumar?</span>
+                <div class="inv-seg-row">
+                  <div class="inv-seg-control" role="group" aria-label="¿Qué sumar?">
+                    <button type="button" class="inv-seg-btn active" id="inv-scope-all-btn" onclick="setInvSummaryScope('ALL')">Todo el stock</button>
+                    <button type="button" class="inv-seg-btn" id="inv-scope-selected-btn" onclick="setInvSummaryScope('SELECTED')">Selección (<span id="inv-selected-count">0</span>)</button>
+                  </div>
+                  <button type="button" class="btn-clear-filter inv-clear-sel-btn" id="inv-clear-selection-btn" onclick="clearInvSelection()" style="display:none;">✕ Quitar</button>
+                </div>
               </div>
-              <div class="inv-basis-pills" role="group" aria-label="Base de cálculo">
-                <button type="button" class="chip active" id="inv-basis-stock-btn" onclick="setInvSummaryBasis('STOCK')" title="Multiplica cada precio por las unidades actuales en stock">Total según Stock</button>
-                <button type="button" class="chip" id="inv-basis-unit-btn" onclick="setInvSummaryBasis('UNIT')" title="Suma 1 unidad de cada producto">Precios Unitarios (1 c/u)</button>
+
+              <div class="inv-seg-group">
+                <span class="inv-seg-label">¿Cómo calcular?</span>
+                <div class="inv-seg-control" role="group" aria-label="¿Cómo calcular?">
+                  <button type="button" class="inv-seg-btn active" id="inv-basis-stock-btn" onclick="setInvSummaryBasis('STOCK')" title="Multiplica cada precio por las unidades disponibles en stock">× Unidades en stock</button>
+                  <button type="button" class="inv-seg-btn" id="inv-basis-unit-btn" onclick="setInvSummaryBasis('UNIT')" title="Suma 1 unidad de cada producto">Precio unitario (1 c/u)</button>
+                </div>
               </div>
             </div>
           </div>
 
-          <div id="inv-selection-empty-hint" class="inv-calm-hint" style="display:none;">
-            Tocá los casilleros de la lista de abajo para elegir qué productos querés sumar.
+          <div id="inv-selection-bar" class="inv-calm-hint inv-selection-bar" style="display:none;">
+            <span id="inv-selection-bar-text">☑️ Modo selección activo · Marcá los productos abajo</span>
+            <button type="button" class="btn-clear-filter inv-clear-sel-btn" id="inv-bar-clear-btn" onclick="clearInvSelection()" style="display:none;">Limpiar</button>
           </div>
 
           <!-- BARRA TOTAL SELECCIONADO -->
@@ -840,6 +851,11 @@
           </div>
         </section>
 
+        <div class="inv-list-section-head">
+          <h3>📋 Listado de Productos</h3>
+          <span class="inv-list-section-hint">Tocá Costo o Venta para editar al instante</span>
+        </div>
+
         <div class="inv-sticky-toolbar">
           <div class="inv-search-wrap search-input-box">
             <input type="text" id="inv-search" placeholder="🔍 Buscar producto, código o categoría..." oninput="renderInventory()" />
@@ -859,7 +875,7 @@
             <thead>
               <tr>
                 <th class="inv-col-chk">
-                  <input type="checkbox" id="inv-select-all-chk" class="inv-row-chk" onchange="toggleSelectAllVisibleInv(this.checked)" title="Marcar o desmarcar todos los productos visibles para sumar en el resumen" aria-label="Seleccionar todos los productos visibles" />
+                  <input type="checkbox" id="inv-select-all-chk" class="inv-row-chk" onchange="toggleSelectAllVisibleInv(this.checked)" title="Marcar o desmarcar todos los productos visibles" aria-label="Seleccionar todos los productos visibles" />
                 </th>
                 <th>Código</th>
                 <th>Producto</th>

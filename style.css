@@ -3242,14 +3242,21 @@ input:focus, select:focus, textarea:focus {
 }
 
 .inv-inline-price-btn--empty {
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.25;
-  color: #94a3b8;
-  border-color: rgba(148, 163, 184, 0.25);
-  background: rgba(255, 255, 255, 0.03);
-  text-align: right;
-  white-space: normal;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #93c5fd;
+  border: 1px dashed rgba(96, 165, 250, 0.42);
+  background: rgba(37, 99, 235, 0.1);
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.inv-inline-price-btn--empty:hover,
+.inv-inline-price-btn--empty:focus-visible {
+  background: rgba(37, 99, 235, 0.22);
+  border-color: rgba(96, 165, 250, 0.72);
+  color: #dbeafe;
 }
 
 .inv-inline-price-btn--mobile {
@@ -3265,9 +3272,13 @@ input:focus, select:focus, textarea:focus {
 }
 
 .inv-inline-price-btn--mobile.inv-inline-price-btn--empty {
-  font-size: 10.5px;
-  line-height: 1.2;
-  font-weight: 600;
+  justify-content: center;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 700;
+  border-color: rgba(96, 165, 250, 0.42);
+  background: rgba(37, 99, 235, 0.12);
+  color: #93c5fd;
 }
 
 .inv-inline-price-btn--mobile .inv-pencil-hint {
@@ -3326,12 +3337,17 @@ input:focus, select:focus, textarea:focus {
   100% { background-color: transparent; box-shadow: inset 0 0 0 1px transparent; }
 }
 
+@keyframes invChkReveal {
+  from { opacity: 0; transform: scale(0.82); }
+  to { opacity: 1; transform: scale(1); }
+}
+
 .inv-cell-flash {
   animation: invCalmFlash 1.5s ease-out;
   border-radius: 8px;
 }
 
-/* TABLA DE INVENTARIO CON CHECKBOX, COSTO, VENTA Y GANANCIA */
+/* TABLA DE INVENTARIO CON CHECKBOX OCULTO POR DEFECTO, COSTO, VENTA Y GANANCIA */
 .inv-data-table th,
 .inv-data-table td {
   font-variant-numeric: tabular-nums;
@@ -3348,10 +3364,16 @@ input:focus, select:focus, textarea:focus {
 }
 
 .inv-col-chk {
+  display: none;
   width: 36px;
   text-align: center !important;
   padding-left: 8px !important;
   padding-right: 4px !important;
+}
+
+#tab-inventario.inv-selection-active .inv-col-chk {
+  display: table-cell;
+  animation: invChkReveal 0.18s ease-out;
 }
 
 .inv-row-chk {
@@ -3379,6 +3401,12 @@ input:focus, select:focus, textarea:focus {
   font-variant-numeric: tabular-nums;
 }
 
+.inv-profit-empty {
+  font-weight: 600;
+  font-size: 14px;
+  opacity: 0.7;
+}
+
 .inv-profit-margin {
   font-size: 10.5px;
   font-weight: 600;
@@ -3393,43 +3421,103 @@ input:focus, select:focus, textarea:focus {
 }
 
 /* PANEL DE RESUMEN VALORIZADO DE INVENTARIO */
+#inv-summary-panel,
 .inv-summary-card {
-  margin-bottom: 16px;
+  margin-bottom: 24px;
   padding: 16px;
 }
 
 .inv-summary-head {
   margin-bottom: 12px;
   align-items: flex-start;
-  gap: 10px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.inv-summary-title-col {
+  flex: 1 1 260px;
+  min-width: 0;
 }
 
 .inv-summary-helper {
-  margin: 3px 0 0;
-  font-size: 12px;
+  margin: 4px 0 0;
+  font-size: 12.5px;
   color: #93c5fd;
   font-weight: 500;
+  line-height: 1.35;
 }
 
 .inv-summary-controls {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  gap: 10px;
   align-items: flex-end;
-  gap: 8px;
 }
 
-.inv-scope-pills,
-.inv-basis-pills {
+.inv-seg-group {
   display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.inv-seg-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+  padding-left: 2px;
+}
+
+.inv-seg-row {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.inv-seg-control {
+  display: inline-flex;
   align-items: center;
+  gap: 4px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.6);
+  padding: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.inv-seg-btn {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.inv-seg-btn:hover {
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.inv-seg-btn.active {
+  background: rgba(37, 99, 235, 0.9);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.32);
 }
 
 .inv-clear-sel-btn {
   padding: 6px 11px;
   font-size: 11.5px;
-  border-radius: 999px;
+  border-radius: 9px;
+  min-height: 32px;
 }
 
 .inv-calm-hint {
@@ -3441,6 +3529,14 @@ input:focus, select:focus, textarea:focus {
   color: #bfdbfe;
   font-size: 12px;
   font-weight: 600;
+}
+
+.inv-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .inv-summary-total-bar {
@@ -3500,15 +3596,45 @@ input:focus, select:focus, textarea:focus {
   font-variant-numeric: tabular-nums;
 }
 
-/* TARJETAS MÓVILES: CHECKBOX + FILA COMPACTA COSTO / VENTA / GANANCIA */
+/* SEPARACIÓN VISUAL DEL BUSCADOR Y LISTADO DE PRODUCTOS */
+.inv-list-section-head {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 18px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inv-list-section-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.inv-list-section-hint {
+  font-size: 11.5px;
+  color: #94a3b8;
+  font-weight: 500;
+}
+
+/* TARJETAS MÓVILES: CHECKBOX OCULTO POR DEFECTO + FILA COMPACTA COSTO / VENTA / GANANCIA */
 .inv-card-chk-wrap {
-  display: inline-flex;
+  display: none;
   align-items: center;
   justify-content: center;
   min-width: 34px;
   min-height: 40px;
   cursor: pointer;
   flex-shrink: 0;
+}
+
+#tab-inventario.inv-selection-active .inv-card-chk-wrap {
+  display: inline-flex;
+  animation: invChkReveal 0.18s ease-out;
 }
 
 .inv-card-selected {
@@ -3579,28 +3705,42 @@ input:focus, select:focus, textarea:focus {
 }
 
 @media (max-width: 768px) {
+  #inv-summary-panel,
   .inv-summary-card {
     padding: 13px 12px;
+    margin-bottom: 24px;
   }
 
   .inv-summary-controls {
+    width: 100%;
+    flex-direction: column;
     align-items: stretch;
+    gap: 10px;
+  }
+
+  .inv-seg-group {
     width: 100%;
   }
 
-  .inv-scope-pills,
-  .inv-basis-pills {
+  .inv-seg-row {
     width: 100%;
   }
 
-  .inv-scope-pills .chip,
-  .inv-basis-pills .chip {
+  .inv-seg-control {
+    display: flex;
+    width: 100%;
     flex: 1 1 auto;
+  }
+
+  .inv-seg-btn {
+    flex: 1 1 0;
     min-height: 40px;
     text-align: center;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    padding: 6px 8px;
+    font-size: 12px;
   }
 
   .inv-summary-cards-grid {
