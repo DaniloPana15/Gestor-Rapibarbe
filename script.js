@@ -37,6 +37,16 @@ let currentInvoiceAiDraft = null;
 let activePreviewBlobUrls = [];
 let currentViewedInvoiceFileId = '';
 
+const RAPIBARBE_PRE_IMPORT_BACKUP_KEY = 'rapibarbe_pre_import_backup_v1';
+const TASK_CATEGORIES = {
+  GENERAL:   { key: 'GENERAL',   label: '📌 General' },
+  COMPRAS:   { key: 'COMPRAS',   label: '🛒 Compras / Proveedores' },
+  LOGISTICA: { key: 'LOGISTICA', label: '🚚 Logística / Ruta' },
+  STOCK:     { key: 'STOCK',     label: '📦 Stock / Depósito' },
+  CONTENIDO: { key: 'CONTENIDO', label: '🎥 Contenido / Redes' },
+  ADMIN:     { key: 'ADMIN',     label: '🧾 Administración' }
+};
+
 let db = { clients: [], movs: [], inv: [], orders: [], tasks: [], invoices: [] };
 let config = { pin: '1234', cloudKey: '', cloudBin: '', geminiKey: '' };
 let activeRouteFilter = 'TODOS';
@@ -49,6 +59,7 @@ let activeReportZone = 'TODAS';
 let activeReportPreset = 'ALL';
 let activeInvFilter = 'TODOS';
 let activeInvoiceBrandFilter = 'TODAS';
+let activeInvoiceStatusFilter = 'TODAS';
 let currentPrintInvoiceId = '';
 let lastBlockedCreditContext = '';
 let invFeedbackTimer = null;
@@ -72,6 +83,11 @@ let pendingBatchOps = [];
 let batchUidSeq = 1;
 let newTaskImages = [];
 let editTaskImages = [];
+let newTaskTags = [];
+let editTaskTags = [];
+let pendingExcelImportWorkbook = null;
+let pendingExcelImportPlan = null;
+let pendingExcelImportFileName = '';
 let isSyncingNow = false;
 let cloudAutoSaveTimer = null;
 let hasPendingCloudSave = false;
@@ -204,6 +220,7 @@ function normalizeOpType(tipo) {
   const t = (tipo || '').trim().toUpperCase();
   if (t === 'VENTA FIADA' || t === 'VENTA A CRÉDITO' || t === 'VENTA A CREDITO') return 'VENTA A CREDITO';
   if (t === 'VENTA DE CONTADO' || t === 'VENTA CONTADO') return 'VENTA CONTADO';
+  if (t === 'PAGO FACTURA' || t === 'ABONO FACTURA' || t === 'PAGO A FACTURA') return 'PAGO FACTURA';
   return t;
 }
 
@@ -211,6 +228,7 @@ function getOpTypeLabel(tipo) {
   const norm = normalizeOpType(tipo);
   if (norm === 'VENTA A CREDITO') return 'VENTA A CRÉDITO';
   if (norm === 'VENTA CONTADO') return 'VENTA DE CONTADO';
+  if (norm === 'PAGO FACTURA') return 'PAGO A FACTURA';
   return tipo;
 }
 
@@ -380,6 +398,63 @@ function applyInventoryStockDelta(codigo, delta) {
   return true;
 }
 
+function normalizeTaskCategory(rawCat, legacyTipo = '') {
+  const clean = stripAccents(String(rawCat || '')).trim().toUpperCase();
+  if (clean && TASK_CATEGORIES[clean]) return clean;
+  const legacy = stripAccents(String(legacyTipo || '')).trim().toUpperCase();
+  if (legacy.includes('PAGO')) return 'ADMIN';
+  if (legacy.includes('RUTA') || legacy.includes('ENVIO')) return 'LOGISTICA';
+  if (legacy.includes('POLO') || legacy.includes('REEL') || legacy.includes('CONTENIDO')) return 'CONTENIDO';
+  if (legacy.includes('COMPRA') || legacy.includes('PROVEEDOR')) return 'COMPRAS';
+  if (legacy.includes('STOCK') || legacy.includes('DEPOSITO')) return 'STOCK';
+  return 'GENERAL';
+}
+
+function normalizeTaskTags(tags, legacyTipo = '') {
+  const list = Array.isArray(tags)
+    ? tags
+    : (typeof tags === 'string' && tags.trim() ? tags.split(',') : []);
+  const seen = new Set();
+  const out = [];
+  list.forEach(raw => {
+    const clean = String(raw || '').trim();
+    if (!clean) return;
+    const key = stripAccents(clean).toUpperCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  });
+  if (!out.length && legacyTipo && String(legacyTipo).trim().toUpperCase() !== 'GENERAL') {
+    const cleanLegacy = String(legacyTipo).trim();
+    out.push(cleanLegacy);
+  }
+  return out;
+}
+
+function normalizeInvoiceRecord(inv) {
+  if (!inv || typeof inv !== 'object') return;
+  const monto = Math.max(0, Number(inv.monto) || 0);
+  inv.monto = monto;
+  const rawCond = stripAccents(String(inv.condicion || '')).trim().toUpperCase();
+  const isLegacyPending = String(inv.estado || '').trim().toUpperCase() === 'PENDIENTE';
+  if (rawCond === 'CREDITO' || (!rawCond && isLegacyPending)) {
+    inv.condicion = 'CREDITO';
+  } else {
+    inv.condicion = 'CONTADO';
+  }
+  if (inv.condicion === 'CONTADO') {
+    inv.montoPagado = monto;
+    inv.estado = 'PAGADA';
+  } else {
+    const rawPagado = inv.montoPagado !== undefined && inv.montoPagado !== null
+      ? Number(inv.montoPagado)
+      : (inv.estado === 'PAGADA' ? monto : 0);
+    inv.montoPagado = Math.max(0, Math.min(monto, Number.isFinite(rawPagado) ? rawPagado : 0));
+    inv.estado = (monto > 0 && inv.montoPagado >= monto) ? 'PAGADA' : (inv.estado === 'PAGADA' && inv.montoPagado >= monto ? 'PAGADA' : 'PENDIENTE');
+  }
+}
+
 function ensureDbArrays() {
   if (!Array.isArray(db.clients)) db.clients = [];
   else {
@@ -402,7 +477,22 @@ function ensureDbArrays() {
   }
   if (!Array.isArray(db.orders)) db.orders = [];
   if (!Array.isArray(db.tasks)) db.tasks = [];
+  else {
+    db.tasks.forEach(t => {
+      if (!t || typeof t !== 'object') return;
+      t.categoria = normalizeTaskCategory(t.categoria, t.tipo);
+      t.tags = normalizeTaskTags(t.tags, (!t.tags && !t.categoria) ? t.tipo : '');
+      if (!t.createdAt) {
+        const idMs = Number(String(t.id || '').replace(/^TSK-/, ''));
+        if (Number.isFinite(idMs) && idMs > 1000000000000) t.createdAt = idMs;
+      }
+      if (!t.updatedAt && t.createdAt) t.updatedAt = t.createdAt;
+    });
+  }
   if (!Array.isArray(db.invoices)) db.invoices = [];
+  else {
+    db.invoices.forEach(inv => normalizeInvoiceRecord(inv));
+  }
 }
 
 /* --- ALMACENAMIENTO DEDICADO DE MEDIOS EN INDEXEDDB --- */
@@ -704,6 +794,9 @@ function renderCloudStatusPanel() {
   }
 
   lastSyncEl.textContent = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
+  if (typeof renderPreImportRestoreBar === 'function') {
+    renderPreImportRestoreBar();
+  }
 }
 
 function markSyncSuccess(statusMsg = 'Sincronizado en la nube ✓') {
@@ -1404,24 +1497,22 @@ function renderDashboard() {
   const today = todayISO();
   const pendingTasks = (db.tasks || [])
     .filter(t => !t.done)
-    .sort((a, b) => (a.fecha || '').localeCompare(b.fecha || ''))
+    .sort((a, b) => (parseCreatedAtMs(b.updatedAt || b.createdAt) - parseCreatedAtMs(a.updatedAt || a.createdAt)))
     .slice(0, 4);
   const dashTasksEl = document.getElementById('dash-today-tasks');
   if (dashTasksEl) {
     dashTasksEl.innerHTML = pendingTasks.length ? pendingTasks.map(t => {
-      const cliObj = findClientByComposite(t.cliente);
-      const waUrl = buildWhatsAppLinkForClient(cliObj, t.tipo);
       const thumbBadge = (t.images && t.images.length) ? ` · 📷 ${t.images.length}` : '';
+      const catMeta = TASK_CATEGORIES[normalizeTaskCategory(t.categoria, t.tipo)] || TASK_CATEGORIES.GENERAL;
       return `
         <div class="activity-item">
           <div style="display:flex; align-items:center; gap:10px; min-width:0; flex:1;">
-            <button class="task-check-btn" onclick="toggleTaskDone('${t.id}')" title="Completar">✔</button>
+            <button class="task-check-btn ${t.done ? 'checked' : ''}" onclick="toggleTaskDone('${t.id}')" title="Completar">${t.done ? '✔' : ''}</button>
             <div style="min-width:0;">
               <div class="font-bold" style="font-size:12.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeAttr(t.titulo)}</div>
-              <div class="muted" style="font-size:11px;">${t.fecha < today ? '⚠️ ' : ''}${escapeAttr(formatDateDMY(t.fecha))}${t.cliente ? ' · ' + escapeAttr(t.cliente) : ''}${thumbBadge}</div>
+              <div class="muted" style="font-size:11px;">${t.fecha && t.fecha < today ? '⚠️ ' : ''}${escapeAttr(catMeta.label)} · ${escapeAttr(formatDateDMY(t.fecha || ''))}${thumbBadge}</div>
             </div>
           </div>
-          ${waUrl ? `<a href="${waUrl}" target="_blank" class="btn-sm btn-wa" style="flex-shrink:0;">WA</a>` : ''}
         </div>
       `;
     }).join('') : '<p class="muted">Sin tareas pendientes.</p>';
@@ -1449,9 +1540,10 @@ function renderDashboard() {
   document.getElementById('recent-movs-list').innerHTML = unifiedRecent.map(item => {
     const normTipo = normalizeOpType(item.tipo);
     const isPay = normTipo === 'ABONO / PAGO';
+    const isInvoicePay = normTipo === 'PAGO FACTURA';
     const isOrder = item.isOrder;
-    const valColor = isPay ? 'text-green' : (isOrder ? 'text-amber' : 'text-main');
-    const prefix = isOrder ? '📦 ' : (isPay ? '+' : '');
+    const valColor = isPay ? 'text-green' : ((isOrder || isInvoicePay) ? 'text-amber' : 'text-main');
+    const prefix = isOrder ? '📦 ' : (isInvoicePay ? '🧾 ' : (isPay ? '+' : ''));
     return `
       <div class="activity-item">
         <div style="min-width:0; flex:1;">
@@ -1590,6 +1682,9 @@ function openEditOperationModal(id, isOrder) {
     document.getElementById('edit-op-fecha').value = ord.fecha || todayISO();
     document.getElementById('edit-op-tipo').value = 'PEDIDO';
     document.getElementById('edit-op-order-estado').value = ord.estado || 'PENDIENTE';
+    if (document.getElementById('edit-op-order-marca')) {
+      document.getElementById('edit-op-order-marca').value = ord.marca ? normalizeOrderBrand(ord.marca, ord) : 'AUTO';
+    }
     document.getElementById('edit-op-cliente').value = ord.cliente || '';
     document.getElementById('edit-op-monto').value = Number(ord.totalEstimado) || 0;
     document.getElementById('edit-op-medio').value = 'ENCARGO';
@@ -1603,6 +1698,9 @@ function openEditOperationModal(id, isOrder) {
     document.getElementById('edit-op-fecha').value = mov.fecha || todayISO();
     document.getElementById('edit-op-tipo').value = normalizeOpType(mov.tipo) || 'VENTA A CREDITO';
     document.getElementById('edit-op-order-estado').value = 'PENDIENTE';
+    if (document.getElementById('edit-op-order-marca')) {
+      document.getElementById('edit-op-order-marca').value = 'AUTO';
+    }
     document.getElementById('edit-op-cliente').value = mov.barbero ? `${mov.barberia} | ${mov.barbero}` : (mov.barberia || '');
     document.getElementById('edit-op-monto').value = Number(mov.monto) || 0;
     document.getElementById('edit-op-medio').value = mov.medio || 'EFECTIVO';
@@ -1618,8 +1716,11 @@ function openEditOperationModal(id, isOrder) {
 
 function toggleEditOpOrderStatus() {
   const tipo = normalizeOpType(document.getElementById('edit-op-tipo').value);
-  document.getElementById('edit-op-order-status-group').style.display = (tipo === 'PEDIDO') ? 'block' : 'none';
-  document.getElementById('edit-op-picker-box').style.display = (tipo === 'ABONO / PAGO') ? 'none' : 'block';
+  const statusGroup = document.getElementById('edit-op-order-status-group');
+  if (statusGroup) statusGroup.style.display = (tipo === 'PEDIDO') ? 'grid' : 'none';
+
+  const hidePicker = tipo === 'ABONO / PAGO' || tipo === 'PAGO FACTURA';
+  document.getElementById('edit-op-picker-box').style.display = hidePicker ? 'none' : 'block';
 
   const cliInput = document.getElementById('edit-op-cliente');
   const cliLabel = document.getElementById('edit-op-cliente-label');
@@ -1627,6 +1728,8 @@ function toggleEditOpOrderStatus() {
     cliInput.required = false;
     if (tipo === 'VENTA CONTADO') {
       cliLabel.textContent = 'Cliente (Opcional — vacío = Venta Rápida / Consumidor Final)';
+    } else if (tipo === 'PAGO FACTURA') {
+      cliLabel.textContent = 'Proveedor / Referencia de Factura';
     } else {
       cliLabel.textContent = 'Cliente (Barbería | Barbero) *';
     }
@@ -1700,6 +1803,7 @@ async function saveEditedOperation(e) {
   const newFecha = document.getElementById('edit-op-fecha').value || todayISO();
   const newTipo = normalizeOpType(document.getElementById('edit-op-tipo').value);
   const newOrderEstado = document.getElementById('edit-op-order-estado').value;
+  const newOrderMarcaRaw = document.getElementById('edit-op-order-marca')?.value || 'AUTO';
   const rawCli = document.getElementById('edit-op-cliente').value.trim();
   if (newTipo === 'VENTA A CREDITO' && (!rawCli || isAnonymousClientName(rawCli))) {
     showToast('Las ventas a crédito requieren seleccionar o crear un cliente');
@@ -1712,7 +1816,7 @@ async function saveEditedOperation(e) {
     return;
   }
 
-  const newMonto = Number(document.getElementById('edit-op-monto').value) || 0;
+  const newMonto = Math.max(0, Number(document.getElementById('edit-op-monto').value) || 0);
   const newMedio = document.getElementById('edit-op-medio').value;
   const newDetalle = document.getElementById('edit-op-detalle').value.trim();
   const newObs = document.getElementById('edit-op-obs').value.trim();
@@ -1721,13 +1825,16 @@ async function saveEditedOperation(e) {
   if (newTipo === 'VENTA CONTADO' && (!rawCli || isAnonymousClientName(rawCli))) {
     barberia = CONSUMIDOR_FINAL_BARBERIA;
     barbero = CONSUMIDOR_FINAL_BARBERO;
+  } else if (newTipo === 'PAGO FACTURA' && !rawCli) {
+    barberia = 'PROVEEDOR';
+    barbero = '';
   } else if (rawCli.includes('|')) {
     const parts = rawCli.split('|');
     barberia = parts[0].trim();
     barbero = parts[1].trim();
   }
   const compositeCli = barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : (isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase());
-  const matchedCli = findClientByComposite(compositeCli);
+  const matchedCli = newTipo === 'PAGO FACTURA' ? null : findClientByComposite(compositeCli);
 
   if (newTipo === 'VENTA A CREDITO') {
     const creditCheck = checkCreditLimitForOperation({
@@ -1744,13 +1851,26 @@ async function saveEditedOperation(e) {
   }
 
   let preservedCreatedAt = undefined;
+  let linkedInvoiceId = '';
   if (!wasOrder) {
     const oldMov = db.movs.find(m => m.id === id);
-    if (oldMov) preservedCreatedAt = oldMov.createdAt;
-    if (oldMov && oldMov.items && oldMov.items.length && normalizeOpType(oldMov.tipo) !== 'ABONO / PAGO') {
-      oldMov.items.forEach(it => {
-        applyInventoryStockDelta(it.codigo, Number(it.qty));
-      });
+    if (oldMov) {
+      preservedCreatedAt = oldMov.createdAt;
+      const oldNormTipo = normalizeOpType(oldMov.tipo);
+      if (oldMov.items && oldMov.items.length && oldNormTipo !== 'ABONO / PAGO' && oldNormTipo !== 'PAGO FACTURA') {
+        oldMov.items.forEach(it => {
+          applyInventoryStockDelta(it.codigo, Number(it.qty));
+        });
+      }
+      if (oldNormTipo === 'PAGO FACTURA' && oldMov.invoiceId) {
+        linkedInvoiceId = oldMov.invoiceId;
+        const linkedInv = (db.invoices || []).find(inv => inv.id === linkedInvoiceId);
+        if (linkedInv) {
+          linkedInv.montoPagado = Math.max(0, (Number(linkedInv.montoPagado) || 0) - (Number(oldMov.monto) || 0));
+          linkedInv.condicion = 'CREDITO';
+          normalizeInvoiceRecord(linkedInv);
+        }
+      }
     }
   } else {
     const oldOrd = db.orders.find(o => o.id === id);
@@ -1758,6 +1878,11 @@ async function saveEditedOperation(e) {
   }
 
   const editTs = Date.now();
+  const resolvedMarca = normalizeOrderBrand(newOrderMarcaRaw, {
+    items: editOpCart,
+    detalleManual: newDetalle,
+    notas: newObs
+  });
 
   if (newTipo === 'PEDIDO') {
     if (!wasOrder) {
@@ -1776,6 +1901,7 @@ async function saveEditedOperation(e) {
         cliente: compositeCli,
         zona: matchedCli ? (matchedCli.zona || '') : '',
         ruta: matchedCli ? (matchedCli.ruta || 'A DEFINIR') : 'A DEFINIR',
+        marca: resolvedMarca,
         items: [...editOpCart],
         detalleManual: editOpCart.length ? '' : newDetalle,
         totalEstimado: newMonto,
@@ -1804,6 +1930,7 @@ async function saveEditedOperation(e) {
         ord.cliente = compositeCli;
         if (matchedCli && matchedCli.zona) ord.zona = matchedCli.zona;
         ord.ruta = matchedCli ? (matchedCli.ruta || 'A DEFINIR') : (ord.ruta || 'A DEFINIR');
+        ord.marca = resolvedMarca;
         ord.items = [...editOpCart];
         ord.detalleManual = editOpCart.length ? '' : newDetalle;
         ord.totalEstimado = newMonto;
@@ -1813,10 +1940,20 @@ async function saveEditedOperation(e) {
       }
     }
   } else {
-    if (editOpCart.length && newTipo !== 'ABONO / PAGO') {
+    const deductStock = newTipo !== 'ABONO / PAGO' && newTipo !== 'PAGO FACTURA';
+    if (editOpCart.length && deductStock) {
       editOpCart.forEach(it => {
         applyInventoryStockDelta(it.codigo, -Number(it.qty));
       });
+    }
+
+    if (newTipo === 'PAGO FACTURA' && linkedInvoiceId) {
+      const linkedInv = (db.invoices || []).find(inv => inv.id === linkedInvoiceId);
+      if (linkedInv) {
+        linkedInv.montoPagado = Math.min(linkedInv.monto, (Number(linkedInv.montoPagado) || 0) + newMonto);
+        linkedInv.condicion = 'CREDITO';
+        normalizeInvoiceRecord(linkedInv);
+      }
     }
 
     const finalDetalle = newDetalle || (editOpCart.length ? editOpCart.map(i => `${i.qty}x ${i.producto}`).join(', ') : getOpTypeLabel(newTipo));
@@ -1830,11 +1967,12 @@ async function saveEditedOperation(e) {
         updatedAt: editTs,
         barberia: isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase(),
         barbero: isAnonymousClientName(barberia) ? '' : barbero.toUpperCase(),
+        zona: newTipo === 'PAGO FACTURA' ? 'PROVEEDOR' : (matchedCli ? normalizeZoneName(matchedCli.zona || '') : ''),
         tipo: newTipo,
         detalle: finalDetalle,
         medio: newMedio === 'ENCARGO' ? 'EFECTIVO' : newMedio,
         monto: newMonto,
-        items: [...editOpCart],
+        items: deductStock ? [...editOpCart] : [],
         obs: newObs
       });
     } else {
@@ -1844,11 +1982,13 @@ async function saveEditedOperation(e) {
         mov.updatedAt = editTs;
         mov.barberia = isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase();
         mov.barbero = isAnonymousClientName(barberia) ? '' : barbero.toUpperCase();
+        if (newTipo === 'PAGO FACTURA') mov.zona = 'PROVEEDOR';
+        else if (matchedCli && matchedCli.zona) mov.zona = normalizeZoneName(matchedCli.zona);
         mov.tipo = newTipo;
         mov.detalle = finalDetalle;
         mov.medio = newMedio === 'ENCARGO' ? 'EFECTIVO' : newMedio;
         mov.monto = newMonto;
-        mov.items = [...editOpCart];
+        mov.items = deductStock ? [...editOpCart] : [];
         mov.obs = newObs;
       }
     }
@@ -1869,6 +2009,7 @@ function resetEditOpModalForm() {
   if (document.getElementById('edit-op-fecha')) document.getElementById('edit-op-fecha').value = todayISO();
   if (document.getElementById('edit-op-tipo')) document.getElementById('edit-op-tipo').value = 'VENTA A CREDITO';
   if (document.getElementById('edit-op-order-estado')) document.getElementById('edit-op-order-estado').value = 'PENDIENTE';
+  if (document.getElementById('edit-op-order-marca')) document.getElementById('edit-op-order-marca').value = 'AUTO';
   if (document.getElementById('edit-op-cliente')) document.getElementById('edit-op-cliente').value = '';
   if (document.getElementById('edit-op-prod-search')) document.getElementById('edit-op-prod-search').value = '';
   if (document.getElementById('edit-op-prod-qty')) document.getElementById('edit-op-prod-qty').value = 1;
@@ -1889,7 +2030,7 @@ function deleteFromEditOpModal() {
   else deleteMovement(id);
 }
 
-/* --- GESTOR MINIMALISTA DE TAREAS CON DESCRIPCIÓN, FOTOS Y LIGHTBOX --- */
+/* --- GESTOR MINIMALISTA DE TAREAS (SIN CLIENTES, CON CATEGORÍA, ETIQUETAS Y TIMESTAMPS) --- */
 function findClientByComposite(rawCli) {
   if (!rawCli || isAnonymousClientName(rawCli)) return null;
   const parts = rawCli.split('|');
@@ -1904,20 +2045,16 @@ function findClientByComposite(rawCli) {
   );
 }
 
-function autoFillTaskTitle() {
-  const tipo = document.getElementById('task-tipo').value;
-  const cli = document.getElementById('task-cliente').value.trim();
-  const titleInput = document.getElementById('task-titulo');
-  if (!cli) return;
-
-  const shortName = cli.includes('|') ? cli.split('|')[1].trim() : cli;
-  if (tipo === 'AVISO PAGO') {
-    titleInput.value = `Avisar a ${shortName} sobre saldo pendiente`;
-  } else if (tipo === 'GRABAR POLO') {
-    titleInput.value = `Grabar polo barbero en local de ${shortName}`;
-  } else if (tipo === 'AVISO RUTA') {
-    titleInput.value = `Avisar a ${shortName} visita en su zona`;
-  }
+function formatFullDateTimeStamp(ms) {
+  const ts = parseCreatedAtMs(ms);
+  if (!ts) return '';
+  const d = new Date(ts);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
 }
 
 function compressImageFile(file, maxSide = 900, quality = 0.72) {
@@ -2051,6 +2188,69 @@ function closeLightbox(event) {
   }
 }
 
+function renderTaskTagsEditor(target = 'new') {
+  const list = target === 'edit' ? editTaskTags : newTaskTags;
+  const containerId = target === 'edit' ? 'edit-task-tags-list' : 'task-tags-list';
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!list.length) {
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = list.map((tag, idx) => `
+    <span class="task-tag-pill">
+      <span>#${escapeAttr(tag)}</span>
+      <button type="button" class="task-tag-remove-btn" onclick="removeTaskTag('${target}', ${idx})" aria-label="Quitar etiqueta ${escapeAttr(tag)}" title="Quitar etiqueta">×</button>
+    </span>
+  `).join('');
+}
+
+function addTaskTag(target = 'new', rawTag = '') {
+  const clean = String(rawTag || '').trim().replace(/^#+/, '');
+  if (!clean) return;
+  const list = target === 'edit' ? editTaskTags : newTaskTags;
+  const norm = stripAccents(clean).toUpperCase();
+  if (!list.some(t => stripAccents(t).toUpperCase() === norm)) {
+    list.push(clean);
+  }
+  renderTaskTagsEditor(target);
+}
+
+function addTaskTagFromInput(target = 'new') {
+  const inputId = target === 'edit' ? 'edit-task-tag-input' : 'task-tag-input';
+  const inputEl = document.getElementById(inputId);
+  if (!inputEl) return;
+  const parts = String(inputEl.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  parts.forEach(p => addTaskTag(target, p));
+  inputEl.value = '';
+  inputEl.focus();
+}
+
+function handleTaskTagKeydown(event, target = 'new') {
+  if (!event) return;
+  if (event.key === 'Enter' || event.key === ',') {
+    event.preventDefault();
+    addTaskTagFromInput(target);
+  }
+}
+
+function removeTaskTag(target = 'new', idx) {
+  const list = target === 'edit' ? editTaskTags : newTaskTags;
+  if (idx >= 0 && idx < list.length) {
+    list.splice(idx, 1);
+  }
+  renderTaskTagsEditor(target);
+}
+
+async function removeTaskTagInline(taskId, tagIdx) {
+  const t = (db.tasks || []).find(x => x.id === taskId);
+  if (!t || !Array.isArray(t.tags)) return;
+  t.tags.splice(tagIdx, 1);
+  t.updatedAt = Date.now();
+  await persistData();
+  showToast('Etiqueta eliminada');
+}
+
 function setTaskFilter(filter, btn) {
   activeTaskFilter = filter;
   document.querySelectorAll('#task-filters .chip').forEach(c => c.classList.remove('active'));
@@ -2061,6 +2261,8 @@ function setTaskFilter(filter, btn) {
 function resetTaskFilters() {
   const searchEl = document.getElementById('task-search');
   if (searchEl) searchEl.value = '';
+  const sortEl = document.getElementById('task-sort');
+  if (sortEl) sortEl.value = 'RECIENTES';
   activeTaskFilter = 'TODAS';
   const chips = document.querySelectorAll('#task-filters .chip');
   chips.forEach(c => {
@@ -2076,11 +2278,12 @@ function resetTaskForm() {
   if (document.getElementById('task-titulo')) document.getElementById('task-titulo').value = '';
   if (document.getElementById('task-desc')) document.getElementById('task-desc').value = '';
   if (document.getElementById('task-fecha')) document.getElementById('task-fecha').value = todayISO();
-  if (document.getElementById('task-tipo')) document.getElementById('task-tipo').value = 'GENERAL';
-  if (document.getElementById('task-cliente')) document.getElementById('task-cliente').value = '';
+  if (document.getElementById('task-categoria')) document.getElementById('task-categoria').value = 'GENERAL';
+  if (document.getElementById('task-tag-input')) document.getElementById('task-tag-input').value = '';
   if (document.getElementById('task-images-input')) document.getElementById('task-images-input').value = '';
-  hideSuggestionBox('task-client-suggestions');
   newTaskImages = [];
+  newTaskTags = [];
+  renderTaskTagsEditor('new');
   renderTaskImagePreviews('new');
 }
 
@@ -2091,31 +2294,40 @@ function resetEditTaskForm() {
   if (document.getElementById('edit-task-titulo')) document.getElementById('edit-task-titulo').value = '';
   if (document.getElementById('edit-task-desc')) document.getElementById('edit-task-desc').value = '';
   if (document.getElementById('edit-task-fecha')) document.getElementById('edit-task-fecha').value = todayISO();
-  if (document.getElementById('edit-task-tipo')) document.getElementById('edit-task-tipo').value = 'GENERAL';
-  if (document.getElementById('edit-task-cliente')) document.getElementById('edit-task-cliente').value = '';
+  if (document.getElementById('edit-task-categoria')) document.getElementById('edit-task-categoria').value = 'GENERAL';
+  if (document.getElementById('edit-task-tag-input')) document.getElementById('edit-task-tag-input').value = '';
   if (document.getElementById('edit-task-images-input')) document.getElementById('edit-task-images-input').value = '';
-  hideSuggestionBox('edit-task-client-suggestions');
+  const tsInfo = document.getElementById('edit-task-timestamps-info');
+  if (tsInfo) tsInfo.textContent = '';
   editTaskImages = [];
+  editTaskTags = [];
+  renderTaskTagsEditor('edit');
   renderTaskImagePreviews('edit');
 }
 
 async function saveScheduledTask(e) {
   e.preventDefault();
+  const pendingTagInput = document.getElementById('task-tag-input')?.value?.trim();
+  if (pendingTagInput) addTaskTagFromInput('new');
+
   const fecha = document.getElementById('task-fecha').value || todayISO();
-  const tipo = document.getElementById('task-tipo').value;
-  const cliente = document.getElementById('task-cliente').value.trim().toUpperCase();
+  const categoria = normalizeTaskCategory(document.getElementById('task-categoria')?.value || 'GENERAL');
   const titulo = document.getElementById('task-titulo').value.trim();
   const desc = (document.getElementById('task-desc')?.value || '').trim();
+  if (!titulo) return;
 
+  const nowTs = Date.now();
   db.tasks.unshift({
-    id: 'TSK-' + Date.now(),
+    id: 'TSK-' + nowTs,
     fecha,
-    tipo,
-    cliente,
+    categoria,
+    tags: [...newTaskTags],
     titulo,
     desc,
     images: [...newTaskImages],
-    done: false
+    done: false,
+    createdAt: nowTs,
+    updatedAt: nowTs
   });
 
   resetTaskForm();
@@ -2128,14 +2340,28 @@ function openEditTaskModal(id) {
   if (!t) return;
   document.getElementById('edit-task-id').value = t.id;
   document.getElementById('edit-task-fecha').value = t.fecha || todayISO();
-  document.getElementById('edit-task-tipo').value = t.tipo || 'GENERAL';
-  document.getElementById('edit-task-cliente').value = t.cliente || '';
+  if (document.getElementById('edit-task-categoria')) {
+    document.getElementById('edit-task-categoria').value = normalizeTaskCategory(t.categoria, t.tipo);
+  }
   document.getElementById('edit-task-titulo').value = t.titulo || '';
   if (document.getElementById('edit-task-desc')) {
     document.getElementById('edit-task-desc').value = t.desc || '';
   }
+  editTaskTags = normalizeTaskTags(t.tags, (!t.tags && !t.categoria) ? t.tipo : '');
+  renderTaskTagsEditor('edit');
   editTaskImages = Array.isArray(t.images) ? [...t.images] : [];
   renderTaskImagePreviews('edit');
+
+  const tsInfo = document.getElementById('edit-task-timestamps-info');
+  if (tsInfo) {
+    const createdTxt = formatFullDateTimeStamp(t.createdAt);
+    const updatedTxt = formatFullDateTimeStamp(t.updatedAt);
+    const parts = [];
+    if (createdTxt) parts.push(`Creada: ${createdTxt}`);
+    if (updatedTxt && t.updatedAt > (t.createdAt || 0) + 1000) parts.push(`Modificada: ${updatedTxt}`);
+    tsInfo.textContent = parts.join(' · ');
+  }
+
   document.getElementById('task-modal').style.display = 'flex';
 }
 
@@ -2145,12 +2371,19 @@ async function saveEditedTask(e) {
   const t = (db.tasks || []).find(x => x.id === id);
   if (!t) return;
 
+  const pendingTagInput = document.getElementById('edit-task-tag-input')?.value?.trim();
+  if (pendingTagInput) addTaskTagFromInput('edit');
+
   t.fecha = document.getElementById('edit-task-fecha').value || todayISO();
-  t.tipo = document.getElementById('edit-task-tipo').value;
-  t.cliente = document.getElementById('edit-task-cliente').value.trim().toUpperCase();
+  t.categoria = normalizeTaskCategory(document.getElementById('edit-task-categoria')?.value || 'GENERAL');
+  t.tags = [...editTaskTags];
   t.titulo = document.getElementById('edit-task-titulo').value.trim();
   t.desc = (document.getElementById('edit-task-desc')?.value || '').trim();
   t.images = [...editTaskImages];
+  delete t.cliente;
+  delete t.tipo;
+  if (!t.createdAt) t.createdAt = Date.now();
+  t.updatedAt = Date.now();
 
   resetEditTaskForm();
   closeModal('task-modal');
@@ -2162,6 +2395,7 @@ async function toggleTaskDone(id) {
   const t = db.tasks.find(x => x.id === id);
   if (!t) return;
   t.done = !t.done;
+  t.updatedAt = Date.now();
   await persistData();
   showToast(t.done ? '✔ Tarea completada' : 'Tarea marcada como pendiente');
 }
@@ -2178,52 +2412,75 @@ function renderAgenda() {
   if (!listEl) return;
 
   const today = todayISO();
-  const q = (document.getElementById('task-search')?.value || '').trim().toLowerCase();
+  const q = stripAccents(document.getElementById('task-search')?.value || '').trim().toLowerCase();
+  const sortMode = document.getElementById('task-sort')?.value || 'RECIENTES';
+
   let tasks = [...(db.tasks || [])].sort((a, b) => {
     if (Boolean(a.done) !== Boolean(b.done)) return a.done ? 1 : -1;
-    return (a.fecha || '').localeCompare(b.fecha || '');
+    if (sortMode === 'PROGRAMADA') {
+      const cmp = (a.fecha || '').localeCompare(b.fecha || '');
+      if (cmp !== 0) return cmp;
+      return parseCreatedAtMs(b.createdAt) - parseCreatedAtMs(a.createdAt);
+    }
+    if (sortMode === 'MODIFICADAS') {
+      return parseCreatedAtMs(b.updatedAt || b.createdAt) - parseCreatedAtMs(a.updatedAt || a.createdAt);
+    }
+    return parseCreatedAtMs(b.createdAt || b.updatedAt) - parseCreatedAtMs(a.createdAt || a.updatedAt);
   });
 
   if (activeTaskFilter === 'PENDIENTES') tasks = tasks.filter(t => !t.done);
   else if (activeTaskFilter === 'HECHAS') tasks = tasks.filter(t => t.done);
 
   if (q) {
-    tasks = tasks.filter(t =>
-      (t.titulo || '').toLowerCase().includes(q) ||
-      (t.desc || '').toLowerCase().includes(q) ||
-      (t.cliente || '').toLowerCase().includes(q) ||
-      (t.tipo || '').toLowerCase().includes(q) ||
-      (t.fecha || '').toLowerCase().includes(q) ||
-      formatDateDMY(t.fecha || '').toLowerCase().includes(q)
-    );
+    tasks = tasks.filter(t => {
+      const catMeta = TASK_CATEGORIES[normalizeTaskCategory(t.categoria, t.tipo)] || TASK_CATEGORIES.GENERAL;
+      const tagsStr = Array.isArray(t.tags) ? t.tags.join(' ') : '';
+      const hay = stripAccents(`${t.titulo || ''} ${t.desc || ''} ${catMeta.label} ${tagsStr} ${t.fecha || ''} ${formatDateDMY(t.fecha || '')}`).toLowerCase();
+      return hay.includes(q);
+    });
   }
 
   listEl.innerHTML = tasks.length ? tasks.map(t => {
-    const isOverdue = !t.done && t.fecha < today;
+    const isOverdue = !t.done && t.fecha && t.fecha < today;
     const isToday = !t.done && t.fecha === today;
     const cardClass = t.done ? 'task-done' : (isOverdue ? 'task-overdue' : (isToday ? 'task-today' : ''));
-    const cliObj = findClientByComposite(t.cliente);
-    const waUrl = buildWhatsAppLinkForClient(cliObj, t.tipo);
     const imgs = Array.isArray(t.images) ? t.images : [];
     const thumbsHtml = imgs.length
       ? `<div class="task-thumbs-row">${imgs.map(src => `<img src="${src}" class="task-thumb-img" alt="Adjunto" onclick="openLightbox('${src}')" />`).join('')}</div>`
       : '';
-    const metaParts = [formatDateDMY(t.fecha)];
-    if (t.cliente) metaParts.push(t.cliente);
+
+    const catMeta = TASK_CATEGORIES[normalizeTaskCategory(t.categoria, t.tipo)] || TASK_CATEGORIES.GENERAL;
+    const tags = normalizeTaskTags(t.tags, (!t.tags && !t.categoria) ? t.tipo : '');
+    const tagsHtml = tags.map((tag, idx) => `
+      <span class="task-tag-pill">
+        <span>#${escapeAttr(tag)}</span>
+        <button type="button" class="task-tag-remove-btn" onclick="removeTaskTagInline('${t.id}', ${idx})" title="Quitar etiqueta">×</button>
+      </span>
+    `).join('');
+
+    const createdTxt = formatFullDateTimeStamp(t.createdAt);
+    const updatedTxt = (t.updatedAt && t.updatedAt > (t.createdAt || 0) + 1000) ? formatFullDateTimeStamp(t.updatedAt) : '';
 
     return `
       <div class="task-card ${cardClass}">
         <div style="display:flex; align-items:flex-start; gap:12px; min-width:0; flex:1;">
-          <button class="task-check-btn ${t.done ? 'checked' : ''}" onclick="toggleTaskDone('${t.id}')" title="${t.done ? 'Marcar pendiente' : 'Completar'}">✔</button>
+          <button type="button" class="task-check-btn ${t.done ? 'checked' : ''}" onclick="toggleTaskDone('${t.id}')" title="${t.done ? 'Marcar pendiente' : 'Completar'}">${t.done ? '✔' : ''}</button>
           <div style="min-width:0; flex:1;">
             <div class="font-bold" style="font-size:14px; ${t.done ? 'text-decoration:line-through;' : ''}">${escapeAttr(t.titulo)}</div>
             ${t.desc ? `<div class="task-desc-text">${escapeAttr(t.desc)}</div>` : ''}
-            <div class="muted" style="font-size:11.5px; margin-top:4px;">${isOverdue ? '⚠️ ' : ''}${escapeAttr(metaParts.join(' · '))}</div>
+            <div class="task-card-badges-row">
+              <span class="task-cat-pill">${escapeAttr(catMeta.label)}</span>
+              ${tagsHtml}
+            </div>
+            <div class="task-timestamps-meta">
+              ${t.fecha ? `<span>${isOverdue ? '⚠️ ' : '📅 '}Objetivo: <strong>${escapeAttr(formatDateDMY(t.fecha))}</strong></span>` : ''}
+              ${createdTxt ? `<span>🕒 Creada: ${escapeAttr(createdTxt)}</span>` : ''}
+              ${updatedTxt ? `<span>✏️ Editada: ${escapeAttr(updatedTxt)}</span>` : ''}
+            </div>
             ${thumbsHtml}
           </div>
         </div>
         <div class="action-icon-group" style="flex-shrink:0;">
-          ${waUrl ? `<a href="${waUrl}" target="_blank" class="btn-sm btn-wa">WA</a>` : ''}
           <button class="btn-icon" onclick="openEditTaskModal('${t.id}')" title="Editar">✏️</button>
           <button class="btn-icon btn-icon-del" onclick="deleteScheduledTask('${t.id}')" title="Eliminar">🗑</button>
         </div>
@@ -2527,12 +2784,10 @@ function onGenericClientSearchInput(inputId, boxId, opts = {}) {
   const input = document.getElementById(inputId);
   const box = document.getElementById(boxId);
   if (!input || !box) return;
-  const mode = inputId === 'task-cliente' ? 'task'
-    : inputId === 'edit-task-cliente' ? 'edit-task'
-      : inputId === 'quick-order-cli' ? 'quick-order'
-        : inputId === 'edit-op-cliente' ? 'edit-op'
-          : inputId === 'invoice-cliente' ? 'invoice'
-            : (opts.mode || 'generic');
+  const mode = inputId === 'quick-order-cli' ? 'quick-order'
+    : inputId === 'edit-op-cliente' ? 'edit-op'
+      : inputId === 'invoice-cliente' ? 'invoice'
+        : (opts.mode || 'generic');
   const html = renderGenericClientSuggestionsHtml(input.value, inputId, boxId, mode);
   if (!html) {
     box.style.display = 'none';
@@ -2551,8 +2806,6 @@ function selectGenericClientChip(inputId, boxId, composite, mode = '') {
 
   if (mode === 'mov') {
     selectMovFormClient(composite);
-  } else if (mode === 'task') {
-    autoFillTaskTitle();
   } else if (mode === 'quick-preview') {
     selectQuickPreviewClient(composite);
   } else if (mode && mode.startsWith('batch:')) {
@@ -2969,6 +3222,10 @@ function resetMovementForm() {
   lastDetectedOrder = null;
   if (document.getElementById('mov-fecha')) document.getElementById('mov-fecha').value = todayISO();
   if (document.getElementById('mov-tipo')) document.getElementById('mov-tipo').value = 'VENTA A CREDITO';
+  if (document.getElementById('mov-order-marca')) document.getElementById('mov-order-marca').value = 'AUTO';
+  if (document.getElementById('mov-invoice-select')) document.getElementById('mov-invoice-select').value = '';
+  if (document.getElementById('mov-invoice-info')) document.getElementById('mov-invoice-info').style.display = 'none';
+  if (document.getElementById('mov-stock-impact-preview')) document.getElementById('mov-stock-impact-preview').style.display = 'none';
   if (document.getElementById('mov-cliente-search')) document.getElementById('mov-cliente-search').value = '';
   if (document.getElementById('prod-pick-search')) document.getElementById('prod-pick-search').value = '';
   if (document.getElementById('prod-pick-qty')) document.getElementById('prod-pick-qty').value = 1;
@@ -2988,29 +3245,179 @@ function resetMovementForm() {
   hideSuggestionBox('prod-pick-suggestions');
 }
 
-/* --- CARRITO DE PRODUCTOS Y DESCUENTO AUTOMÁTICO DE STOCK --- */
+/* --- CARRITO DE PRODUCTOS, IMPACTO EN STOCK Y PAGO A FACTURAS --- */
+function populateMovInvoiceSelect(preselectId = '') {
+  const sel = document.getElementById('mov-invoice-select');
+  if (!sel) return;
+  const prevVal = preselectId || sel.value || '';
+  const pendingInvoices = (db.invoices || [])
+    .map(inv => {
+      normalizeInvoiceRecord(inv);
+      const monto = Math.max(0, Number(inv.monto) || 0);
+      const pagado = Math.max(0, Number(inv.montoPagado) || 0);
+      const saldo = Math.max(0, monto - pagado);
+      return { inv, saldo };
+    })
+    .filter(({ inv, saldo }) => inv.condicion === 'CREDITO' && saldo > 0)
+    .sort((a, b) => (a.inv.fecha || '').localeCompare(b.inv.fecha || ''));
+
+  if (!pendingInvoices.length) {
+    sel.innerHTML = `<option value="">No hay facturas a crédito con saldo pendiente</option>`;
+    sel.value = '';
+    return;
+  }
+
+  sel.innerHTML = `<option value="">Seleccioná la factura a abonar...</option>` +
+    pendingInvoices.map(({ inv, saldo }) => {
+      const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
+      return `<option value="${escapeAttr(inv.id)}">${escapeAttr(meta.label)} · N° ${escapeAttr(inv.numero || '-')} · ${escapeAttr(inv.cliente || '-')} (Saldo: ${fmtMoney(saldo)})</option>`;
+    }).join('');
+
+  if (prevVal && pendingInvoices.some(({ inv }) => inv.id === prevVal)) {
+    sel.value = prevVal;
+  } else if (pendingInvoices.length === 1) {
+    sel.value = pendingInvoices[0].inv.id;
+  }
+}
+
+function onMovInvoiceSelectChange() {
+  const sel = document.getElementById('mov-invoice-select');
+  const infoEl = document.getElementById('mov-invoice-info');
+  if (!sel || !infoEl) return;
+
+  const inv = (db.invoices || []).find(x => x.id === sel.value);
+  if (!inv) {
+    infoEl.style.display = 'none';
+    infoEl.innerHTML = '';
+    return;
+  }
+
+  normalizeInvoiceRecord(inv);
+  const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
+  const total = Math.max(0, Number(inv.monto) || 0);
+  const pagado = Math.max(0, Number(inv.montoPagado) || 0);
+  const saldo = Math.max(0, total - pagado);
+
+  infoEl.className = 'field-hint-box';
+  infoEl.style.display = 'block';
+  infoEl.innerHTML = `
+    <div><strong>${escapeAttr(meta.label)}</strong> · N° ${escapeAttr(inv.numero || '-')} · ${escapeAttr(inv.cliente || '-')} (${escapeAttr(formatDateDMY(inv.fecha || ''))})</div>
+    <div>Total: <strong>${fmtMoney(total)}</strong> · Abonado: <strong class="text-green">${fmtMoney(pagado)}</strong> · Saldo pendiente: <strong class="text-amber">${fmtMoney(saldo)}</strong></div>
+  `;
+
+  const montoEl = document.getElementById('mov-monto');
+  const detalleEl = document.getElementById('mov-detalle');
+  if (montoEl) montoEl.value = saldo;
+  if (detalleEl && (!detalleEl.value.trim() || detalleEl.value.startsWith('Pago factura '))) {
+    detalleEl.value = `Pago factura ${meta.label} N° ${inv.numero || inv.id}`;
+  }
+}
+
+function payInvoiceInOperations(invoiceId) {
+  const inv = (db.invoices || []).find(x => x.id === invoiceId);
+  if (!inv) return;
+  normalizeInvoiceRecord(inv);
+  const saldo = Math.max(0, (Number(inv.monto) || 0) - (Number(inv.montoPagado) || 0));
+  if (saldo <= 0) {
+    showToast('Esta factura ya está pagada por completo');
+    return;
+  }
+
+  switchTab('movimientos');
+  const tipoEl = document.getElementById('mov-tipo');
+  if (tipoEl) tipoEl.value = 'PAGO FACTURA';
+  toggleProductPicker();
+  populateMovInvoiceSelect(invoiceId);
+  const sel = document.getElementById('mov-invoice-select');
+  if (sel) sel.value = invoiceId;
+  onMovInvoiceSelectChange();
+  const montoEl = document.getElementById('mov-monto');
+  if (montoEl) {
+    montoEl.value = saldo;
+    montoEl.focus();
+  }
+  const formEl = document.getElementById('mov-form');
+  if (formEl && typeof formEl.scrollIntoView === 'function') {
+    formEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  showToast(`🧾 Listo para abonar factura ${inv.numero || ''}`);
+}
+
+function renderMovStockImpactPreview() {
+  const box = document.getElementById('mov-stock-impact-preview');
+  if (!box) return;
+  const tipo = normalizeOpType(document.getElementById('mov-tipo')?.value || '');
+  if (!currentCart.length || tipo === 'ABONO / PAGO' || tipo === 'PAGO FACTURA') {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+
+  const isPedido = tipo === 'PEDIDO';
+  const rowsHtml = currentCart.map(item => {
+    const prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(item.codigo || '').toUpperCase());
+    if (!prod) {
+      return `<div><strong>${escapeAttr(item.producto)}</strong>: sin coincidencia en Stock</div>`;
+    }
+    const currentStock = getEffectiveInvStock(prod);
+    const nextStock = currentStock - (Number(item.qty) || 0);
+    const cls = nextStock < 0 ? 'text-red' : (nextStock <= 3 ? 'text-amber' : 'text-green');
+    if (isPedido) {
+      return `<div>📦 <strong>${escapeAttr(prod.producto)}</strong>: stock actual <strong>${currentStock} u.</strong> → proyectado al entregar: <strong class="${cls}">${nextStock} u.</strong></div>`;
+    }
+    return `<div>📦 <strong>${escapeAttr(prod.producto)}</strong>: stock actual <strong>${currentStock} u.</strong> → tras operación: <strong class="${cls}">${nextStock} u.</strong></div>`;
+  }).join('');
+
+  box.className = 'field-hint-box';
+  box.style.display = 'block';
+  box.innerHTML = `
+    <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.04em; color:#93c5fd; font-weight:700; margin-bottom:4px;">Impacto inmediato en Stock</div>
+    ${rowsHtml}
+  `;
+}
+
 function toggleProductPicker() {
   const tipo = normalizeOpType(document.getElementById('mov-tipo').value);
   const isAbono = tipo === 'ABONO / PAGO';
+  const isPedido = tipo === 'PEDIDO';
+  const isPagoFactura = tipo === 'PAGO FACTURA';
   const isContado = tipo === 'VENTA CONTADO';
 
-  document.getElementById('product-picker-box').style.display = isAbono ? 'none' : 'block';
+  document.getElementById('product-picker-box').style.display = (isAbono || isPagoFactura) ? 'none' : 'block';
+  const orderMarcaGroup = document.getElementById('mov-order-marca-group');
+  if (orderMarcaGroup) orderMarcaGroup.style.display = isPedido ? 'block' : 'none';
+
+  const invPickerGroup = document.getElementById('mov-invoice-picker-group');
+  if (invPickerGroup) invPickerGroup.style.display = isPagoFactura ? 'block' : 'none';
+
+  const cliWrap = document.getElementById('mov-client-wrap');
+  if (cliWrap) cliWrap.style.display = isPagoFactura ? 'none' : 'block';
+
   updateAbonoParcialVisibility();
 
-  const cliInput = document.getElementById('mov-cliente-search');
-  const cliLabel = document.getElementById('mov-cliente-label');
-  if (cliInput && cliLabel) {
-    cliInput.required = false;
-    if (isContado) {
-      cliLabel.textContent = 'Cliente (Opcional — vacío = Venta Rápida / Consumidor Final)';
-      cliInput.placeholder = 'Opcional: dejá vacío o elegí un cliente...';
-    } else {
-      cliLabel.textContent = 'Cliente (Barbería — Barbero) *';
-      cliInput.placeholder = 'Seleccioná o creá un cliente...';
+  if (isPagoFactura) {
+    populateMovInvoiceSelect();
+    onMovInvoiceSelectChange();
+    const noticeEl = document.getElementById('mov-abono-notice');
+    if (noticeEl) noticeEl.style.display = 'none';
+    hideMovClientAlert();
+  } else {
+    const cliInput = document.getElementById('mov-cliente-search');
+    const cliLabel = document.getElementById('mov-cliente-label');
+    if (cliInput && cliLabel) {
+      cliInput.required = false;
+      if (isContado) {
+        cliLabel.textContent = 'Cliente (Opcional — vacío = Venta Rápida / Consumidor Final)';
+        cliInput.placeholder = 'Opcional: dejá vacío o elegí un cliente...';
+      } else {
+        cliLabel.textContent = 'Cliente (Barbería — Barbero) *';
+        cliInput.placeholder = 'Seleccioná o creá un cliente...';
+      }
     }
+    hideMovClientAlert();
+    updateMovClientBalanceNotice();
   }
-  hideMovClientAlert();
-  updateMovClientBalanceNotice();
+  renderMovStockImpactPreview();
 }
 
 function fillConsumidorFinal() {
@@ -3064,7 +3471,8 @@ function removeCartItem(idx) {
 function renderCart() {
   const list = document.getElementById('cart-items-list');
   if (!currentCart.length) {
-    list.innerHTML = '';
+    if (list) list.innerHTML = '';
+    renderMovStockImpactPreview();
     return;
   }
   let total = 0;
@@ -3084,6 +3492,7 @@ function renderCart() {
   document.getElementById('mov-monto').value = total;
   document.getElementById('mov-detalle').value = details.join(', ');
   updateMovClientBalanceNotice();
+  renderMovStockImpactPreview();
 }
 
 /* --- PROCESAMIENTO DE AUDIOS DE WHATSAPP Y TEXTO CON GEMINI + PARSER LOCAL --- */
@@ -4945,15 +5354,18 @@ async function saveAllBatchOperations() {
       db.tasks.unshift({
         id: 'TSK-' + opTs,
         fecha: normalizeOperationDateISO(op.fechaProgramada || opFecha),
-        tipo: op.subtipoTarea || 'GENERAL',
-        cliente: isAnonymousClientName(rawCli) ? '' : rawCli.toUpperCase(),
+        categoria: normalizeTaskCategory('', op.subtipoTarea || 'GENERAL'),
+        tags: normalizeTaskTags([], op.subtipoTarea),
         titulo: op.notas || 'Tarea programada',
         desc: '',
         images: [],
-        done: false
+        done: false,
+        createdAt: opTs,
+        updatedAt: opTs
       });
     } else if (normOpTipo === 'PEDIDO') {
       const matched = findClientByComposite(barbero ? `${barberia} | ${barbero}` : rawCli);
+      const batchOrderDetail = op.resolvedItems.length ? '' : (op.notas || 'Pedido por lote');
       db.orders.unshift({
         id: 'ORD-' + opTs,
         fecha: opFecha,
@@ -4961,8 +5373,9 @@ async function saveAllBatchOperations() {
         cliente: barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : (isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase()),
         zona: resolvedZona,
         ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
+        marca: normalizeOrderBrand(op.marca || 'AUTO', { items: op.resolvedItems, detalleManual: batchOrderDetail, notas: op.notas || '' }),
         items: op.resolvedItems,
-        detalleManual: op.resolvedItems.length ? '' : (op.notas || 'Pedido por lote'),
+        detalleManual: batchOrderDetail,
         totalEstimado: op.totalCalculado,
         sena: Number(op.sena) || 0,
         estado: 'PENDIENTE',
@@ -5246,6 +5659,71 @@ async function saveMovement(e) {
 
   try {
     const tipo = normalizeOpType(document.getElementById('mov-tipo').value);
+    const fecha = document.getElementById('mov-fecha').value || todayISO();
+    const medio = document.getElementById('mov-medio').value;
+    const detalleInput = document.getElementById('mov-detalle').value.trim();
+    const obsInput = document.getElementById('mov-obs').value.trim();
+    const montoCheck = Math.max(0, Number(document.getElementById('mov-monto').value) || 0);
+    const movTs = Date.now();
+
+    if (tipo === 'PAGO FACTURA') {
+      const invoiceId = document.getElementById('mov-invoice-select')?.value || '';
+      const inv = (db.invoices || []).find(x => x.id === invoiceId);
+      if (!inv) {
+        showToast('Seleccioná una factura a crédito pendiente');
+        document.getElementById('mov-invoice-select')?.focus();
+        return;
+      }
+      normalizeInvoiceRecord(inv);
+      const saldoPendiente = Math.max(0, (Number(inv.monto) || 0) - (Number(inv.montoPagado) || 0));
+      if (saldoPendiente <= 0) {
+        showToast('Esta factura ya no tiene saldo pendiente');
+        return;
+      }
+      if (montoCheck <= 0) {
+        showToast('Ingresá un monto mayor a $0 para abonar la factura');
+        document.getElementById('mov-monto')?.focus();
+        return;
+      }
+
+      const applied = Math.min(montoCheck, saldoPendiente);
+      const sobrante = Math.max(0, montoCheck - saldoPendiente);
+      inv.montoPagado = Math.min(inv.monto, (Number(inv.montoPagado) || 0) + applied);
+      normalizeInvoiceRecord(inv);
+      inv.updatedAt = movTs;
+
+      const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
+      const nuevoSaldoInv = Math.max(0, inv.monto - inv.montoPagado);
+
+      db.movs.push({
+        id: 'MOV-' + movTs,
+        fecha,
+        createdAt: movTs,
+        barberia: `${meta.label.toUpperCase()} (${inv.numero || 'S/N'})`,
+        barbero: (inv.cliente || '').toUpperCase(),
+        zona: 'PROVEEDOR',
+        tipo: 'PAGO FACTURA',
+        invoiceId: inv.id,
+        invoiceNumero: inv.numero || '',
+        detalle: detalleInput || `Abono factura ${meta.label} N° ${inv.numero || '-'}`,
+        medio: medio === 'CUENTA CORRIENTE' ? 'EFECTIVO' : medio,
+        monto: applied,
+        items: [],
+        obs: sobrante > 0
+          ? `${obsInput ? obsInput + ' · ' : ''}Monto ingresado: ${fmtMoney(montoCheck)} · Excedente no aplicado: ${fmtMoney(sobrante)}`
+          : obsInput
+      });
+
+      resetMovementForm();
+      const fbMsg = nuevoSaldoInv <= 0
+        ? `✅ Factura ${meta.label} N° ${inv.numero || '-'} saldada por completo (${fmtMoney(applied)}).`
+        : `🧾 Abono a factura ${meta.label} N° ${inv.numero || '-'} (${fmtMoney(applied)}). Saldo pendiente: ${fmtMoney(nuevoSaldoInv)}.`;
+      showMovLastFeedback(fbMsg);
+      await persistData();
+      showToast(nuevoSaldoInv <= 0 ? '✅ Factura saldada por completo' : `🧾 Abono guardado · Saldo factura: ${fmtMoney(nuevoSaldoInv)}`);
+      return;
+    }
+
     const rawCli = document.getElementById('mov-cliente-search').value.trim();
 
     if (tipo === 'VENTA A CREDITO' && (!rawCli || isAnonymousClientName(rawCli))) {
@@ -5284,7 +5762,6 @@ async function saveMovement(e) {
       }
     }
 
-    const montoCheck = Math.max(0, Number(document.getElementById('mov-monto').value) || 0);
     if (tipo === 'VENTA A CREDITO') {
       const compositeCheck = barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : barberia.toUpperCase();
       const matchedForCheck = findClientByComposite(compositeCheck);
@@ -5309,14 +5786,15 @@ async function saveMovement(e) {
 
     const monto = montoCheck;
     const abonoParcial = Math.max(0, Number(document.getElementById('mov-abono-parcial').value) || 0);
-    const fecha = document.getElementById('mov-fecha').value || todayISO();
-    const medio = document.getElementById('mov-medio').value;
-    const detalleInput = document.getElementById('mov-detalle').value.trim();
-    const obsInput = document.getElementById('mov-obs').value.trim();
 
-    const movTs = Date.now();
     if (tipo === 'PEDIDO') {
       const matched = findClientByComposite(rawCli);
+      const rawMarca = document.getElementById('mov-order-marca')?.value || 'AUTO';
+      const resolvedMarca = normalizeOrderBrand(rawMarca, {
+        items: currentCart,
+        detalleManual: detalleInput,
+        notas: obsInput
+      });
       db.orders.unshift({
         id: 'ORD-' + movTs,
         fecha,
@@ -5324,6 +5802,7 @@ async function saveMovement(e) {
         cliente: barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : barberia.toUpperCase(),
         zona: resolvedZona,
         ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
+        marca: resolvedMarca,
         items: [...currentCart],
         detalleManual: currentCart.length ? '' : detalleInput,
         totalEstimado: monto,
@@ -5334,9 +5813,9 @@ async function saveMovement(e) {
       });
 
       resetMovementForm();
-      showMovLastFeedback('📦 Pedido guardado correctamente.');
+      showMovLastFeedback(`📦 Pedido guardado (${getOrderBrandMeta(resolvedMarca).label}).`);
       await persistData();
-      showToast('📦 Pedido guardado');
+      showToast(`📦 Pedido guardado (${getOrderBrandMeta(resolvedMarca).label})`);
       return;
     }
 
@@ -5488,14 +5967,25 @@ async function saveMovement(e) {
 function deleteMovement(id) {
   if (!confirm('¿Eliminar este movimiento? Se recalculará el saldo y se devolverá el stock si tenía productos.')) return;
   const mov = db.movs.find(m => m.id === id);
-  if (mov && mov.items && mov.items.length && normalizeOpType(mov.tipo) !== 'ABONO / PAGO') {
-    mov.items.forEach(it => {
-      applyInventoryStockDelta(it.codigo, Number(it.qty));
-    });
+  if (mov) {
+    const normTipo = normalizeOpType(mov.tipo);
+    if (mov.items && mov.items.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'PAGO FACTURA') {
+      mov.items.forEach(it => {
+        applyInventoryStockDelta(it.codigo, Number(it.qty));
+      });
+    }
+    if (normTipo === 'PAGO FACTURA' && mov.invoiceId) {
+      const inv = (db.invoices || []).find(x => x.id === mov.invoiceId);
+      if (inv) {
+        inv.montoPagado = Math.max(0, (Number(inv.montoPagado) || 0) - (Number(mov.monto) || 0));
+        inv.condicion = 'CREDITO';
+        normalizeInvoiceRecord(inv);
+      }
+    }
   }
   db.movs = db.movs.filter(m => m.id !== id);
   persistData();
-  showToast('Movimiento eliminado y stock restaurado');
+  showToast('Movimiento eliminado y saldos actualizados');
 }
 
 function setReportZoneFilter(zone) {
@@ -5741,7 +6231,8 @@ function renderMovements() {
       'VENTA CONTADO': 'Solo Contado',
       'VENTA A CREDITO': 'Solo Crédito',
       PEDIDO: 'Solo Pedidos',
-      'ABONO / PAGO': 'Solo Abonos'
+      'ABONO / PAGO': 'Solo Abonos',
+      'PAGO FACTURA': 'Solo Pagos a Facturas'
     };
     const chipParts = [
       rangeHumanLabel,
@@ -5788,6 +6279,7 @@ function renderMovements() {
     if (typeFilter === 'VENTA A CREDITO' && normTipo !== 'VENTA A CREDITO') return false;
     if (typeFilter === 'PEDIDO' && !item.isOrder) return false;
     if (typeFilter === 'ABONO / PAGO' && normTipo !== 'ABONO / PAGO') return false;
+    if (typeFilter === 'PAGO FACTURA' && normTipo !== 'PAGO FACTURA') return false;
 
     if (q) {
       const hay = stripAccents(`${item.barberia} ${item.barbero} ${item.zona || ''} ${item.detalle} ${getOpTypeLabel(item.tipo)} ${itemFecha} ${formatDateDMY(itemFecha)}`).toLowerCase();
@@ -5807,10 +6299,11 @@ function renderMovements() {
     let badgeClass = 'badge-blue';
     if (normTipo === 'ABONO / PAGO') badgeClass = 'badge-green';
     else if (normTipo === 'VENTA A CREDITO') badgeClass = 'badge-amber';
+    else if (normTipo === 'PAGO FACTURA') badgeClass = 'badge-purple';
     else if (m.isOrder) badgeClass = m.orderEstado === 'ENTREGADO' ? 'badge-green' : 'badge-purple';
 
     const delAction = m.isOrder ? `deleteOrder('${m.id}')` : `deleteMovement('${m.id}')`;
-    const badgeText = m.isOrder ? '📦 ' + m.tipo : getOpTypeLabel(m.tipo);
+    const badgeText = m.isOrder ? '📦 ' + m.tipo : (normTipo === 'PAGO FACTURA' ? '🧾 PAGO A FACTURA' : getOpTypeLabel(m.tipo));
 
     return `
       <tr>
@@ -5832,7 +6325,34 @@ function renderMovements() {
   }).join('') : `<tr><td colspan="5" class="text-center muted" style="padding:24px;">No hay operaciones registradas con este filtro.</td></tr>`;
 }
 
-/* --- BANDEJA DE PEDIDOS SIMPLIFICADOS (PENDIENTE -> PREPARADO -> ENTREGADO) --- */
+/* --- BANDEJA DE PEDIDOS SIMPLIFICADOS (CON CLASIFICACIÓN POR MARCA/PROVEEDOR, ZONA, BARBERÍA Y BARBERO) --- */
+function detectOrderBrandFromText(text) {
+  const clean = stripAccents(String(text || '')).toUpperCase();
+  if (/\bVGR\b/.test(clean) || /\bV-\d{2,4}\b/.test(clean)) return 'VGR';
+  if (/\bWMARK\b|\bW-MARK\b|\bNG-\d{2,4}\b/.test(clean)) return 'WMARK';
+  if (/\bMOSKU\b/.test(clean)) return 'MOSKU';
+  return 'OTRA';
+}
+
+function normalizeOrderBrand(rawBrand, orderObj = null) {
+  const clean = stripAccents(String(rawBrand || '')).trim().toUpperCase();
+  if (clean === 'WMARK' || clean === 'W-MARK') return 'WMARK';
+  if (clean === 'VGR') return 'VGR';
+  if (clean === 'MOSKU') return 'MOSKU';
+  if (clean === 'OTRA' || clean === 'OTRO') return 'OTRA';
+  if (orderObj) {
+    const itemsText = Array.isArray(orderObj.items) ? orderObj.items.map(i => `${i.producto || ''} ${i.codigo || ''}`).join(' ') : '';
+    const fullText = `${itemsText} ${orderObj.detalleManual || ''} ${orderObj.notas || ''}`;
+    return detectOrderBrandFromText(fullText);
+  }
+  return 'OTRA';
+}
+
+function getOrderBrandMeta(brandKey) {
+  const key = normalizeOrderBrand(brandKey);
+  return INVOICE_BRANDS[key] || INVOICE_BRANDS.OTRA;
+}
+
 function resolveOrderMetadata(o) {
   const rawCli = (o?.cliente || '').trim();
   const matched = findClientByComposite(rawCli);
@@ -5867,10 +6387,15 @@ function resolveOrderMetadata(o) {
     barbero = matched.barbero.trim().toUpperCase();
   }
 
+  const marcaKey = normalizeOrderBrand(o?.marca || '', o);
+  const marcaMeta = getOrderBrandMeta(marcaKey);
+
   return {
     zona: zona || 'SIN ZONA',
     barberia: barberia || 'SIN BARBERÍA',
     barbero: barbero || 'SIN BARBERO',
+    marca: marcaKey,
+    marcaLabel: marcaMeta.label,
     matched
   };
 }
@@ -5948,7 +6473,7 @@ function setOrderViewMode(mode, btn) {
 }
 
 function setOrderGroupBy(groupBy) {
-  const valid = ['ZONA', 'BARBERIA', 'BARBERO'].includes(groupBy) ? groupBy : 'ZONA';
+  const valid = ['ZONA', 'MARCA', 'BARBERIA', 'BARBERO'].includes(groupBy) ? groupBy : 'ZONA';
   activeOrderGroupBy = valid;
   if (activeOrderViewMode !== 'GROUPED') {
     setOrderViewMode('GROUPED');
@@ -5965,6 +6490,7 @@ function toggleOrderGroupCollapse(storageKey, isOpen) {
 function resetOrderFilters() {
   const searchEl = document.getElementById('order-search');
   if (searchEl) searchEl.value = '';
+  if (document.getElementById('order-filter-marca')) document.getElementById('order-filter-marca').value = 'TODAS';
   if (document.getElementById('order-filter-zona')) document.getElementById('order-filter-zona').value = 'TODAS';
   if (document.getElementById('order-filter-barberia')) document.getElementById('order-filter-barberia').value = 'TODAS';
   if (document.getElementById('order-filter-barbero')) document.getElementById('order-filter-barbero').value = 'TODOS';
@@ -5989,7 +6515,7 @@ function getOrderActionButtonsHtml(o) {
   let actionBtns = '';
   if (est === 'PENDIENTE') {
     actionBtns = `
-      <button class="btn-sm btn-prep" onclick="setOrderStatus('${o.id}', 'PREPARADO')" title="Marcar Comprado / Preparado">✓ Preparado</button>
+      <button class="btn-sm btn-prep" onclick="setOrderStatus('${o.id}', 'PREPARADO')" title="Marcar Comprado / Preparado">✓ Comprado</button>
       <button class="btn-sm btn-deliver" onclick="setOrderStatus('${o.id}', 'ENTREGADO')" title="Marcar Entregado y descontar stock">🚚 Entregar</button>
     `;
   } else if (est === 'PREPARADO') {
@@ -6011,6 +6537,7 @@ function renderOrders() {
 
   const q = (document.getElementById('order-search')?.value || '').trim().toLowerCase();
   toggleSearchClearBtn('order-search');
+  const marcaFilter = document.getElementById('order-filter-marca')?.value || 'TODAS';
   const zonaFilter = document.getElementById('order-filter-zona')?.value || 'TODAS';
   const barberiaFilter = document.getElementById('order-filter-barberia')?.value || 'TODAS';
   const barberoFilter = document.getElementById('order-filter-barbero')?.value || 'TODOS';
@@ -6023,13 +6550,14 @@ function renderOrders() {
   const filtered = enrichedOrders.filter(({ order: o, meta }) => {
     const est = o.estado || 'PENDIENTE';
     if (activeOrderFilter !== 'TODOS' && est !== activeOrderFilter) return false;
+    if (marcaFilter !== 'TODAS' && meta.marca !== marcaFilter) return false;
     if (zonaFilter !== 'TODAS' && meta.zona !== zonaFilter) return false;
     if (barberiaFilter !== 'TODAS' && meta.barberia !== barberiaFilter) return false;
     if (barberoFilter !== 'TODOS' && meta.barbero !== barberoFilter) return false;
 
     if (q) {
       const itemsStr = (o.items || []).map(i => i.producto).join(' ').toLowerCase();
-      const hay = `${o.cliente || ''} ${meta.zona} ${meta.barberia} ${meta.barbero} ${o.ruta || ''} ${o.fecha || ''} ${formatDateDMY(o.fecha || '')} ${itemsStr} ${o.detalleManual || ''} ${o.notas || ''}`.toLowerCase();
+      const hay = `${o.cliente || ''} ${meta.marcaLabel} ${meta.marca} ${meta.zona} ${meta.barberia} ${meta.barbero} ${o.ruta || ''} ${o.fecha || ''} ${formatDateDMY(o.fecha || '')} ${itemsStr} ${o.detalleManual || ''} ${o.notas || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -6087,12 +6615,14 @@ function renderOrders() {
       const est = o.estado || 'PENDIENTE';
       const total = Number(o.totalEstimado) || 0;
       const sena = Number(o.sena) || 0;
+      const marcaBadge = `<span class="order-brand-badge brand-chip-${meta.marca.toLowerCase()}">${escapeAttr(meta.marcaLabel)}</span>`;
       const zonaTag = `<span class="order-zone-tag ${meta.zona === 'SIN ZONA' ? 'is-empty' : ''}">${meta.zona === 'SIN ZONA' ? 'Sin zona' : '📍 ' + escapeAttr(meta.zona)}</span>`;
       const senaStr = sena > 0 ? `<div class="muted" style="font-size:11px;">Seña: ${fmtMoney(sena)} · Resta: ${fmtMoney(Math.max(0, total - sena))}</div>` : '';
 
       return `
         <tr>
           <td><div class="font-bold">${escapeAttr(formatDateDMY(o.fecha))}</div><div class="muted" style="font-size:11px;">${escapeAttr(o.ruta || 'A DEFINIR')}</div></td>
+          <td>${marcaBadge}</td>
           <td>${zonaTag}</td>
           <td>
             <div class="font-bold">${escapeAttr(meta.barberia)}</div>
@@ -6108,7 +6638,7 @@ function renderOrders() {
           <td class="text-right" style="white-space:nowrap;">${getOrderActionButtonsHtml(o)}</td>
         </tr>
       `;
-    }).join('') : `<tr><td colspan="7" class="text-center muted" style="padding:24px;">No hay pedidos con los filtros seleccionados.</td></tr>`;
+    }).join('') : `<tr><td colspan="8" class="text-center muted" style="padding:24px;">No hay pedidos con los filtros seleccionados.</td></tr>`;
   }
 
   if (groupedContainer) {
@@ -6116,9 +6646,15 @@ function renderOrders() {
       groupedContainer.innerHTML = `<div class="muted text-center" style="padding:24px;">No hay pedidos con los filtros seleccionados.</div>`;
     } else {
       const groupsMap = new Map();
-      const groupField = activeOrderGroupBy === 'BARBERIA' ? 'barberia' : (activeOrderGroupBy === 'BARBERO' ? 'barbero' : 'zona');
-      const groupIcon = activeOrderGroupBy === 'BARBERIA' ? '💈' : (activeOrderGroupBy === 'BARBERO' ? '✂️' : '📍');
-      const fallbackLast = activeOrderGroupBy === 'BARBERIA' ? 'SIN BARBERÍA' : (activeOrderGroupBy === 'BARBERO' ? 'SIN BARBERO' : 'SIN ZONA');
+      const groupField = activeOrderGroupBy === 'MARCA'
+        ? 'marcaLabel'
+        : (activeOrderGroupBy === 'BARBERIA' ? 'barberia' : (activeOrderGroupBy === 'BARBERO' ? 'barbero' : 'zona'));
+      const groupIcon = activeOrderGroupBy === 'MARCA'
+        ? '🏷️'
+        : (activeOrderGroupBy === 'BARBERIA' ? '💈' : (activeOrderGroupBy === 'BARBERO' ? '✂️' : '📍'));
+      const fallbackLast = activeOrderGroupBy === 'MARCA'
+        ? 'Otra'
+        : (activeOrderGroupBy === 'BARBERIA' ? 'SIN BARBERÍA' : (activeOrderGroupBy === 'BARBERO' ? 'SIN BARBERO' : 'SIN ZONA'));
 
       filtered.forEach(entry => {
         const key = entry.meta[groupField] || fallbackLast;
@@ -6150,11 +6686,13 @@ function renderOrders() {
           const total = Number(o.totalEstimado) || 0;
           const sena = Number(o.sena) || 0;
           const senaStr = sena > 0 ? `<span class="muted" style="font-size:11px;">(Seña: ${fmtMoney(sena)} · Resta: ${fmtMoney(Math.max(0, total - sena))})</span>` : '';
+          const marcaBadge = `<span class="order-brand-badge brand-chip-${meta.marca.toLowerCase()}">${escapeAttr(meta.marcaLabel)}</span>`;
 
           return `
             <div class="order-group-item">
               <div class="order-group-item-main">
                 <div class="order-group-item-top">
+                  ${marcaBadge}
                   <strong>${escapeAttr(meta.barberia)}</strong>
                   <span class="muted">· ✂️ ${escapeAttr(meta.barbero)}</span>
                   <span class="order-zone-tag ${meta.zona === 'SIN ZONA' ? 'is-empty' : ''}">${meta.zona === 'SIN ZONA' ? 'Sin zona' : '📍 ' + escapeAttr(meta.zona)}</span>
@@ -6204,6 +6742,7 @@ function resetQuickOrderForm() {
   const form = document.getElementById('quick-order-form');
   if (form) form.reset();
   if (document.getElementById('quick-order-cli')) document.getElementById('quick-order-cli').value = '';
+  if (document.getElementById('quick-order-marca')) document.getElementById('quick-order-marca').value = 'AUTO';
   if (document.getElementById('quick-order-detail')) document.getElementById('quick-order-detail').value = '';
   if (document.getElementById('quick-order-total')) document.getElementById('quick-order-total').value = 0;
   if (document.getElementById('quick-order-nota')) document.getElementById('quick-order-nota').value = '';
@@ -6213,11 +6752,14 @@ function resetQuickOrderForm() {
 async function saveQuickOrder(e) {
   e.preventDefault();
   const rawCli = document.getElementById('quick-order-cli').value.trim();
+  const rawMarca = document.getElementById('quick-order-marca')?.value || 'AUTO';
   const detail = document.getElementById('quick-order-detail').value.trim();
   const total = Math.max(0, Number(document.getElementById('quick-order-total').value) || 0);
   const nota = document.getElementById('quick-order-nota').value.trim();
   const matched = findClientByComposite(rawCli);
   const matchedItems = matchInventoryItemsFromLine(detail);
+  const detalleManual = matchedItems.length ? '' : detail;
+  const resolvedMarca = normalizeOrderBrand(rawMarca, { items: matchedItems, detalleManual: detail, notas: nota });
 
   const qOrdTs = Date.now();
   db.orders.unshift({
@@ -6227,8 +6769,9 @@ async function saveQuickOrder(e) {
     cliente: rawCli.toUpperCase(),
     zona: matched ? normalizeZoneName(matched.zona || '') : '',
     ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
+    marca: resolvedMarca,
     items: matchedItems,
-    detalleManual: matchedItems.length ? '' : detail,
+    detalleManual,
     totalEstimado: total,
     sena: 0,
     estado: 'PENDIENTE',
@@ -6238,7 +6781,7 @@ async function saveQuickOrder(e) {
 
   resetQuickOrderForm();
   await persistData();
-  showToast('📦 Pedido guardado');
+  showToast(`📦 Pedido guardado (${getOrderBrandMeta(resolvedMarca).label})`);
 }
 
 async function setOrderStatus(orderId, targetStatus) {
@@ -6428,6 +6971,7 @@ function renderClients() {
         </td>
         <td class="text-right" style="white-space:nowrap;">
           <div class="action-icon-group">
+            <button class="btn-icon" onclick="openOperationWithClient('${c.id}')" title="Nueva operación para este cliente">📝</button>
             <button class="btn-icon" onclick="openDeudaBaseModal('${c.id}')" title="Editar deuda base / saldo">💳</button>
             <button class="btn-icon" onclick="openClientModal('${c.id}')" title="Editar cliente">✏️</button>
             <button class="btn-icon btn-icon-del" onclick="deleteClient('${c.id}')" title="Eliminar cliente">🗑</button>
@@ -6436,6 +6980,24 @@ function renderClients() {
       </tr>
     `;
   }).join('') : `<tr><td colspan="7" class="text-center muted" style="padding:24px;">No hay clientes que coincidan con los filtros seleccionados.</td></tr>`;
+}
+
+function openOperationWithClient(clientId) {
+  const c = (db.clients || []).find(x => x.id === clientId);
+  if (!c) return;
+  switchTab('movimientos');
+  const tipoEl = document.getElementById('mov-tipo');
+  if (tipoEl && normalizeOpType(tipoEl.value) === 'PAGO FACTURA') {
+    tipoEl.value = 'VENTA A CREDITO';
+  }
+  toggleProductPicker();
+  const cliInput = document.getElementById('mov-cliente-search');
+  if (cliInput) {
+    cliInput.value = c.barbero ? `${c.barberia} | ${c.barbero}` : c.barberia;
+    onMovClientInput();
+  }
+  document.getElementById('prod-pick-search')?.focus();
+  showToast(`👤 Cliente ${c.barberia} listo en Operaciones`);
 }
 
 function updateClientModalDebtPreview() {
@@ -6450,8 +7012,16 @@ function updateClientModalDebtPreview() {
   if (!hintEl) return;
 
   const id = document.getElementById('edit-cli-id')?.value || '';
+  const inputDeudaBase = Math.max(0, Number(document.getElementById('cli-deuda')?.value) || 0);
+
   if (!id) {
-    hintEl.style.display = 'none';
+    if (inputDeudaBase > tier.limit) {
+      hintEl.className = 'inline-alert inline-alert-error';
+      hintEl.innerHTML = `⛔ La deuda inicial (${fmtMoney(inputDeudaBase)}) supera el tope del Nivel ${escapeAttr(tier.label)} (${fmtMoney(tier.limit)}).`;
+      hintEl.style.display = 'block';
+    } else {
+      hintEl.style.display = 'none';
+    }
     return;
   }
 
@@ -6462,15 +7032,17 @@ function updateClientModalDebtPreview() {
   }
 
   const prevSaldo = getClientBalance(c);
-  const inputDeudaBase = Math.max(0, Number(document.getElementById('cli-deuda')?.value) || 0);
   const nuevoSaldo = computeClientBalanceWithBase(c, inputDeudaBase);
+  const exceeds = nuevoSaldo > tier.limit;
 
   const prevClass = prevSaldo > 0 ? 'text-amber' : 'text-green';
-  const newClass = nuevoSaldo > 0 ? 'text-amber' : 'text-green';
+  const newClass = exceeds ? 'text-red' : (nuevoSaldo > 0 ? 'text-amber' : 'text-green');
 
+  hintEl.className = exceeds ? 'inline-alert inline-alert-error' : 'field-hint-box';
   hintEl.innerHTML = `
     <div>Saldo previo total: <strong class="${prevClass}">${fmtMoney(prevSaldo)}</strong></div>
     <div>Nuevo saldo resultante: <strong class="${newClass}">${fmtMoney(nuevoSaldo)}</strong> / Tope ${fmtMoney(tier.limit)}</div>
+    ${exceeds ? `<div class="text-red" style="margin-top:4px; font-weight:700;">⛔ Excede el tope del Nivel ${escapeAttr(tier.label)} por ${fmtMoney(nuevoSaldo - tier.limit)}.</div>` : ''}
   `;
   hintEl.style.display = 'block';
 }
@@ -6497,13 +7069,13 @@ function openClientModal(id = null) {
     const c = db.clients.find(x => x.id === id);
     document.getElementById('client-modal-title').textContent = '✏️ Editar Cliente';
     document.getElementById('edit-cli-id').value = c.id;
-    document.getElementById('cli-barberia').value = c.barberia;
-    document.getElementById('cli-barbero').value = c.barbero;
-    document.getElementById('cli-zona').value = c.zona;
+    document.getElementById('cli-barberia').value = c.barberia || '';
+    document.getElementById('cli-barbero').value = c.barbero || '';
+    document.getElementById('cli-zona').value = c.zona || '';
     document.getElementById('cli-ruta').value = c.ruta || 'A DEFINIR';
-    document.getElementById('cli-tel').value = c.telefono;
+    document.getElementById('cli-tel').value = c.telefono || '';
     document.getElementById('cli-cat').value = normalizeClientTier(c.categoria);
-    document.getElementById('cli-dir').value = c.direccion;
+    document.getElementById('cli-dir').value = c.direccion || '';
     document.getElementById('cli-deuda').value = Math.max(0, Number(c.deudaBase) || 0);
     document.getElementById('cli-notas').value = c.notas || '';
     updateClientModalDebtPreview();
@@ -6515,7 +7087,7 @@ function openClientModal(id = null) {
 
 function openDeudaBaseModal(clientId = null) {
   if (!db.clients || !db.clients.length) {
-    showToast('Primero agregá un cliente para editar su deuda base');
+    showToast('Primero agregá un cliente para editar su saldo');
     return;
   }
 
@@ -6535,21 +7107,77 @@ function openDeudaBaseModal(clientId = null) {
     sel.value = clientId;
   }
 
+  setDeudaBaseMode('SET', false);
   onDeudaBaseClientChange();
   document.getElementById('deuda-base-modal').style.display = 'flex';
+}
+
+function setDeudaBaseMode(mode, refreshInput = true) {
+  const cleanMode = ['SET', 'ADD', 'SUB'].includes(mode) ? mode : 'SET';
+  const hidden = document.getElementById('db-mode');
+  if (hidden) hidden.value = cleanMode;
+  document.querySelectorAll('#db-mode-switch .inv-seg-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset?.dbMode === cleanMode);
+  });
+
+  const labelEl = document.getElementById('db-client-monto-label');
+  if (labelEl) {
+    if (cleanMode === 'ADD') labelEl.textContent = 'Monto a Sumar a la Deuda ($ ARS) *';
+    else if (cleanMode === 'SUB') labelEl.textContent = 'Monto a Descontar / Abonar ($ ARS) *';
+    else labelEl.textContent = 'Nuevo Saldo Total ($ ARS) *';
+  }
+
+  if (refreshInput) {
+    const montoInput = document.getElementById('db-client-monto');
+    const sel = document.getElementById('db-client-select');
+    const c = sel ? db.clients.find(x => x.id === sel.value) : null;
+    if (montoInput) {
+      if (cleanMode === 'SET' && c) montoInput.value = getClientBalance(c);
+      else montoInput.value = '';
+      montoInput.focus();
+    }
+    updateDeudaBaseModalPreview();
+  }
 }
 
 function onDeudaBaseClientChange() {
   const sel = document.getElementById('db-client-select');
   const montoInput = document.getElementById('db-client-monto');
+  const tierBadge = document.getElementById('db-client-tier-badge');
   if (!sel || !montoInput) return;
 
   const c = db.clients.find(x => x.id === sel.value);
-  if (!c) return;
+  if (!c) {
+    if (tierBadge) tierBadge.style.display = 'none';
+    return;
+  }
 
   const saldoActual = getClientBalance(c);
-  montoInput.value = saldoActual;
+  const tier = getClientTierMeta(c);
+  const mode = document.getElementById('db-mode')?.value || 'SET';
+
+  if (tierBadge) {
+    const pct = Math.min(100, Math.round((saldoActual / tier.limit) * 100));
+    tierBadge.className = 'field-hint-box';
+    tierBadge.style.display = 'block';
+    tierBadge.innerHTML = `
+      <span class="tag-tier tier-${escapeAttr(tier.key)}">${escapeAttr(tier.emoji)} Nivel ${escapeAttr(tier.label)}</span>
+      · Tope máximo: <strong>${fmtMoney(tier.limit)}</strong> · Deuda actual: <strong>${fmtMoney(saldoActual)}</strong> (${pct}%)
+    `;
+  }
+
+  if (mode === 'SET') {
+    montoInput.value = saldoActual;
+  }
   updateDeudaBaseModalPreview();
+}
+
+function computeDeudaBaseTargetSaldo(client, mode, rawInputVal) {
+  const saldoPrevio = getClientBalance(client);
+  const val = Math.max(0, Number(rawInputVal) || 0);
+  if (mode === 'ADD') return saldoPrevio + val;
+  if (mode === 'SUB') return Math.max(0, saldoPrevio - val);
+  return val;
 }
 
 function updateDeudaBaseModalPreview() {
@@ -6564,14 +7192,24 @@ function updateDeudaBaseModalPreview() {
     return;
   }
 
+  const mode = document.getElementById('db-mode')?.value || 'SET';
   const saldoPrevio = getClientBalance(c);
-  const nuevoSaldo = Math.max(0, Number(montoInput.value) || 0);
-  const prevClass = saldoPrevio > 0 ? 'text-amber' : 'text-green';
-  const newClass = nuevoSaldo > 0 ? 'text-amber' : 'text-green';
+  const nuevoSaldo = computeDeudaBaseTargetSaldo(c, mode, montoInput.value);
+  const tier = getClientTierMeta(c);
+  const exceeds = nuevoSaldo > tier.limit && nuevoSaldo > saldoPrevio;
 
+  const prevClass = saldoPrevio > 0 ? 'text-amber' : 'text-green';
+  const newClass = exceeds ? 'text-red' : (nuevoSaldo > 0 ? 'text-amber' : 'text-green');
+
+  hintEl.className = exceeds ? 'inline-alert inline-alert-error' : 'field-hint-box';
   hintEl.innerHTML = `
     <div>Saldo previo: <strong class="${prevClass}">${fmtMoney(saldoPrevio)}</strong></div>
-    <div>Nuevo saldo al guardar: <strong class="${newClass}">${fmtMoney(nuevoSaldo)}</strong></div>
+    <div>Nuevo saldo al guardar: <strong class="${newClass}">${fmtMoney(nuevoSaldo)}</strong> / Tope ${fmtMoney(tier.limit)}</div>
+    ${exceeds
+      ? `<div class="text-red" style="margin-top:4px; font-weight:700;">⛔ Bloqueado: supera el tope de Nivel ${escapeAttr(tier.label)} por ${fmtMoney(nuevoSaldo - tier.limit)}.</div>`
+      : (nuevoSaldo !== saldoPrevio
+        ? `<div class="muted" style="font-size:11.5px; margin-top:4px;">Se registrará automáticamente en <strong>Operaciones</strong> como ${nuevoSaldo > saldoPrevio ? 'Venta a Crédito (+deuda)' : 'Abono / Pago (−deuda)'} por ${fmtMoney(Math.abs(nuevoSaldo - saldoPrevio))}.</div>`
+        : '')}
   `;
   hintEl.style.display = 'block';
 }
@@ -6580,8 +7218,11 @@ function resetDeudaBaseModalForm() {
   const form = document.getElementById('deuda-base-form');
   if (form) form.reset();
   if (document.getElementById('db-client-monto')) document.getElementById('db-client-monto').value = '';
+  if (document.getElementById('db-client-motivo')) document.getElementById('db-client-motivo').value = '';
+  if (document.getElementById('db-client-tier-badge')) document.getElementById('db-client-tier-badge').style.display = 'none';
   const hintEl = document.getElementById('db-client-prev-info');
   if (hintEl) hintEl.style.display = 'none';
+  setDeudaBaseMode('SET', false);
 }
 
 async function saveDeudaBaseModal(e) {
@@ -6593,61 +7234,111 @@ async function saveDeudaBaseModal(e) {
   const c = db.clients.find(x => x.id === sel.value);
   if (!c) return;
 
-  const targetSaldo = Math.max(0, Number(montoInput.value) || 0);
+  const mode = document.getElementById('db-mode')?.value || 'SET';
   const currentSaldo = getClientBalance(c);
+  const targetSaldo = computeDeudaBaseTargetSaldo(c, mode, montoInput.value);
+  const tier = getClientTierMeta(c);
+  const motivo = (document.getElementById('db-client-motivo')?.value || '').trim();
+
+  if (targetSaldo > currentSaldo && targetSaldo > tier.limit) {
+    showCreditLimitBlockModal({
+      clientLabel: `${c.barberia} | ${c.barbero}`,
+      tier,
+      deudaActual: currentSaldo,
+      tope: tier.limit,
+      monto: targetSaldo - currentSaldo,
+      nuevoTotal: targetSaldo,
+      exceso: targetSaldo - tier.limit
+    }, 'deuda-base');
+    return;
+  }
+
+  if (targetSaldo === currentSaldo) {
+    resetDeudaBaseModalForm();
+    closeModal('deuda-base-modal');
+    showToast('Sin cambios en el saldo del cliente');
+    return;
+  }
+
+  const ts = Date.now();
+  const b1 = (c.barberia || '').trim().toUpperCase();
+  const b2 = (c.barbero || '').trim().toUpperCase();
+  const z = normalizeZoneName(c.zona || '');
 
   if (targetSaldo > currentSaldo) {
     const diff = targetSaldo - currentSaldo;
-    const candidateBase = Math.max(0, Number(c.deudaBase) || 0) + diff;
-    if (computeClientBalanceWithBase(c, candidateBase) === targetSaldo) {
-      c.deudaBase = candidateBase;
-    } else {
-      c.deudaBase = candidateBase;
-      const after = getClientBalance(c);
-      if (after < targetSaldo) {
-        db.movs.push({
-          id: 'MOV-' + Date.now(),
-          fecha: todayISO(),
-          barberia: (c.barberia || '').trim().toUpperCase(),
-          barbero: (c.barbero || '').trim().toUpperCase(),
-          zona: normalizeZoneName(c.zona || ''),
-          tipo: 'VENTA A CREDITO',
-          detalle: 'Ajuste de Deuda Base',
-          medio: 'CUENTA CORRIENTE',
-          monto: targetSaldo - after,
-          items: [],
-          obs: 'Ajuste manual desde Deuda Base'
-        });
-      }
-    }
-  } else if (targetSaldo < currentSaldo) {
+    db.movs.push({
+      id: 'MOV-' + ts,
+      fecha: todayISO(),
+      createdAt: ts,
+      barberia: b1,
+      barbero: b2,
+      zona: z,
+      tipo: 'VENTA A CREDITO',
+      detalle: motivo || 'Ajuste / Suma de deuda manual (Clientes)',
+      medio: 'CUENTA CORRIENTE',
+      monto: diff,
+      items: [],
+      obs: 'Sincronizado desde Clientes → Editar Deuda / Saldo'
+    });
+  } else {
     const diff = currentSaldo - targetSaldo;
-    const currentBase = Math.max(0, Number(c.deudaBase) || 0);
-    const baseReduction = Math.min(currentBase, diff);
-    c.deudaBase = Math.max(0, currentBase - baseReduction);
-    const afterBaseUpdate = getClientBalance(c);
-    const remainingDiff = afterBaseUpdate - targetSaldo;
-    if (remainingDiff > 0) {
-      db.movs.push({
-        id: 'MOV-' + Date.now(),
-        fecha: todayISO(),
-        barberia: (c.barberia || '').trim().toUpperCase(),
-        barbero: (c.barbero || '').trim().toUpperCase(),
-        zona: normalizeZoneName(c.zona || ''),
-        tipo: 'ABONO / PAGO',
-        detalle: 'Ajuste de Deuda Base',
-        medio: 'EFECTIVO',
-        monto: remainingDiff,
-        items: [],
-        obs: 'Ajuste manual desde Deuda Base'
-      });
-    }
+    db.movs.push({
+      id: 'MOV-' + ts,
+      fecha: todayISO(),
+      createdAt: ts,
+      barberia: b1,
+      barbero: b2,
+      zona: z,
+      tipo: 'ABONO / PAGO',
+      detalle: motivo || 'Descuento / Abono manual de saldo (Clientes)',
+      medio: 'EFECTIVO',
+      monto: diff,
+      items: [],
+      obs: 'Sincronizado desde Clientes → Editar Deuda / Saldo'
+    });
   }
 
   resetDeudaBaseModalForm();
   closeModal('deuda-base-modal');
   await persistData();
-  showToast('💳 Deuda base actualizada');
+  showToast(`💳 Saldo actualizado a ${fmtMoney(targetSaldo)} y registrado en Operaciones`);
+}
+
+function propagateClientRenameToHistory(oldCli, newPayload) {
+  if (!oldCli || !newPayload) return;
+  const oldB1 = (oldCli.barberia || '').trim().toUpperCase();
+  const oldB2 = (oldCli.barbero || '').trim().toUpperCase();
+  const oldZona = normalizeZoneName(oldCli.zona || '');
+  const newB1 = (newPayload.barberia || '').trim().toUpperCase();
+  const newB2 = (newPayload.barbero || '').trim().toUpperCase();
+  const newZona = normalizeZoneName(newPayload.zona || '');
+  const newComposite = newB2 ? `${newB1} | ${newB2}` : newB1;
+
+  (db.movs || []).forEach(m => {
+    const mb1 = (m.barberia || '').trim().toUpperCase();
+    const mb2 = (m.barbero || '').trim().toUpperCase();
+    if (mb1 === oldB1 && mb2 === oldB2) {
+      m.barberia = newB1;
+      m.barbero = newB2;
+      if (!m.zona || normalizeZoneName(m.zona) === oldZona) {
+        m.zona = newZona;
+      }
+    }
+  });
+
+  (db.orders || []).forEach(o => {
+    const parts = String(o.cliente || '').split('|');
+    const ob1 = (parts[0] || '').trim().toUpperCase();
+    const ob2 = (parts[1] || '').trim().toUpperCase();
+    if (ob1 === oldB1 && (!oldB2 || ob2 === oldB2 || !ob2)) {
+      o.cliente = newComposite;
+      if (!o.zona || normalizeZoneName(o.zona) === oldZona) {
+        o.zona = newZona;
+      }
+      if (newPayload.ruta) o.ruta = newPayload.ruta;
+    }
+  });
 }
 
 function saveClient(e) {
@@ -6660,14 +7351,39 @@ function saveClient(e) {
     zona: document.getElementById('cli-zona').value.trim().toUpperCase(),
     ruta: document.getElementById('cli-ruta').value,
     telefono: document.getElementById('cli-tel').value.trim(),
-    categoria: document.getElementById('cli-cat').value,
+    categoria: normalizeClientTier(document.getElementById('cli-cat').value),
     direccion: document.getElementById('cli-dir').value.trim().toUpperCase(),
     deudaBase: Math.max(0, Number(document.getElementById('cli-deuda').value) || 0),
     notas: document.getElementById('cli-notas').value.trim()
   };
+
+  const tier = getClientTierMeta(payload.categoria);
+  const existingCli = id ? db.clients.find(x => x.id === id) : null;
+  const prevSaldo = existingCli ? getClientBalance(existingCli) : 0;
+  const candidateSaldo = existingCli
+    ? computeClientBalanceWithBase(existingCli, payload.deudaBase)
+    : payload.deudaBase;
+
+  if (candidateSaldo > tier.limit && (!existingCli || candidateSaldo > prevSaldo || payload.deudaBase > (Number(existingCli.deudaBase) || 0))) {
+    showCreditLimitBlockModal({
+      clientLabel: `${payload.barberia} | ${payload.barbero}`,
+      tier,
+      deudaActual: prevSaldo,
+      tope: tier.limit,
+      monto: Math.max(0, candidateSaldo - prevSaldo),
+      nuevoTotal: candidateSaldo,
+      exceso: candidateSaldo - tier.limit
+    }, 'client-modal');
+    return;
+  }
+
   if (id) {
     const idx = db.clients.findIndex(x => x.id === id);
-    if (idx !== -1) db.clients[idx] = payload;
+    if (idx !== -1) {
+      const oldCli = { ...db.clients[idx] };
+      db.clients[idx] = payload;
+      propagateClientRenameToHistory(oldCli, payload);
+    }
   } else {
     db.clients.unshift(payload);
   }
@@ -6688,14 +7404,26 @@ function saveClient(e) {
     }
     showToast('✅ Cliente creado y seleccionado en la venta');
   } else {
-    showToast('Cliente guardado');
+    showToast('Cliente guardado y sincronizado');
   }
 }
 
 function deleteClient(id) {
   const c = db.clients.find(x => x.id === id);
   if (!c) return;
-  if (!confirm(`¿Eliminar a ${c.barberia} (${c.barbero}) del directorio?`)) return;
+  const b1 = (c.barberia || '').trim().toUpperCase();
+  const b2 = (c.barbero || '').trim().toUpperCase();
+  const linkedMovs = (db.movs || []).filter(m =>
+    (m.barberia || '').trim().toUpperCase() === b1 && (m.barbero || '').trim().toUpperCase() === b2
+  ).length;
+  const linkedOrders = (db.orders || []).filter(o => {
+    const parts = String(o.cliente || '').split('|');
+    return (parts[0] || '').trim().toUpperCase() === b1 && (!b2 || (parts[1] || '').trim().toUpperCase() === b2);
+  }).length;
+  const extraMsg = (linkedMovs || linkedOrders)
+    ? `\n\nTiene ${linkedMovs} operación(es) y ${linkedOrders} pedido(s) en el historial (se conservarán como registro histórico).`
+    : '';
+  if (!confirm(`¿Eliminar a ${c.barberia} (${c.barbero}) del directorio?${extraMsg}`)) return;
   db.clients = db.clients.filter(x => x.id !== id);
   persistData();
   showToast('Cliente eliminado');
@@ -7267,6 +7995,25 @@ function renderComboComponentsText(item) {
   return item.components.map(c => `${c.qty}x ${c.producto}`).join(' + ');
 }
 
+function renderInvStockStepperHtml(item, isMobile = false) {
+  const isCombo = isInvCombo(item);
+  const st = getEffectiveInvStock(item);
+  const badgeCls = st <= 0 ? 'inv-badge-zero' : (st <= 3 ? 'inv-badge-low' : 'inv-badge-ok');
+  const stLabel = isCombo
+    ? (st <= 0 ? '0 disp.' : `${st} disp.`)
+    : (st <= 0 ? '0 u.' : `${st} u.`);
+  const safeCode = escapeAttr(item.codigo);
+  return `
+    <div class="inv-stock-stepper-wrap ${isMobile ? 'inv-stock-stepper-mobile' : ''}">
+      <button type="button" class="inv-stock-step-btn" onclick="adjustStock('${safeCode}', -1)" aria-label="Restar 1" title="${isCombo ? 'Descontar 1 combo' : 'Restar 1'}">−</button>
+      <div class="inv-inline-stock-slot">
+        <button type="button" class="inv-stock-badge inv-stock-val-btn ${badgeCls}" onclick="startInlineStockEdit(this, '${safeCode}')" title="${isCombo ? 'Stock calculado por componentes (tocá para ver o usá − / +)' : 'Tocá el número para editar el stock directo'}">${stLabel}</button>
+      </div>
+      <button type="button" class="inv-stock-step-btn" onclick="adjustStock('${safeCode}', 1)" aria-label="Sumar 1" title="${isCombo ? 'Devolver 1 combo' : 'Sumar 1'}">+</button>
+    </div>
+  `;
+}
+
 function renderInventory() {
   syncComboDerivedFields();
   pruneInvSelection();
@@ -7291,16 +8038,12 @@ function renderInventory() {
   if (tbody) {
     tbody.innerHTML = items.length ? items.map(i => {
       const isCombo = isInvCombo(i);
-      const st = getEffectiveInvStock(i);
-      const badgeCls = st <= 0 ? 'inv-badge-zero' : (st <= 3 ? 'inv-badge-low' : 'inv-badge-ok');
-      const stLabel = isCombo
-        ? (st <= 0 ? 'Agotado (0)' : `${st} disponibles`)
-        : (st <= 0 ? 'Agotado (0)' : `${st} u.`);
       const safeCode = escapeAttr(i.codigo);
       const isChecked = selectedInvCodes.has(String(i.codigo || ''));
       const thumbHtml = renderInvThumbHtml(i);
       const flashCostoCls = isInvCellFlashing(i.codigo, 'costo') ? 'inv-cell-flash' : '';
       const flashVentaCls = isInvCellFlashing(i.codigo, 'venta') ? 'inv-cell-flash' : '';
+      const flashStockCls = isInvCellFlashing(i.codigo, 'stock') ? 'inv-cell-flash' : '';
       const flashProfitCls = (flashCostoCls || flashVentaCls) ? 'inv-cell-flash' : '';
       const comboSub = isCombo ? renderComboComponentsText(i) : '';
       const editAction = `openProductModal('${safeCode}')`;
@@ -7323,8 +8066,8 @@ function renderInventory() {
               </div>
             </div>
           </td>
-          <td class="text-center">
-            <button type="button" class="inv-stock-badge inv-stock-badge-sm ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="${isCombo ? 'Stock calculado automáticamente según componentes' : 'Tocar para movimiento de stock'}">${stLabel}</button>
+          <td class="text-center ${flashStockCls}">
+            ${renderInvStockStepperHtml(i, false)}
           </td>
           <td class="text-right inv-price-td ${flashCostoCls}">
             <div class="inv-inline-price-slot">${renderInvPriceButtonHtml(i, 'costo', false)}</div>
@@ -7336,11 +8079,10 @@ function renderInventory() {
             ${renderInvProfitHtml(i, false)}
           </td>
           <td class="text-right" style="white-space:nowrap;">
-            <div class="stock-stepper">
-              <button type="button" class="step-btn" onclick="adjustStock('${safeCode}', -1)" title="${isCombo ? 'Descontar 1 combo (descuenta componentes)' : 'Restar 1'}">-1</button>
-              <button type="button" class="step-btn" onclick="adjustStock('${safeCode}', 1)" title="${isCombo ? 'Devolver 1 combo (repone componentes)' : 'Sumar 1'}">+1</button>
-              <button type="button" class="btn-sm btn-pay" onclick="openQuickAddStockModal('${safeCode}')" title="${isCombo ? 'Descontar o devolver combos' : 'Ingresar o descontar stock'}">± Stock</button>
+            <div class="action-icon-group">
+              <button type="button" class="btn-sm btn-pay" onclick="openOperationWithProduct('${safeCode}')" title="Cargar venta o pedido con este producto en Operaciones">📝 Operar</button>
               <button type="button" class="btn-icon" onclick="${editAction}" title="${isCombo ? 'Editar combo' : 'Editar artículo'}">✏️</button>
+              <button type="button" class="btn-icon btn-icon-del" onclick="deleteProduct('${safeCode}')" title="${isCombo ? 'Eliminar combo' : 'Eliminar artículo'}">🗑</button>
             </div>
           </td>
         </tr>
@@ -7352,11 +8094,6 @@ function renderInventory() {
   if (cardsEl) {
     cardsEl.innerHTML = items.length ? items.map(i => {
       const isCombo = isInvCombo(i);
-      const st = getEffectiveInvStock(i);
-      const badgeCls = st <= 0 ? 'inv-badge-zero' : (st <= 3 ? 'inv-badge-low' : 'inv-badge-ok');
-      const stLabel = isCombo
-        ? (st <= 0 ? 'Agotado · 0' : `${st} disponibles`)
-        : (st <= 0 ? 'Agotado · 0' : (st <= 3 ? `Bajo · ${st} u.` : `Stock · ${st} u.`));
       const safeCode = escapeAttr(i.codigo);
       const isChecked = selectedInvCodes.has(String(i.codigo || ''));
       const metaSub = isCombo ? `COMBO · ${safeCode}` : (i.categoria ? `${escapeAttr(i.categoria)} · ${safeCode}` : safeCode);
@@ -7388,7 +8125,7 @@ function renderInventory() {
                 ${isCombo && comboSub ? `<div class="inv-combo-sub">${escapeAttr(comboSub)}</div>` : ''}
               </div>
             </div>
-            <button type="button" class="inv-stock-badge ${badgeCls}" onclick="openQuickAddStockModal('${safeCode}')" title="Tocar para movimiento de stock">${stLabel}</button>
+            ${renderInvStockStepperHtml(i, true)}
           </div>
 
           <div class="inv-card-prices-grid">
@@ -7408,10 +8145,9 @@ function renderInventory() {
 
           <div class="inv-card-bottom">
             <div class="inv-card-actions" style="width:100%; justify-content:flex-end;">
-              <button type="button" class="inv-touch-btn inv-touch-step" onclick="adjustStock('${safeCode}', -1)" aria-label="Restar 1" title="${isCombo ? 'Descontar 1 combo' : 'Restar 1'}">−</button>
-              <button type="button" class="inv-touch-btn inv-touch-step" onclick="adjustStock('${safeCode}', 1)" aria-label="Sumar 1" title="${isCombo ? 'Devolver 1 combo' : 'Sumar 1'}">+</button>
-              <button type="button" class="inv-touch-btn inv-touch-add" onclick="openQuickAddStockModal('${safeCode}')" title="Movimiento de stock">± Stock</button>
+              <button type="button" class="inv-touch-btn inv-touch-add" onclick="openOperationWithProduct('${safeCode}')" title="Operar con este producto">📝 Operar</button>
               <button type="button" class="inv-touch-btn inv-touch-icon" onclick="${editAction}" aria-label="${isCombo ? 'Editar combo' : 'Editar producto'}" title="${isCombo ? 'Editar combo' : 'Editar artículo'}">✏️</button>
+              <button type="button" class="inv-touch-btn inv-touch-icon btn-icon-del" onclick="deleteProduct('${safeCode}')" aria-label="Eliminar producto" title="Eliminar artículo">🗑</button>
             </div>
           </div>
         </div>
@@ -7420,6 +8156,93 @@ function renderInventory() {
   }
 
   renderInventorySummary(items);
+}
+
+function setExactStock(codigo, nextStock) {
+  const prod = (db.inv || []).find(x => x.codigo === codigo);
+  if (!prod) return false;
+  if (isInvCombo(prod)) {
+    showToast('El stock del combo se calcula desde sus componentes (usá − / + o editá componentes)');
+    return false;
+  }
+  const cleanQty = Math.max(0, Math.round(Number(nextStock) || 0));
+  prod.stock = cleanQty;
+  lastEditedInvFlash = { codigo: prod.codigo, field: 'stock', until: Date.now() + 1600 };
+  syncComboDerivedFields();
+  persistData();
+  showInvStockFeedback(`✓ Stock actualizado (${prod.producto}: ${cleanQty} u.)`);
+  showToast(`✓ Stock guardado (${cleanQty} u.)`);
+  return true;
+}
+
+function startInlineStockEdit(triggerEl, codigo) {
+  const prod = (db.inv || []).find(x => x.codigo === codigo);
+  if (!prod || !triggerEl || !triggerEl.parentElement) return;
+  if (isInvCombo(prod)) {
+    showToast('Combo dinámico: usá − / + para descontar/reponer o editá sus componentes');
+    openProductModal(codigo);
+    return;
+  }
+
+  const slot = triggerEl.parentElement;
+  if (slot.querySelector('.inv-inline-stock-input')) return;
+  const currentVal = Math.max(0, Math.round(Number(prod.stock) || 0));
+
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.min = '0';
+  input.step = '1';
+  input.inputMode = 'numeric';
+  input.className = 'inv-inline-stock-input';
+  input.value = String(currentVal);
+  input.setAttribute('aria-label', `Cantidad de stock de ${prod.producto}`);
+
+  let finished = false;
+  const finish = (save) => {
+    if (finished) return;
+    finished = true;
+    if (save) {
+      const nextVal = Math.max(0, Math.round(Number(input.value) || 0));
+      if (nextVal !== currentVal) {
+        setExactStock(prod.codigo, nextVal);
+        return;
+      }
+    }
+    renderInventory();
+  };
+
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener('blur', () => finish(true));
+
+  slot.innerHTML = '';
+  slot.appendChild(input);
+  input.focus();
+  input.select();
+}
+
+function openOperationWithProduct(codigo) {
+  const prod = (db.inv || []).find(x => x.codigo === codigo);
+  if (!prod) return;
+  switchTab('movimientos');
+  const tipoEl = document.getElementById('mov-tipo');
+  if (tipoEl && (tipoEl.value === 'ABONO / PAGO' || tipoEl.value === 'PAGO FACTURA')) {
+    tipoEl.value = 'VENTA A CREDITO';
+  }
+  toggleProductPicker();
+  const existing = currentCart.find(x => x.codigo === prod.codigo);
+  if (existing) existing.qty += 1;
+  else currentCart.push({ codigo: prod.codigo, producto: prod.producto, qty: 1, precio: Number(prod.venta) || 0 });
+  renderCart();
+  showToast(`📦 ${prod.producto} agregado a Operaciones`);
+  document.getElementById('mov-cliente-search')?.focus();
 }
 
 function startInlinePriceEdit(triggerEl, codigo, field = 'venta') {
@@ -9210,6 +10033,35 @@ async function applyProductModalPhotoToRecord(prod, targetCode, oldCode = '') {
   }
 }
 
+function propagateProductChangesToCartsAndCombos(oldCode, newCode, newName, newPrice) {
+  const prevUpper = String(oldCode || '').trim().toUpperCase();
+  const nextUpper = String(newCode || oldCode || '').trim().toUpperCase();
+  if (prevUpper && nextUpper !== prevUpper) {
+    (db.inv || []).forEach(c => {
+      if (isInvCombo(c) && Array.isArray(c.components)) {
+        c.components.forEach(comp => {
+          if (String(comp.codigo || '').toUpperCase() === prevUpper) {
+            comp.codigo = nextUpper;
+            comp.producto = newName;
+          }
+        });
+      }
+    });
+  }
+  [currentCart, editOpCart].forEach(cartArr => {
+    if (!Array.isArray(cartArr)) return;
+    cartArr.forEach(it => {
+      if (String(it.codigo || '').toUpperCase() === prevUpper) {
+        it.codigo = nextUpper;
+        it.producto = newName;
+        if (Number.isFinite(Number(newPrice))) it.precio = Number(newPrice);
+      }
+    });
+  });
+  if (typeof renderCart === 'function' && currentCart.length) renderCart();
+  if (typeof renderEditOpCart === 'function' && editOpCart.length) renderEditOpCart(true);
+}
+
 async function saveProduct(e) {
   e.preventDefault();
   const mode = document.getElementById('prod-modal-mode')?.value === 'COMBO' ? 'COMBO' : 'SINGLE';
@@ -9246,9 +10098,10 @@ async function saveProduct(e) {
         prod.components = cleanComponents;
         prod.venta = venta;
         await applyProductModalPhotoToRecord(prod, nextCode, originalCode);
+        propagateProductChangesToCartsAndCombos(originalCode, nextCode, nombre, venta);
       }
       syncComboDerivedFields();
-      showInvStockFeedback(`✅ Combo actualizado (${nombre})`);
+      showInvStockFeedback(`✅ Combo actualizado (${nombre}) · Sincronizado en Operaciones`);
       showToast('✅ Combo actualizado');
     } else {
       const newCode = (customCode && !db.inv.some(p => p.codigo === customCode)) ? customCode : getNextProductCode(db.inv);
@@ -9268,22 +10121,13 @@ async function saveProduct(e) {
       showToast('✅ Combo creado en inventario');
     }
   } else {
-    const stock = Number(document.getElementById('prod-stock').value) || 0;
+    const stock = Math.max(0, Math.round(Number(document.getElementById('prod-stock').value) || 0));
     const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
 
     if (originalCode) {
       const prod = db.inv.find(x => x.codigo === originalCode);
       if (prod) {
         const nextCode = customCode || originalCode;
-        if (nextCode !== originalCode) {
-          (db.inv || []).forEach(c => {
-            if (isInvCombo(c) && Array.isArray(c.components)) {
-              c.components.forEach(comp => {
-                if (comp.codigo === originalCode) comp.codigo = nextCode;
-              });
-            }
-          });
-        }
         prod.codigo = nextCode;
         prod.producto = nombre;
         delete prod.isCombo;
@@ -9292,9 +10136,10 @@ async function saveProduct(e) {
         prod.costo = costo;
         prod.venta = venta;
         await applyProductModalPhotoToRecord(prod, nextCode, originalCode);
+        propagateProductChangesToCartsAndCombos(originalCode, nextCode, nombre, venta);
       }
       syncComboDerivedFields();
-      showInvStockFeedback(`✅ Stock actualizado (${nombre}: ${stock} u.)`);
+      showInvStockFeedback(`✅ Stock actualizado (${nombre}: ${stock} u.) · Sincronizado en Operaciones`);
       showToast('✅ Artículo actualizado');
     } else {
       const newCode = (customCode && !db.inv.some(p => p.codigo === customCode)) ? customCode : getNextProductCode(db.inv);
@@ -9321,9 +10166,29 @@ async function saveProduct(e) {
 function deleteProduct(codigo) {
   const prod = db.inv.find(x => x.codigo === codigo);
   if (!prod) return false;
-  if (!confirm(`¿Eliminar "${prod.producto}" (${prod.codigo}) del inventario?`)) return false;
   const cleanCode = String(prod.codigo || '').trim().toUpperCase();
+  const pendingOrdersCount = (db.orders || []).filter(o =>
+    (o.estado || 'PENDIENTE') !== 'ENTREGADO' &&
+    Array.isArray(o.items) &&
+    o.items.some(it => String(it.codigo || '').toUpperCase() === cleanCode)
+  ).length;
+
+  const confirmMsg = pendingOrdersCount > 0
+    ? `⚠️ "${prod.producto}" (${prod.codigo}) figura en ${pendingOrdersCount} pedido(s) pendiente(s). Si lo eliminás, los movimientos históricos conservarán su registro.\n\n¿Eliminar artículo del inventario?`
+    : `¿Eliminar "${prod.producto}" (${prod.codigo}) del inventario?`;
+  if (!confirm(confirmMsg)) return false;
+
   db.inv = db.inv.filter(x => x.codigo !== codigo);
+  (db.inv || []).forEach(c => {
+    if (isInvCombo(c) && Array.isArray(c.components)) {
+      c.components = c.components.filter(comp => String(comp.codigo || '').toUpperCase() !== cleanCode);
+    }
+  });
+  currentCart = currentCart.filter(it => String(it.codigo || '').toUpperCase() !== cleanCode);
+  editOpCart = editOpCart.filter(it => String(it.codigo || '').toUpperCase() !== cleanCode);
+  if (typeof renderCart === 'function') renderCart();
+  if (typeof renderEditOpCart === 'function') renderEditOpCart(true);
+
   invPhotoCache.delete(cleanCode);
   idbDelete(MEDIA_STORE_PHOTOS, cleanCode);
   syncComboDerivedFields();
@@ -9829,12 +10694,17 @@ function syncInvoiceAiDraftToFormFields() {
   if (d.proveedorOCliente && document.getElementById('invoice-cliente')) {
     document.getElementById('invoice-cliente').value = d.proveedorOCliente;
   }
-  if (d.estado && document.getElementById('invoice-estado')) {
-    document.getElementById('invoice-estado').value = d.estado === 'PENDIENTE' ? 'PENDIENTE' : 'PAGADA';
+  const isCredit = d.condicion === 'CREDITO' || d.estado === 'PENDIENTE';
+  if (document.getElementById('invoice-condicion')) {
+    document.getElementById('invoice-condicion').value = isCredit ? 'CREDITO' : 'CONTADO';
+  }
+  if (document.getElementById('invoice-pagado')) {
+    document.getElementById('invoice-pagado').value = isCredit ? 0 : Math.round(d.montoTotal || 0);
   }
   if (d.montoTotal > 0 && document.getElementById('invoice-monto')) {
     document.getElementById('invoice-monto').value = Math.round(d.montoTotal);
   }
+  onInvoiceCondicionChange();
   if (document.getElementById('invoice-detalle')) {
     const summaryItems = (d.items || []).map(it => `${it.cantidad}x ${it.nombre}`).join(', ');
     document.getElementById('invoice-detalle').value = summaryItems || d.observaciones || '';
@@ -10074,6 +10944,7 @@ Reglas:
     const itemsSum = matchedItems.reduce((acc, it) => acc + (Number(it.subtotal) || 0), 0);
     const montoTotal = Math.max(0, Math.round(Number(data.montoTotal) || itemsSum || 0));
 
+    const aiEstado = String(data.estado || '').toUpperCase().includes('PEND') ? 'PENDIENTE' : 'PAGADA';
     currentInvoiceAiDraft = {
       direccion: dir,
       empresa: brandMeta.key,
@@ -10081,7 +10952,8 @@ Reglas:
       fecha: validDate,
       numero: String(data.numero || '').trim().toUpperCase(),
       montoTotal,
-      estado: String(data.estado || '').toUpperCase().includes('PEND') ? 'PENDIENTE' : 'PAGADA',
+      condicion: aiEstado === 'PENDIENTE' ? 'CREDITO' : 'CONTADO',
+      estado: aiEstado,
       observaciones: String(data.observaciones || '').trim(),
       items: matchedItems,
       impactStock: dir === 'COMPRA_PROVEEDOR' && matchedItems.length > 0
@@ -10152,8 +11024,93 @@ function applyInvoiceAiStockImpact() {
   return { updated, created };
 }
 
+function getInvoicePaymentSummary(inv) {
+  normalizeInvoiceRecord(inv);
+  const monto = Math.max(0, Number(inv.monto) || 0);
+  const isCredit = inv.condicion === 'CREDITO';
+  const montoPagado = isCredit ? Math.max(0, Math.min(monto, Number(inv.montoPagado) || 0)) : monto;
+  const saldoPendiente = Math.max(0, monto - montoPagado);
+  const isPaid = !isCredit || saldoPendiente <= 0;
+  const isPartial = isCredit && montoPagado > 0 && saldoPendiente > 0;
+  return {
+    condicion: inv.condicion,
+    isCredit,
+    monto,
+    montoPagado,
+    saldoPendiente,
+    isPaid,
+    isPartial
+  };
+}
+
+function setInvoiceStatusFilter(status, btnEl) {
+  activeInvoiceStatusFilter = ['TODAS', 'PAGADAS', 'CREDITO_PENDIENTE', 'CREDITO'].includes(status) ? status : 'TODAS';
+  document.querySelectorAll('#invoice-status-filters .chip').forEach(btn => {
+    btn.classList.toggle('active', Boolean(btnEl ? btn === btnEl : btn.dataset?.invStatus === activeInvoiceStatusFilter));
+  });
+  renderInvoices();
+}
+
+function onInvoiceCondicionChange() {
+  const condEl = document.getElementById('invoice-condicion');
+  const pagadoGroup = document.getElementById('invoice-pagado-group');
+  const pagadoEl = document.getElementById('invoice-pagado');
+  const montoEl = document.getElementById('invoice-monto');
+  const estadoEl = document.getElementById('invoice-estado');
+  const hintEl = document.getElementById('invoice-saldo-hint');
+  if (!condEl) return;
+
+  const isCredit = condEl.value === 'CREDITO';
+  if (pagadoGroup) pagadoGroup.style.display = isCredit ? 'flex' : 'none';
+
+  const monto = Math.max(0, Number(montoEl?.value) || 0);
+  const pagado = isCredit ? Math.max(0, Math.min(monto, Number(pagadoEl?.value) || 0)) : monto;
+  const saldo = Math.max(0, monto - pagado);
+
+  if (estadoEl) {
+    estadoEl.value = (!isCredit || (monto > 0 && saldo <= 0)) ? 'PAGADA' : 'PENDIENTE';
+  }
+  if (hintEl) {
+    if (!isCredit) {
+      hintEl.textContent = '';
+    } else if (saldo <= 0 && monto > 0) {
+      hintEl.innerHTML = `<span class="text-green">✅ Cubierta por completo ($0 pendiente)</span>`;
+    } else {
+      hintEl.innerHTML = `Saldo pendiente: <strong class="text-amber">${fmtMoney(saldo)}</strong>`;
+    }
+  }
+}
+
+function getInvoiceBadgeMetaHtml(inv) {
+  const s = getInvoicePaymentSummary(inv);
+  if (!s.isCredit) {
+    return {
+      badgeHtml: `<span class="kpi-badge badge-green">✅ Contado · Pagada</span>`,
+      subHtml: ''
+    };
+  }
+  if (s.isPaid) {
+    return {
+      badgeHtml: `<span class="kpi-badge badge-green">💳 Crédito · Pagada</span>`,
+      subHtml: `<div class="muted" style="font-size:11px; margin-top:3px;">Abonado: ${fmtMoney(s.montoPagado)}</div>`
+    };
+  }
+  if (s.isPartial) {
+    return {
+      badgeHtml: `<span class="kpi-badge badge-amber">💳 Crédito · Parcial</span>`,
+      subHtml: `<div class="muted" style="font-size:11px; margin-top:3px;">Abonado: ${fmtMoney(s.montoPagado)} · <strong class="text-amber">Saldo: ${fmtMoney(s.saldoPendiente)}</strong></div>`
+    };
+  }
+  return {
+    badgeHtml: `<span class="kpi-badge badge-amber">💳 Crédito · Pendiente</span>`,
+    subHtml: `<div class="muted" style="font-size:11px; margin-top:3px;"><strong class="text-amber">Saldo: ${fmtMoney(s.saldoPendiente)}</strong></div>`
+  };
+}
+
 function renderInvoices() {
   const all = Array.isArray(db.invoices) ? db.invoices : [];
+  all.forEach(inv => normalizeInvoiceRecord(inv));
+
   const totals = { TODAS: 0, WMARK: 0, VGR: 0, MOSKU: 0, OTRA: 0 };
   const counts = { TODAS: 0, WMARK: 0, VGR: 0, MOSKU: 0, OTRA: 0 };
 
@@ -10183,8 +11140,14 @@ function renderInvoices() {
     .filter(inv => {
       const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
       if (activeInvoiceBrandFilter !== 'TODAS' && meta.key !== activeInvoiceBrandFilter) return false;
+
+      const pay = getInvoicePaymentSummary(inv);
+      if (activeInvoiceStatusFilter === 'PAGADAS' && !pay.isPaid) return false;
+      if (activeInvoiceStatusFilter === 'CREDITO_PENDIENTE' && !(pay.isCredit && pay.saldoPendiente > 0)) return false;
+      if (activeInvoiceStatusFilter === 'CREDITO' && !pay.isCredit) return false;
+
       if (!q) return true;
-      const haystack = stripAccents(`${inv.empresa || ''} ${inv.numero || ''} ${inv.cliente || ''} ${inv.detalle || ''} ${inv.notas || ''} ${inv.fileName || ''}`).toUpperCase();
+      const haystack = stripAccents(`${inv.empresa || ''} ${inv.numero || ''} ${inv.cliente || ''} ${inv.detalle || ''} ${inv.notas || ''} ${inv.fileName || ''} ${pay.condicion}`).toUpperCase();
       return haystack.includes(q);
     })
     .sort((a, b) => {
@@ -10193,12 +11156,13 @@ function renderInvoices() {
     });
 
   const filteredSubtotal = filtered.reduce((acc, inv) => acc + Math.max(0, Number(inv.monto) || 0), 0);
+  const filteredCreditPending = filtered.reduce((acc, inv) => acc + getInvoicePaymentSummary(inv).saldoPendiente, 0);
   const summaryEl = document.getElementById('invoices-filter-summary');
   if (summaryEl) {
     const brandName = activeInvoiceBrandFilter === 'TODAS' ? 'Todas las empresas' : (getInvoiceBrandMeta(activeInvoiceBrandFilter)?.label || activeInvoiceBrandFilter);
     summaryEl.innerHTML = `
       <span>Mostrando <strong>${filtered.length}</strong> de <strong>${all.length}</strong> facturas (${escapeAttr(brandName)})</span>
-      <span>Subtotal visible: <strong class="text-green">${fmtMoney(filteredSubtotal)}</strong></span>
+      <span>Subtotal: <strong class="text-green">${fmtMoney(filteredSubtotal)}</strong>${filteredCreditPending > 0 ? ` · Crédito pendiente: <strong class="text-amber">${fmtMoney(filteredCreditPending)}</strong>` : ''}</span>
     `;
   }
 
@@ -10206,8 +11170,8 @@ function renderInvoices() {
   if (tbody) {
     tbody.innerHTML = filtered.length ? filtered.map(inv => {
       const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
-      const statusCls = inv.estado === 'PENDIENTE' ? 'badge-amber' : 'badge-green';
-      const statusTxt = inv.estado === 'PENDIENTE' ? '⏳ Pendiente' : '✅ Pagada';
+      const pay = getInvoicePaymentSummary(inv);
+      const { badgeHtml, subHtml } = getInvoiceBadgeMetaHtml(inv);
       const safeId = escapeAttr(inv.id);
       const hasAttachment = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
       const dirBadge = inv.direccion === 'COMPRA_PROVEEDOR'
@@ -10232,12 +11196,14 @@ function renderInvoices() {
             ${inv.fileName ? `<div class="invoice-file-inline-tag">📎 ${escapeAttr(inv.fileName)}</div>` : ''}
             ${inv.notas ? `<div class="muted" style="font-size:11px;">${escapeAttr(inv.notas)}</div>` : ''}
           </td>
-          <td><span class="kpi-badge ${statusCls}">${statusTxt}</span></td>
-          <td class="text-right font-bold">${fmtMoney(inv.monto)}</td>
+          <td>${badgeHtml}${subHtml}</td>
+          <td class="text-right font-bold">
+            <div>${fmtMoney(inv.monto)}</div>
+          </td>
           <td class="text-right" style="white-space:nowrap;">
             <div class="action-icon-group">
-              ${hasAttachment ? `<button type="button" class="btn-sm btn-view-file" onclick="openInvoiceAttachmentViewer('${safeId}')" title="Ver archivo adjunto">👁️ Ver archivo</button>` : ''}
-              <button type="button" class="btn-sm btn-pay" onclick="openInvoicePrintPreview('${safeId}')" title="Exportar o imprimir comprobante">🖨️ Exportar</button>
+              <button type="button" class="btn-sm btn-view-file" onclick="openInvoicePrintPreview('${safeId}')" title="Ver detalle${hasAttachment ? ' y archivo adjunto' : ''}">👁️ Ver${hasAttachment ? ' 📎' : ''}</button>
+              ${pay.saldoPendiente > 0 ? `<button type="button" class="btn-sm btn-pay" onclick="payInvoiceInOperations('${safeId}')" title="Abonar esta factura en Operaciones">💵 Abonar</button>` : ''}
               <button type="button" class="btn-icon" onclick="openInvoiceModal('${safeId}')" title="Editar factura">✏️</button>
               <button type="button" class="btn-icon btn-icon-del" onclick="deleteInvoice('${safeId}')" title="Eliminar factura">🗑</button>
             </div>
@@ -10251,8 +11217,8 @@ function renderInvoices() {
   if (cardsEl) {
     cardsEl.innerHTML = filtered.length ? filtered.map(inv => {
       const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
-      const statusCls = inv.estado === 'PENDIENTE' ? 'badge-amber' : 'badge-green';
-      const statusTxt = inv.estado === 'PENDIENTE' ? '⏳ Pendiente' : '✅ Pagada';
+      const pay = getInvoicePaymentSummary(inv);
+      const { badgeHtml, subHtml } = getInvoiceBadgeMetaHtml(inv);
       const safeId = escapeAttr(inv.id);
       const hasAttachment = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
       const dirBadge = inv.direccion === 'COMPRA_PROVEEDOR'
@@ -10266,12 +11232,13 @@ function renderInvoices() {
               <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
               ${dirBadge}
             </div>
-            <span class="kpi-badge ${statusCls}">${statusTxt}</span>
+            <div>${badgeHtml}</div>
           </div>
           <div class="invoice-mobile-card-main">
             <div>
               <div class="font-bold" style="font-size:15px;">${escapeAttr(inv.cliente || '-')}</div>
               <div class="muted" style="font-size:12px;">N° ${escapeAttr(inv.numero || '-')} · ${escapeAttr(formatDateDMY(inv.fecha || ''))}</div>
+              ${subHtml}
             </div>
             <strong class="invoice-mobile-amount">${fmtMoney(inv.monto)}</strong>
           </div>
@@ -10279,8 +11246,8 @@ function renderInvoices() {
           ${inv.fileName ? `<div class="invoice-file-inline-tag">📎 ${escapeAttr(inv.fileName)}</div>` : ''}
           ${inv.notas ? `<div class="muted" style="font-size:11.5px;">Nota: ${escapeAttr(inv.notas)}</div>` : ''}
           <div class="invoice-mobile-actions">
-            ${hasAttachment ? `<button type="button" class="btn-sm btn-view-file" onclick="openInvoiceAttachmentViewer('${safeId}')">👁️ Ver archivo</button>` : ''}
-            <button type="button" class="btn-sm btn-pay" onclick="openInvoicePrintPreview('${safeId}')">🖨️ Exportar</button>
+            <button type="button" class="btn-sm btn-view-file" onclick="openInvoicePrintPreview('${safeId}')">👁️ Ver${hasAttachment ? ' 📎' : ''}</button>
+            ${pay.saldoPendiente > 0 ? `<button type="button" class="btn-sm btn-pay" onclick="payInvoiceInOperations('${safeId}')">💵 Abonar</button>` : ''}
             <button type="button" class="btn-icon" onclick="openInvoiceModal('${safeId}')" title="Editar">✏️</button>
             <button type="button" class="btn-icon btn-icon-del" onclick="deleteInvoice('${safeId}')" title="Eliminar">🗑</button>
           </div>
@@ -10318,8 +11285,11 @@ function resetInvoiceModalForm() {
   if (document.getElementById('invoice-empresa')) document.getElementById('invoice-empresa').value = '';
   if (document.getElementById('invoice-fecha')) document.getElementById('invoice-fecha').value = todayISO();
   if (document.getElementById('invoice-numero')) document.getElementById('invoice-numero').value = '';
+  if (document.getElementById('invoice-condicion')) document.getElementById('invoice-condicion').value = 'CONTADO';
+  if (document.getElementById('invoice-pagado')) document.getElementById('invoice-pagado').value = 0;
   if (document.getElementById('invoice-estado')) document.getElementById('invoice-estado').value = 'PAGADA';
   if (document.getElementById('invoice-raw-text')) document.getElementById('invoice-raw-text').value = '';
+  onInvoiceCondicionChange();
   hideSuggestionBox('invoice-client-suggestions');
   document.querySelectorAll('#invoice-brand-selector .brand-select-btn').forEach(btn => btn.classList.remove('active'));
   const errEl = document.getElementById('invoice-brand-error');
@@ -10337,15 +11307,25 @@ async function openInvoiceModal(id = null) {
   if (id) {
     const inv = (db.invoices || []).find(x => x.id === id);
     if (!inv) return;
+    normalizeInvoiceRecord(inv);
     document.getElementById('invoice-modal-title').textContent = '✏️ Editar Factura';
     document.getElementById('edit-invoice-id').value = inv.id;
     selectInvoiceFormBrand(inv.empresa || 'OTRA');
     document.getElementById('invoice-fecha').value = inv.fecha || todayISO();
     document.getElementById('invoice-numero').value = inv.numero || '';
     document.getElementById('invoice-cliente').value = inv.cliente || '';
-    document.getElementById('invoice-estado').value = inv.estado || 'PAGADA';
-    document.getElementById('invoice-detalle').value = inv.detalle || '';
     document.getElementById('invoice-monto').value = Math.max(0, Number(inv.monto) || 0);
+    if (document.getElementById('invoice-condicion')) {
+      document.getElementById('invoice-condicion').value = inv.condicion === 'CREDITO' ? 'CREDITO' : 'CONTADO';
+    }
+    if (document.getElementById('invoice-pagado')) {
+      document.getElementById('invoice-pagado').value = Math.max(0, Number(inv.montoPagado) || 0);
+    }
+    if (document.getElementById('invoice-estado')) {
+      document.getElementById('invoice-estado').value = inv.estado || 'PAGADA';
+    }
+    onInvoiceCondicionChange();
+    document.getElementById('invoice-detalle').value = inv.detalle || '';
     document.getElementById('invoice-notas').value = inv.notas || '';
 
     if (inv.hasFile || invoiceFileCache.has(inv.id)) {
@@ -10384,10 +11364,13 @@ async function saveInvoice(e) {
   const fecha = document.getElementById('invoice-fecha').value || todayISO();
   const numero = document.getElementById('invoice-numero').value.trim().toUpperCase() || getNextInvoiceNumber(meta.key);
   const cliente = (document.getElementById('invoice-cliente').value.trim() || meta.label).toUpperCase();
-  const estado = document.getElementById('invoice-estado').value || 'PAGADA';
+  const condicion = document.getElementById('invoice-condicion')?.value === 'CREDITO' ? 'CREDITO' : 'CONTADO';
+  const monto = Math.max(0, Number(document.getElementById('invoice-monto').value) || 0);
+  const rawPagado = Math.max(0, Number(document.getElementById('invoice-pagado')?.value) || 0);
+  const montoPagado = condicion === 'CONTADO' ? monto : Math.min(monto, rawPagado);
+  const estado = (!condicion || condicion === 'CONTADO' || (monto > 0 && montoPagado >= monto)) ? 'PAGADA' : 'PENDIENTE';
   const rawDetalle = document.getElementById('invoice-detalle').value.trim();
   const detalle = rawDetalle || (currentInvoiceAttachment ? `Adjunto: ${currentInvoiceAttachment.fileName}` : 'Comprobante comercial');
-  const monto = Math.max(0, Number(document.getElementById('invoice-monto').value) || 0);
   const notas = document.getElementById('invoice-notas').value.trim();
   const direccion = currentInvoiceAiDraft ? currentInvoiceAiDraft.direccion : '';
 
@@ -10401,12 +11384,15 @@ async function saveInvoice(e) {
       invRecord.fecha = fecha;
       invRecord.numero = numero;
       invRecord.cliente = cliente;
+      invRecord.condicion = condicion;
+      invRecord.montoPagado = montoPagado;
       invRecord.estado = estado;
       invRecord.detalle = detalle;
       invRecord.monto = monto;
       invRecord.notas = notas;
       if (direccion) invRecord.direccion = direccion;
       invRecord.updatedAt = Date.now();
+      normalizeInvoiceRecord(invRecord);
     }
   } else {
     const ts = Date.now();
@@ -10417,6 +11403,8 @@ async function saveInvoice(e) {
       fecha,
       numero,
       cliente,
+      condicion,
+      montoPagado,
       estado,
       detalle,
       monto,
@@ -10424,6 +11412,7 @@ async function saveInvoice(e) {
       createdAt: ts
     };
     if (direccion) invRecord.direccion = direccion;
+    normalizeInvoiceRecord(invRecord);
     db.invoices.unshift(invRecord);
   }
 
@@ -10484,28 +11473,11 @@ function deleteInvoice(id) {
 }
 
 async function openInvoiceAttachmentViewer(id) {
-  const inv = (db.invoices || []).find(x => x.id === id);
-  if (!inv) return;
-  let att = invoiceFileCache.get(id) || await idbGet(MEDIA_STORE_INVOICES, id);
-  if (!att) {
-    showToast('El archivo adjunto se guardó en otro dispositivo y no está en este navegador');
-    return;
-  }
-  invoiceFileCache.set(id, att);
-  currentViewedInvoiceFileId = id;
-  clearActivePreviewBlobUrls();
-
-  const titleEl = document.getElementById('invoice-viewer-title');
-  const subEl = document.getElementById('invoice-viewer-subtitle');
-  const bodyEl = document.getElementById('invoice-viewer-body');
-  if (titleEl) titleEl.textContent = `👁️ ${att.fileName || 'Documento Adjunto'}`;
-  if (subEl) subEl.textContent = `${inv.numero || ''} · ${inv.cliente || ''} · ${formatFileSizeShort(att.fileSize)}`;
-  renderInvoicePreviewIntoElement(bodyEl, att);
-  document.getElementById('invoice-file-viewer-modal').style.display = 'flex';
+  return openInvoicePrintPreview(id);
 }
 
 function downloadViewedInvoiceAttachment() {
-  const att = invoiceFileCache.get(currentViewedInvoiceFileId);
+  const att = invoiceFileCache.get(currentViewedInvoiceFileId || currentPrintInvoiceId);
   if (!att || !att.dataUrl) {
     showToast('No hay archivo para descargar');
     return;
@@ -10517,69 +11489,105 @@ function downloadViewedInvoiceAttachment() {
   showToast(`⬇ Descargando ${att.fileName || 'archivo'}`);
 }
 
+function downloadCurrentDetailInvoiceAttachment() {
+  const id = currentPrintInvoiceId;
+  const att = invoiceFileCache.get(id);
+  if (!att || !att.dataUrl) {
+    showToast('Esta factura no tiene un archivo adjunto disponible en este dispositivo');
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = att.dataUrl;
+  a.download = att.fileName || 'factura_adjunta';
+  a.click();
+  showToast(`⬇ Descargando ${att.fileName || 'archivo'}`);
+}
+
+function payCurrentDetailInvoiceInOperations() {
+  const id = currentPrintInvoiceId;
+  if (!id) return;
+  closeModal('invoice-print-modal');
+  payInvoiceInOperations(id);
+}
+
 function buildPrintableInvoiceHtml(inv) {
   const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
+  const pay = getInvoicePaymentSummary(inv);
+  const { badgeHtml } = getInvoiceBadgeMetaHtml(inv);
+  const hasAtt = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
+
   return `
-    <div class="inv-sheet-inner inv-sheet-${meta.key.toLowerCase()}">
-      <div class="inv-sheet-header">
-        <div>
-          <div class="inv-sheet-brand-title">${escapeAttr(meta.label.toUpperCase())}</div>
-          <div class="inv-sheet-brand-sub">${escapeAttr(meta.subtitle)}</div>
-          <div class="inv-sheet-issuer">Emitido por Rapibarbe · Gestión Comercial</div>
+    <div class="inv-detail-card">
+      <div class="inv-detail-head">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
+          <strong style="font-size:17px;">N° ${escapeAttr(inv.numero || '-')}</strong>
+          <span class="muted" style="font-size:12.5px;">${escapeAttr(formatDateDMY(inv.fecha || ''))}</span>
         </div>
-        <div class="inv-sheet-doc-meta">
-          <div class="inv-sheet-doc-type">FACTURA / COMPROBANTE</div>
-          <div class="inv-sheet-doc-num">N° ${escapeAttr(inv.numero || '-')}</div>
-          <div class="inv-sheet-doc-date">Fecha: ${escapeAttr(formatDateDMY(inv.fecha || ''))}</div>
+        <div>${badgeHtml}</div>
+      </div>
+
+      <div class="inv-detail-meta-grid">
+        <div class="inv-detail-stat">
+          <span>Monto Total</span>
+          <strong>${fmtMoney(pay.monto)}</strong>
+        </div>
+        <div class="inv-detail-stat">
+          <span>Abonado</span>
+          <strong class="text-green">${fmtMoney(pay.montoPagado)}</strong>
+        </div>
+        <div class="inv-detail-stat">
+          <span>Saldo Pendiente</span>
+          <strong class="${pay.saldoPendiente > 0 ? 'text-amber' : 'text-green'}">${fmtMoney(pay.saldoPendiente)}</strong>
         </div>
       </div>
 
-      <div class="inv-sheet-client-box">
-        <div><span>Cliente / Proveedor:</span> <strong>${escapeAttr(inv.cliente || '-')}</strong></div>
-        <div><span>Estado:</span> <strong>${inv.estado === 'PENDIENTE' ? 'Pendiente de pago' : 'Pagada'}</strong></div>
+      <div class="inv-detail-info-list">
+        <div><span class="muted">Proveedor / Destinatario:</span> <strong>${escapeAttr(inv.cliente || '-')}</strong></div>
+        <div><span class="muted">Detalle:</span> ${escapeAttr(inv.detalle || '-')}</div>
+        ${inv.notas ? `<div><span class="muted">Observaciones:</span> ${escapeAttr(inv.notas)}</div>` : ''}
       </div>
 
-      <div class="inv-sheet-detail-box">
-        <div class="inv-sheet-detail-label">Detalle de Artículos / Concepto</div>
-        <div class="inv-sheet-detail-text">${escapeAttr(inv.detalle || '-')}</div>
-        ${inv.notas ? `<div class="inv-sheet-notes">Observaciones: ${escapeAttr(inv.notas)}</div>` : ''}
-      </div>
-
-      <div class="inv-sheet-total-row">
-        <span>TOTAL FACTURADO (${escapeAttr(meta.label)})</span>
-        <strong>${fmtMoney(inv.monto)}</strong>
+      <div id="invoice-detail-attachment-frame" class="inv-detail-attachment-frame">
+        ${hasAtt
+          ? `<div class="muted" style="font-size:12.5px; padding:12px;">Cargando archivo adjunto (${escapeAttr(inv.fileName || 'documento')})...</div>`
+          : `<div class="muted" style="font-size:12.5px; padding:12px;">Esta factura fue cargada sin archivo adjunto.</div>`}
       </div>
     </div>
   `;
 }
 
-function openInvoicePrintPreview(id) {
+async function openInvoicePrintPreview(id) {
   const inv = (db.invoices || []).find(x => x.id === id);
   if (!inv) return;
+  clearActivePreviewBlobUrls();
   currentPrintInvoiceId = id;
+  currentViewedInvoiceFileId = id;
+
+  const pay = getInvoicePaymentSummary(inv);
   const sheet = document.getElementById('invoice-print-sheet');
   if (sheet) sheet.innerHTML = buildPrintableInvoiceHtml(inv);
+
+  const payBtn = document.getElementById('invoice-detail-pay-btn');
+  if (payBtn) payBtn.style.display = pay.saldoPendiente > 0 ? 'inline-flex' : 'none';
+
+  const dlBtn = document.getElementById('invoice-detail-download-btn');
+  if (dlBtn) dlBtn.style.display = 'none';
+
   document.getElementById('invoice-print-modal').style.display = 'flex';
-}
 
-function printInvoiceSheet() {
-  window.print();
-}
-
-function downloadCurrentInvoiceHtml() {
-  const inv = (db.invoices || []).find(x => x.id === currentPrintInvoiceId);
-  if (!inv) return;
-  const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
-  const bodyHtml = buildPrintableInvoiceHtml(inv);
-  const fullHtml = `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Factura ${meta.label} ${inv.numero}</title><style>body{font-family:Arial,sans-serif;background:#f8fafc;padding:24px;color:#0f172a}.inv-sheet-inner{max-width:720px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:28px}.inv-sheet-header{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #0284c7;padding-bottom:16px;margin-bottom:18px}.inv-sheet-vgr .inv-sheet-header{border-bottom-color:#d97706}.inv-sheet-mosku .inv-sheet-header{border-bottom-color:#7e22ce}.inv-sheet-otra .inv-sheet-header{border-bottom-color:#475569}.inv-sheet-brand-title{font-size:26px;font-weight:800}.inv-sheet-brand-sub{font-size:12px;color:#475569;margin-top:2px}.inv-sheet-issuer{font-size:11px;color:#64748b;margin-top:6px}.inv-sheet-doc-meta{text-align:right}.inv-sheet-doc-type{font-size:11px;font-weight:700;color:#475569}.inv-sheet-doc-num{font-size:18px;font-weight:800;margin:4px 0}.inv-sheet-doc-date{font-size:12px;color:#334155}.inv-sheet-client-box{display:flex;justify-content:space-between;gap:12px;background:#f1f5f9;padding:12px 14px;border-radius:8px;margin-bottom:16px;font-size:13px}.inv-sheet-detail-box{border:1px solid #e2e8f0;border-radius:8px;padding:14px;margin-bottom:18px}.inv-sheet-detail-label{font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:6px}.inv-sheet-detail-text{font-size:14px;line-height:1.5;white-space:pre-line}.inv-sheet-notes{font-size:12px;color:#475569;margin-top:10px;padding-top:8px;border-top:1px dashed #cbd5e1}.inv-sheet-total-row{display:flex;justify-content:space-between;align-items:center;background:#0f172a;color:#fff;padding:14px 18px;border-radius:8px;font-size:15px}.inv-sheet-total-row strong{font-size:22px}</style></head><body>${bodyHtml}</body></html>`;
-  const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `Factura_${meta.label}_${inv.numero || inv.id}.html`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  showToast(`⬇ Factura ${meta.label} descargada`);
+  if (inv.hasFile || invoiceFileCache.has(id)) {
+    const att = invoiceFileCache.get(id) || await idbGet(MEDIA_STORE_INVOICES, id);
+    if (currentPrintInvoiceId !== id) return;
+    const frameEl = document.getElementById('invoice-detail-attachment-frame');
+    if (att) {
+      invoiceFileCache.set(id, att);
+      if (dlBtn) dlBtn.style.display = att.dataUrl ? 'inline-flex' : 'none';
+      if (frameEl) renderInvoicePreviewIntoElement(frameEl, att);
+    } else if (frameEl) {
+      frameEl.innerHTML = `<div class="muted" style="font-size:12.5px; padding:12px;">El archivo adjunto se guardó en otro navegador/dispositivo y no está disponible localmente.</div>`;
+    }
+  }
 }
 
 function closeModal(id) {
@@ -10602,6 +11610,12 @@ function closeModal(id) {
     resetEditOpModalForm();
   } else if (id === 'invoice-modal') {
     resetInvoiceModalForm();
+  } else if (id === 'invoice-print-modal') {
+    clearActivePreviewBlobUrls();
+    currentPrintInvoiceId = '';
+    currentViewedInvoiceFileId = '';
+    const sheet = document.getElementById('invoice-print-sheet');
+    if (sheet) sheet.innerHTML = '';
   } else if (id === 'invoice-file-viewer-modal') {
     clearActivePreviewBlobUrls();
     currentViewedInvoiceFileId = '';
@@ -10610,6 +11624,905 @@ function closeModal(id) {
   }
   const modalEl = document.getElementById(id);
   if (modalEl) modalEl.style.display = 'none';
+}
+
+/* --- EXPORTACIÓN E IMPORTACIÓN MULTI-MÓDULO EN EXCEL (.XLSX) --- */
+const EXCEL_MODULE_LABELS = {
+  inv: 'Inventario',
+  clients: 'Clientes',
+  orders: 'Pedidos',
+  tasks: 'Tareas',
+  invoices: 'Facturas'
+};
+
+function getSelectedExcelModules(kind = 'export') {
+  const name = kind === 'import' ? 'excel-imp-mod' : 'excel-exp-mod';
+  return Array.from(document.querySelectorAll(`input[name="${name}"]:checked`)).map(el => el.value);
+}
+
+function toggleAllExcelModules(kind, checked) {
+  const name = kind === 'import' ? 'excel-imp-mod' : 'excel-exp-mod';
+  document.querySelectorAll(`input[name="${name}"]`).forEach(el => {
+    el.checked = Boolean(checked);
+  });
+  if (kind === 'import') refreshExcelImportPreview();
+}
+
+function syncExcelAllCheckbox(kind) {
+  const name = kind === 'import' ? 'excel-imp-mod' : 'excel-exp-mod';
+  const allId = kind === 'import' ? 'excel-imp-all' : 'excel-exp-all';
+  const allBoxes = Array.from(document.querySelectorAll(`input[name="${name}"]`));
+  const master = document.getElementById(allId);
+  if (master && allBoxes.length) {
+    master.checked = allBoxes.every(el => el.checked);
+  }
+}
+
+function serializeComboComponentsForExcel(p) {
+  const list = Array.isArray(p?.components) ? p.components : (Array.isArray(p?.comboItems) ? p.comboItems : []);
+  if (!isInvCombo(p) || !list.length) return '';
+  return list.map(it => `${it.codigo}:${Math.max(1, Number(it.qty) || 1)}`).join('; ');
+}
+
+function parseComboComponentsFromExcel(rawStr) {
+  const str = String(rawStr || '').trim();
+  if (!str) return [];
+  return str.split(/[;,]+/).map(part => {
+    const [rawCode, rawQty] = part.split(':');
+    const codigo = String(rawCode || '').trim().toUpperCase();
+    const qty = Math.max(1, Math.round(Number(rawQty) || 1));
+    return codigo ? { codigo, qty } : null;
+  }).filter(Boolean);
+}
+
+function exportSelectedModulesToExcel() {
+  if (typeof XLSX === 'undefined') {
+    showToast('La librería Excel (SheetJS) no está cargada todavía');
+    return;
+  }
+  ensureDbArrays();
+  const selected = getSelectedExcelModules('export');
+  if (!selected.length) {
+    showToast('Seleccioná al menos un módulo para exportar a Excel');
+    return;
+  }
+
+  const wb = XLSX.utils.book_new();
+  const exportedNames = [];
+
+  if (selected.includes('inv')) {
+    const rows = (db.inv || []).map(p => {
+      const isCombo = isInvCombo(p);
+      const effStock = getEffectiveInvStock(p);
+      const costo = Math.max(0, Number(p.costo) || 0);
+      const venta = Math.max(0, Number(p.venta) || 0);
+      return {
+        Codigo: String(p.codigo || '').trim().toUpperCase(),
+        Producto: String(p.producto || '').trim(),
+        Tipo: isCombo ? 'COMBO' : 'PRODUCTO',
+        Stock: effStock,
+        Costo: costo,
+        Venta: venta,
+        Ganancia_Unitaria: venta - costo,
+        Combos_Componentes: serializeComboComponentsForExcel(p)
+      };
+    });
+    const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{
+      Codigo: '', Producto: '', Tipo: 'PRODUCTO', Stock: 0, Costo: 0, Venta: 0, Ganancia_Unitaria: 0, Combos_Componentes: ''
+    }]);
+    ws['!cols'] = [{ wch: 12 }, { wch: 36 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 16 }, { wch: 24 }];
+    XLSX.utils.book_append_sheet(wb, ws, 'Inventario');
+    exportedNames.push('Inventario');
+  }
+
+  if (selected.includes('clients')) {
+    const rows = (db.clients || []).map(c => ({
+      ID_Sistema: c.id || '',
+      Barberia: c.barberia || '',
+      Barbero: c.barbero || '',
+      Zona: c.zona || '',
+      Ruta: c.ruta || 'A DEFINIR',
+      Telefono: c.telefono || '',
+      Nivel: normalizeClientTier(c.categoria),
+      Saldo_Actual: getClientBalance(c),
+      Deuda_Base: Math.max(0, Number(c.deudaBase) || 0),
+      Notas: c.notas || ''
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{
+      ID_Sistema: '', Barberia: '', Barbero: '', Zona: '', Ruta: 'A DEFINIR', Telefono: '', Nivel: 'COBRE', Saldo_Actual: 0, Deuda_Base: 0, Notas: ''
+    }]);
+    ws['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 18 }, { wch: 16 }, { wch: 18 }, { wch: 16 }, { wch: 10 }, { wch: 14 }, { wch: 12 }, { wch: 28 }];
+    XLSX.utils.book_append_sheet(wb, ws, 'Clientes');
+    exportedNames.push('Clientes');
+  }
+
+  if (selected.includes('orders')) {
+    const rows = (db.orders || []).map(o => {
+      const meta = resolveOrderMetadata(o);
+      const det = (o.items && o.items.length)
+        ? o.items.map(i => `${i.qty}x ${i.producto}`).join(', ')
+        : (o.detalleManual || '');
+      return {
+        ID_Sistema: o.id || '',
+        Fecha: o.fecha || '',
+        Marca: meta.marca,
+        Cliente: o.cliente || '',
+        Zona: meta.zona === 'SIN ZONA' ? '' : meta.zona,
+        Ruta: o.ruta || 'A DEFINIR',
+        Detalle: det,
+        Total_Estimado: Math.max(0, Number(o.totalEstimado) || 0),
+        Sena: Math.max(0, Number(o.sena) || 0),
+        Estado: o.estado || 'PENDIENTE',
+        Notas: o.notas || ''
+      };
+    });
+    const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{
+      ID_Sistema: '', Fecha: todayISO(), Marca: 'OTRA', Cliente: '', Zona: '', Ruta: 'A DEFINIR', Detalle: '', Total_Estimado: 0, Sena: 0, Estado: 'PENDIENTE', Notas: ''
+    }]);
+    ws['!cols'] = [{ wch: 18 }, { wch: 12 }, { wch: 10 }, { wch: 26 }, { wch: 14 }, { wch: 16 }, { wch: 32 }, { wch: 14 }, { wch: 10 }, { wch: 12 }, { wch: 24 }];
+    XLSX.utils.book_append_sheet(wb, ws, 'Pedidos');
+    exportedNames.push('Pedidos');
+  }
+
+  if (selected.includes('tasks')) {
+    const rows = (db.tasks || []).map(t => ({
+      ID_Sistema: t.id || '',
+      Titulo: t.titulo || '',
+      Categoria: normalizeTaskCategory(t.categoria, t.tipo),
+      Etiquetas: normalizeTaskTags(t.tags).join(', '),
+      Fecha_Programada: t.fecha || '',
+      Completada: t.done ? 'SI' : 'NO',
+      Creada: formatFullDateTimeStamp(t.createdAt) || '',
+      Modificada: formatFullDateTimeStamp(t.updatedAt || t.createdAt) || '',
+      Notas: t.notas || ''
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{
+      ID_Sistema: '', Titulo: '', Categoria: 'GENERAL', Etiquetas: '', Fecha_Programada: todayISO(), Completada: 'NO', Creada: '', Modificada: '', Notas: ''
+    }]);
+    ws['!cols'] = [{ wch: 18 }, { wch: 34 }, { wch: 12 }, { wch: 24 }, { wch: 14 }, { wch: 11 }, { wch: 18 }, { wch: 18 }, { wch: 28 }];
+    XLSX.utils.book_append_sheet(wb, ws, 'Tareas');
+    exportedNames.push('Tareas');
+  }
+
+  if (selected.includes('invoices')) {
+    const rows = (db.invoices || []).map(inv => {
+      const pay = getInvoicePaymentSummary(inv);
+      return {
+        ID_Sistema: inv.id || '',
+        Empresa: inv.empresa || 'OTRA',
+        Direccion: inv.direccion || 'COMPRA_PROVEEDOR',
+        Numero: inv.numero || '',
+        Fecha: inv.fecha || '',
+        Proveedor_Cliente: inv.cliente || '',
+        Condicion: pay.condicion,
+        Monto_Total: pay.monto,
+        Monto_Abonado: pay.montoPagado,
+        Saldo_Pendiente: pay.saldoPendiente,
+        Estado: inv.estado || 'PAGADA',
+        Detalle: inv.detalle || '',
+        Notas: inv.notas || ''
+      };
+    });
+    const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{
+      ID_Sistema: '', Empresa: 'WMARK', Direccion: 'COMPRA_PROVEEDOR', Numero: '', Fecha: todayISO(), Proveedor_Cliente: '', Condicion: 'CONTADO', Monto_Total: 0, Monto_Abonado: 0, Saldo_Pendiente: 0, Estado: 'PAGADA', Detalle: '', Notas: ''
+    }]);
+    ws['!cols'] = [{ wch: 18 }, { wch: 10 }, { wch: 18 }, { wch: 14 }, { wch: 12 }, { wch: 24 }, { wch: 11 }, { wch: 14 }, { wch: 14 }, { wch: 15 }, { wch: 11 }, { wch: 30 }, { wch: 24 }];
+    XLSX.utils.book_append_sheet(wb, ws, 'Facturas');
+    exportedNames.push('Facturas');
+  }
+
+  const fileName = `Rapibarbe_Excel_${todayISO()}.xlsx`;
+  XLSX.writeFile(wb, fileName);
+  showToast(`📊 Excel exportado (${exportedNames.join(', ')})`);
+}
+
+function parseExcelMoney(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.round(val));
+  const raw = String(val ?? '').trim();
+  if (!raw) return 0;
+  const cleaned = raw.replace(/\$/g, '').replace(/\s+/g, '');
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    return Math.max(0, Math.round(Number(cleaned.replace(/\./g, '').replace(',', '.')) || 0));
+  }
+  const normalized = cleaned.replace(/,/g, '.').replace(/[^0-9.-]/g, '');
+  const n = Number(normalized);
+  return Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
+}
+
+function parseExcelCellDateToISO(val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (typeof val === 'number' && Number.isFinite(val) && typeof XLSX !== 'undefined' && XLSX.SSF?.parse_date_code) {
+    const parsed = XLSX.SSF.parse_date_code(val);
+    if (parsed && parsed.y && parsed.m && parsed.d) {
+      return `${String(parsed.y).padStart(4, '0')}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+    }
+  }
+  const raw = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  const dmy = raw.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})/);
+  if (dmy) {
+    let y = Number(dmy[3]);
+    if (y < 100) y += 2000;
+    return `${String(y).padStart(4, '0')}-${String(dmy[2]).padStart(2, '0')}-${String(dmy[1]).padStart(2, '0')}`;
+  }
+  return '';
+}
+
+function parseExcelRowReader(row) {
+  const map = new Map();
+  Object.entries(row || {}).forEach(([k, v]) => {
+    const normKey = stripAccents(String(k || '')).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (normKey && !map.has(normKey)) map.set(normKey, v);
+  });
+  return (...candidates) => {
+    for (const c of candidates) {
+      const key = stripAccents(String(c)).toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (map.has(key)) return map.get(key);
+    }
+    return '';
+  };
+}
+
+function findWorkbookSheetByModule(wb, modKey) {
+  if (!wb || !Array.isArray(wb.SheetNames)) return null;
+  const aliases = {
+    inv: ['INVENTARIO', 'STOCK', 'PRODUCTOS'],
+    clients: ['CLIENTES', 'CLIENTES_DIRECTORIO'],
+    orders: ['PEDIDOS', 'ENCARGOS'],
+    tasks: ['TAREAS', 'AGENDA'],
+    invoices: ['FACTURAS', 'COMPROBANTES']
+  }[modKey] || [];
+  for (const sheetName of wb.SheetNames) {
+    const norm = stripAccents(sheetName).trim().toUpperCase();
+    if (aliases.includes(norm)) return wb.Sheets[sheetName];
+  }
+  return null;
+}
+
+function buildExcelImportPlan(wb, selectedMods) {
+  const plan = {
+    selectedMods: [...selectedMods],
+    modules: {},
+    warnings: [],
+    totalUpdates: 0,
+    totalCreates: 0
+  };
+  if (!wb || typeof XLSX === 'undefined') return plan;
+
+  if (selectedMods.includes('inv')) {
+    const ws = findWorkbookSheetByModule(wb, 'inv');
+    if (!ws) {
+      plan.warnings.push('No se encontró la hoja "Inventario" en el Excel.');
+    } else {
+      const rawRows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+      const items = [];
+      const virtualInv = [...(db.inv || [])];
+      let updates = 0, creates = 0;
+
+      rawRows.forEach((rawRow, idx) => {
+        const get = parseExcelRowReader(rawRow);
+        const rawCode = String(get('Codigo', 'Code', 'ID_Sistema') || '').trim().toUpperCase();
+        const producto = String(get('Producto', 'Nombre', 'Articulo') || '').trim().toUpperCase();
+        if (!rawCode && !producto) return;
+
+        const existing = rawCode ? (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === rawCode) : null;
+        const tipoRaw = stripAccents(String(get('Tipo') || '')).trim().toUpperCase();
+        const isCombo = tipoRaw === 'COMBO' || (existing && isInvCombo(existing));
+        const stockRaw = Number(get('Stock', 'Cantidad'));
+        const stock = Number.isFinite(stockRaw) ? Math.max(0, Math.round(stockRaw)) : (existing ? Number(existing.stock) || 0 : 0);
+        if (Number.isFinite(stockRaw) && stockRaw < 0) {
+          plan.warnings.push(`Inventario fila ${idx + 2}: Stock negativo ajustado a 0 (${rawCode || producto}).`);
+        }
+        const costo = parseExcelMoney(get('Costo', 'PrecioCosto'));
+        const venta = parseExcelMoney(get('Venta', 'PrecioVenta', 'Precio'));
+        const comboRaw = get('Combos_Componentes', 'Componentes');
+        const comboItems = isCombo ? parseComboComponentsFromExcel(comboRaw) : [];
+
+        const codigo = existing ? existing.codigo : (rawCode || getNextProductCode(virtualInv));
+        if (!existing) {
+          virtualInv.push({ codigo, producto: producto || codigo });
+          creates++;
+        } else {
+          updates++;
+        }
+        items.push({
+          isUpdate: Boolean(existing),
+          codigo,
+          producto: producto || (existing ? existing.producto : codigo),
+          isCombo,
+          stock,
+          costo,
+          venta,
+          comboItems
+        });
+      });
+
+      plan.modules.inv = { updates, creates, items };
+      plan.totalUpdates += updates;
+      plan.totalCreates += creates;
+    }
+  }
+
+  if (selectedMods.includes('clients')) {
+    const ws = findWorkbookSheetByModule(wb, 'clients');
+    if (!ws) {
+      plan.warnings.push('No se encontró la hoja "Clientes" en el Excel.');
+    } else {
+      const rawRows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+      const items = [];
+      let updates = 0, creates = 0;
+
+      rawRows.forEach((rawRow, idx) => {
+        const get = parseExcelRowReader(rawRow);
+        const sysId = String(get('ID_Sistema', 'ID', 'ClientID') || '').trim();
+        const barberia = String(get('Barberia', 'Local', 'Nombre') || '').trim().toUpperCase();
+        const barbero = String(get('Barbero', 'Encargado') || '').trim().toUpperCase();
+        if (!sysId && !barberia) return;
+
+        let existing = sysId ? (db.clients || []).find(c => c.id === sysId) : null;
+        if (!existing && barberia) {
+          existing = (db.clients || []).find(c =>
+            (c.barberia || '').trim().toUpperCase() === barberia &&
+            (c.barbero || '').trim().toUpperCase() === barbero
+          );
+        }
+
+        const zona = String(get('Zona') || '').trim().toUpperCase();
+        const ruta = String(get('Ruta') || '').trim().toUpperCase() || (existing?.ruta || 'A DEFINIR');
+        const telefono = String(get('Telefono', 'Tel', 'WhatsApp') || '').trim();
+        const categoria = normalizeClientTier(get('Nivel', 'Categoria', 'Tier') || existing?.categoria || 'COBRE');
+        const deudaBase = parseExcelMoney(get('Deuda_Base', 'DeudaBase'));
+        const notas = String(get('Notas', 'Observaciones') || '').trim();
+
+        const tier = getClientTierMeta(categoria);
+        const projectedSaldo = existing ? computeClientBalanceWithBase(existing, deudaBase) : deudaBase;
+        if (projectedSaldo > tier.limit) {
+          plan.warnings.push(`Clientes fila ${idx + 2} (${barberia}): saldo proyectado (${fmtMoney(projectedSaldo)}) supera tope ${tier.label} (${fmtMoney(tier.limit)}).`);
+        }
+
+        if (existing) updates++;
+        else creates++;
+
+        items.push({
+          isUpdate: Boolean(existing),
+          id: existing ? existing.id : (sysId || ('CLI-' + Date.now() + '-' + idx)),
+          barberia: barberia || existing?.barberia || 'SIN NOMBRE',
+          barbero,
+          zona,
+          ruta,
+          telefono,
+          categoria,
+          direccion: existing?.direccion || '',
+          deudaBase,
+          notas
+        });
+      });
+
+      plan.modules.clients = { updates, creates, items };
+      plan.totalUpdates += updates;
+      plan.totalCreates += creates;
+    }
+  }
+
+  if (selectedMods.includes('orders')) {
+    const ws = findWorkbookSheetByModule(wb, 'orders');
+    if (!ws) {
+      plan.warnings.push('No se encontró la hoja "Pedidos" en el Excel.');
+    } else {
+      const rawRows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+      const items = [];
+      let updates = 0, creates = 0;
+
+      rawRows.forEach((rawRow, idx) => {
+        const get = parseExcelRowReader(rawRow);
+        const sysId = String(get('ID_Sistema', 'ID') || '').trim();
+        const cliente = String(get('Cliente', 'Barberia') || '').trim().toUpperCase();
+        const detalle = String(get('Detalle', 'DetalleManual') || '').trim();
+        if (!sysId && !cliente && !detalle) return;
+
+        const existing = sysId ? (db.orders || []).find(o => o.id === sysId) : null;
+        const fecha = parseExcelCellDateToISO(get('Fecha')) || existing?.fecha || todayISO();
+        const rawEstado = stripAccents(String(get('Estado') || '')).trim().toUpperCase();
+        const estado = ['PENDIENTE', 'PREPARADO', 'ENTREGADO'].includes(rawEstado) ? rawEstado : (existing?.estado || 'PENDIENTE');
+        const totalEstimado = parseExcelMoney(get('Total_Estimado', 'Total'));
+        const sena = parseExcelMoney(get('Sena', 'Adelanto'));
+        const zona = String(get('Zona') || '').trim().toUpperCase();
+        const ruta = String(get('Ruta') || '').trim().toUpperCase() || existing?.ruta || 'A DEFINIR';
+        const notas = String(get('Notas', 'Observaciones') || '').trim();
+        const marca = normalizeOrderBrand(get('Marca', 'Proveedor'), {
+          items: existing?.items || [],
+          detalleManual: detalle,
+          notas
+        });
+
+        if (existing) updates++;
+        else creates++;
+
+        items.push({
+          isUpdate: Boolean(existing),
+          id: existing ? existing.id : (sysId || ('ORD-' + Date.now() + '-' + idx)),
+          fecha,
+          marca,
+          cliente: cliente || existing?.cliente || 'SIN CLIENTE',
+          zona,
+          ruta,
+          detalle,
+          totalEstimado,
+          sena,
+          estado,
+          notas
+        });
+      });
+
+      plan.modules.orders = { updates, creates, items };
+      plan.totalUpdates += updates;
+      plan.totalCreates += creates;
+    }
+  }
+
+  if (selectedMods.includes('tasks')) {
+    const ws = findWorkbookSheetByModule(wb, 'tasks');
+    if (!ws) {
+      plan.warnings.push('No se encontró la hoja "Tareas" en el Excel.');
+    } else {
+      const rawRows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+      const items = [];
+      let updates = 0, creates = 0;
+
+      rawRows.forEach((rawRow, idx) => {
+        const get = parseExcelRowReader(rawRow);
+        const sysId = String(get('ID_Sistema', 'ID') || '').trim();
+        const titulo = String(get('Titulo', 'Tarea', 'Descripcion') || '').trim();
+        if (!sysId && !titulo) return;
+
+        const existing = sysId ? (db.tasks || []).find(t => t.id === sysId) : null;
+        const categoria = normalizeTaskCategory(get('Categoria') || existing?.categoria || 'GENERAL');
+        const tagsRaw = String(get('Etiquetas', 'Tags') || '').trim();
+        const tags = normalizeTaskTags(tagsRaw ? tagsRaw.split(/[;,]+/) : []);
+        const fecha = parseExcelCellDateToISO(get('Fecha_Programada', 'Fecha')) || existing?.fecha || todayISO();
+        const doneRaw = stripAccents(String(get('Completada', 'Hecha', 'Done') || '')).trim().toUpperCase();
+        const done = ['SI', 'YES', 'TRUE', '1', 'COMPLETADA', 'HECHA'].includes(doneRaw);
+        const notas = String(get('Notas', 'Observaciones') || '').trim();
+
+        if (existing) updates++;
+        else creates++;
+
+        items.push({
+          isUpdate: Boolean(existing),
+          id: existing ? existing.id : (sysId || ('TSK-' + Date.now() + '-' + idx)),
+          titulo: titulo || existing?.titulo || 'Tarea sin título',
+          categoria,
+          tags,
+          fecha,
+          done,
+          notas
+        });
+      });
+
+      plan.modules.tasks = { updates, creates, items };
+      plan.totalUpdates += updates;
+      plan.totalCreates += creates;
+    }
+  }
+
+  if (selectedMods.includes('invoices')) {
+    const ws = findWorkbookSheetByModule(wb, 'invoices');
+    if (!ws) {
+      plan.warnings.push('No se encontró la hoja "Facturas" en el Excel.');
+    } else {
+      const rawRows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+      const items = [];
+      let updates = 0, creates = 0;
+
+      rawRows.forEach((rawRow, idx) => {
+        const get = parseExcelRowReader(rawRow);
+        const sysId = String(get('ID_Sistema', 'ID') || '').trim();
+        const numero = String(get('Numero', 'Comprobante') || '').trim().toUpperCase();
+        const cliente = String(get('Proveedor_Cliente', 'Proveedor', 'Cliente') || '').trim().toUpperCase();
+        const detalle = String(get('Detalle') || '').trim();
+        if (!sysId && !numero && !cliente && !detalle) return;
+
+        const existing = sysId ? (db.invoices || []).find(inv => inv.id === sysId) : null;
+        const brandMeta = getInvoiceBrandMeta(get('Empresa', 'Marca') || existing?.empresa || 'OTRA') || INVOICE_BRANDS.OTRA;
+        const dirRaw = stripAccents(String(get('Direccion') || '')).trim().toUpperCase();
+        const direccion = dirRaw.includes('VENTA') ? 'VENTA_CLIENTE' : (dirRaw ? 'COMPRA_PROVEEDOR' : (existing?.direccion || 'COMPRA_PROVEEDOR'));
+        const fecha = parseExcelCellDateToISO(get('Fecha')) || existing?.fecha || todayISO();
+        const condRaw = stripAccents(String(get('Condicion') || '')).trim().toUpperCase();
+        const estadoRaw = stripAccents(String(get('Estado') || '')).trim().toUpperCase();
+        const condicion = (condRaw === 'CREDITO' || (!condRaw && estadoRaw === 'PENDIENTE')) ? 'CREDITO' : 'CONTADO';
+        const monto = parseExcelMoney(get('Monto_Total', 'Monto'));
+        const montoPagado = condicion === 'CONTADO' ? monto : Math.min(monto, parseExcelMoney(get('Monto_Abonado', 'Abonado')));
+        const notas = String(get('Notas', 'Observaciones') || '').trim();
+
+        if (existing) updates++;
+        else creates++;
+
+        items.push({
+          isUpdate: Boolean(existing),
+          id: existing ? existing.id : (sysId || ('FAC-' + Date.now() + '-' + idx)),
+          empresa: brandMeta.key,
+          direccion,
+          numero: numero || existing?.numero || getNextInvoiceNumber(brandMeta.key),
+          fecha,
+          cliente: cliente || existing?.cliente || brandMeta.label.toUpperCase(),
+          condicion,
+          monto,
+          montoPagado,
+          detalle: detalle || existing?.detalle || 'Comprobante importado desde Excel',
+          notas
+        });
+      });
+
+      plan.modules.invoices = { updates, creates, items };
+      plan.totalUpdates += updates;
+      plan.totalCreates += creates;
+    }
+  }
+
+  return plan;
+}
+
+function handleExcelImportFileSelect(event) {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  if (typeof XLSX === 'undefined') {
+    showToast('La librería Excel (SheetJS) no está disponible');
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    try {
+      const wb = XLSX.read(new Uint8Array(ev.target.result), { type: 'array', cellDates: false });
+      pendingExcelImportWorkbook = wb;
+      pendingExcelImportFileName = file.name || 'archivo.xlsx';
+      refreshExcelImportPreview();
+    } catch (err) {
+      console.error('Error leyendo Excel:', err);
+      showToast('No se pudo leer el archivo Excel (.xlsx)');
+    }
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function refreshExcelImportPreview() {
+  const previewEl = document.getElementById('excel-import-preview');
+  if (!previewEl) return;
+  if (!pendingExcelImportWorkbook) {
+    previewEl.style.display = 'none';
+    previewEl.innerHTML = '';
+    pendingExcelImportPlan = null;
+    return;
+  }
+
+  const selected = getSelectedExcelModules('import');
+  if (!selected.length) {
+    previewEl.style.display = 'block';
+    previewEl.innerHTML = `<div class="muted" style="font-size:12.5px;">Marcá al menos un módulo arriba para previsualizar la importación de <strong>${escapeAttr(pendingExcelImportFileName)}</strong>.</div>`;
+    pendingExcelImportPlan = null;
+    return;
+  }
+
+  const plan = buildExcelImportPlan(pendingExcelImportWorkbook, selected);
+  pendingExcelImportPlan = plan;
+  renderExcelImportPreview(plan);
+}
+
+function renderExcelImportPreview(plan) {
+  const previewEl = document.getElementById('excel-import-preview');
+  if (!previewEl) return;
+
+  const summaryRows = plan.selectedMods.map(mod => {
+    const label = EXCEL_MODULE_LABELS[mod] || mod;
+    const info = plan.modules[mod];
+    if (!info) {
+      return `<li><strong>${escapeAttr(label)}:</strong> <span class="muted">Hoja no encontrada en el archivo</span></li>`;
+    }
+    return `<li><strong>${escapeAttr(label)}:</strong> <span class="text-green">${info.updates} actualizaciones</span> · <span class="text-amber">${info.creates} nuevos</span> (se conservan registros previos y archivos/fotos)</li>`;
+  }).join('');
+
+  const warningsHtml = plan.warnings.length
+    ? `<div class="inline-alert inline-alert-warn" style="margin-top:8px;"><strong>⚠️ Avisos de validación:</strong><br/>${plan.warnings.slice(0, 8).map(w => `• ${escapeAttr(w)}`).join('<br/>')}</div>`
+    : '';
+
+  const hasChanges = (plan.totalUpdates + plan.totalCreates) > 0;
+
+  previewEl.style.display = 'block';
+  previewEl.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+      <strong>📄 Vista previa: ${escapeAttr(pendingExcelImportFileName)}</strong>
+      <span class="kpi-badge ${hasChanges ? 'badge-blue' : 'badge-amber'}">${plan.totalUpdates} actualizaciones · ${plan.totalCreates} nuevos</span>
+    </div>
+    <ul style="margin:0 0 8px 18px; padding:0; font-size:12.5px; line-height:1.55;">
+      ${summaryRows}
+    </ul>
+    ${warningsHtml}
+    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+      ${hasChanges ? `<button type="button" class="btn-primary" onclick="applyExcelImportPlan()">💾 Crear Respaldo Automático y Aplicar Importación</button>` : ''}
+      <button type="button" class="btn-ghost" onclick="cancelExcelImportPreview()">Cancelar</button>
+    </div>
+  `;
+}
+
+function cancelExcelImportPreview() {
+  pendingExcelImportWorkbook = null;
+  pendingExcelImportPlan = null;
+  pendingExcelImportFileName = '';
+  const previewEl = document.getElementById('excel-import-preview');
+  if (previewEl) {
+    previewEl.style.display = 'none';
+    previewEl.innerHTML = '';
+  }
+}
+
+async function applyExcelImportPlan() {
+  if (!pendingExcelImportPlan) return;
+  const plan = pendingExcelImportPlan;
+  ensureDbArrays();
+
+  const backupSnapshot = {
+    savedAt: Date.now(),
+    fileName: pendingExcelImportFileName || 'importacion.xlsx',
+    db: JSON.parse(JSON.stringify(db))
+  };
+  try {
+    localStorage.setItem(RAPIBARBE_PRE_IMPORT_BACKUP_KEY, JSON.stringify(backupSnapshot));
+  } catch (e) {
+    console.warn('No se pudo guardar snapshot pre-importación en localStorage:', e);
+  }
+
+  const autoDownload = document.getElementById('excel-auto-download-backup')?.checked;
+  if (autoDownload) {
+    const blob = new Blob([JSON.stringify(backupSnapshot.db, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Rapibarbe_PreImport_Backup_${todayISO()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  const nowTs = Date.now();
+
+  if (plan.modules.inv) {
+    plan.modules.inv.items.forEach(item => {
+      const idx = (db.inv || []).findIndex(p => String(p.codigo || '').trim().toUpperCase() === item.codigo);
+      if (idx !== -1) {
+        const cur = db.inv[idx];
+        cur.producto = item.producto;
+        if (!isInvCombo(cur) && !item.isCombo) {
+          cur.stock = item.stock;
+          cur.costo = item.costo;
+        }
+        cur.venta = item.venta;
+        if (item.isCombo && item.comboItems.length) {
+          cur.isCombo = true;
+          cur.components = item.comboItems;
+        }
+        propagateProductChangesToCartsAndCombos(cur.codigo, cur);
+      } else {
+        const newProd = {
+          codigo: item.codigo,
+          producto: item.producto,
+          stock: item.stock,
+          costo: item.costo,
+          venta: item.venta
+        };
+        if (item.isCombo && item.comboItems.length) {
+          newProd.isCombo = true;
+          newProd.components = item.comboItems;
+        }
+        db.inv.unshift(newProd);
+      }
+    });
+    syncComboDerivedFields(db.inv);
+  }
+
+  if (plan.modules.clients) {
+    plan.modules.clients.items.forEach(item => {
+      const idx = (db.clients || []).findIndex(c => c.id === item.id);
+      if (idx !== -1) {
+        const oldCli = { ...db.clients[idx] };
+        const updatedCli = {
+          ...oldCli,
+          barberia: item.barberia,
+          barbero: item.barbero,
+          zona: item.zona,
+          ruta: item.ruta,
+          telefono: item.telefono,
+          categoria: item.categoria,
+          deudaBase: item.deudaBase,
+          notas: item.notas
+        };
+        db.clients[idx] = updatedCli;
+        propagateClientRenameToHistory(oldCli, updatedCli);
+      } else {
+        db.clients.unshift({
+          id: item.id,
+          barberia: item.barberia,
+          barbero: item.barbero,
+          zona: item.zona,
+          ruta: item.ruta,
+          telefono: item.telefono,
+          categoria: item.categoria,
+          direccion: item.direccion || '',
+          deudaBase: item.deudaBase,
+          notas: item.notas
+        });
+      }
+    });
+  }
+
+  if (plan.modules.orders) {
+    plan.modules.orders.items.forEach(item => {
+      const idx = (db.orders || []).findIndex(o => o.id === item.id);
+      if (idx !== -1) {
+        const cur = db.orders[idx];
+        const wasDeducted = Boolean(cur.stockDeducted || cur.estado === 'ENTREGADO');
+        const willDeduct = item.estado === 'ENTREGADO';
+        if (wasDeducted && !willDeduct && cur.items && cur.items.length) {
+          cur.items.forEach(it => applyInventoryStockDelta(it.codigo, Number(it.qty)));
+          cur.stockDeducted = false;
+        } else if (!wasDeducted && willDeduct && cur.items && cur.items.length) {
+          cur.items.forEach(it => applyInventoryStockDelta(it.codigo, -Number(it.qty)));
+          cur.stockDeducted = true;
+        }
+        cur.fecha = item.fecha;
+        cur.marca = item.marca;
+        cur.cliente = item.cliente;
+        cur.zona = item.zona;
+        cur.ruta = item.ruta;
+        if (!cur.items || !cur.items.length) cur.detalleManual = item.detalle;
+        cur.totalEstimado = item.totalEstimado;
+        cur.sena = item.sena;
+        cur.estado = item.estado;
+        cur.notas = item.notas;
+        cur.updatedAt = nowTs;
+      } else {
+        db.orders.unshift({
+          id: item.id,
+          fecha: item.fecha,
+          createdAt: nowTs,
+          marca: item.marca,
+          cliente: item.cliente,
+          zona: item.zona,
+          ruta: item.ruta,
+          items: [],
+          detalleManual: item.detalle,
+          totalEstimado: item.totalEstimado,
+          sena: item.sena,
+          estado: item.estado,
+          stockDeducted: item.estado === 'ENTREGADO',
+          notas: item.notas
+        });
+      }
+    });
+  }
+
+  if (plan.modules.tasks) {
+    plan.modules.tasks.items.forEach(item => {
+      const idx = (db.tasks || []).findIndex(t => t.id === item.id);
+      if (idx !== -1) {
+        const cur = db.tasks[idx];
+        cur.titulo = item.titulo;
+        cur.categoria = item.categoria;
+        cur.tags = item.tags;
+        cur.fecha = item.fecha;
+        cur.done = item.done;
+        cur.notas = item.notas;
+        cur.updatedAt = nowTs;
+      } else {
+        db.tasks.unshift({
+          id: item.id,
+          titulo: item.titulo,
+          categoria: item.categoria,
+          tags: item.tags,
+          fecha: item.fecha,
+          notas: item.notas,
+          done: item.done,
+          images: [],
+          createdAt: nowTs,
+          updatedAt: nowTs
+        });
+      }
+    });
+  }
+
+  if (plan.modules.invoices) {
+    plan.modules.invoices.items.forEach(item => {
+      const idx = (db.invoices || []).findIndex(inv => inv.id === item.id);
+      if (idx !== -1) {
+        const cur = db.invoices[idx];
+        cur.empresa = item.empresa;
+        cur.direccion = item.direccion;
+        cur.numero = item.numero;
+        cur.fecha = item.fecha;
+        cur.cliente = item.cliente;
+        cur.condicion = item.condicion;
+        cur.monto = item.monto;
+        cur.montoPagado = item.montoPagado;
+        cur.detalle = item.detalle;
+        cur.notas = item.notas;
+        cur.updatedAt = nowTs;
+        normalizeInvoiceRecord(cur);
+      } else {
+        const newInv = {
+          id: item.id,
+          empresa: item.empresa,
+          direccion: item.direccion,
+          numero: item.numero,
+          fecha: item.fecha,
+          cliente: item.cliente,
+          condicion: item.condicion,
+          monto: item.monto,
+          montoPagado: item.montoPagado,
+          detalle: item.detalle,
+          notas: item.notas,
+          createdAt: nowTs
+        };
+        normalizeInvoiceRecord(newInv);
+        db.invoices.unshift(newInv);
+      }
+    });
+  }
+
+  cancelExcelImportPreview();
+  await persistData();
+  renderPreImportRestoreBar();
+  showToast(`✅ Excel aplicado: ${plan.totalUpdates} actualizados y ${plan.totalCreates} nuevos (con respaldo previo)`);
+}
+
+function renderPreImportRestoreBar() {
+  const bar = document.getElementById('excel-preimport-restore-bar');
+  if (!bar) return;
+  const raw = localStorage.getItem(RAPIBARBE_PRE_IMPORT_BACKUP_KEY);
+  if (!raw) {
+    bar.style.display = 'none';
+    bar.innerHTML = '';
+    return;
+  }
+  try {
+    const snap = JSON.parse(raw);
+    if (!snap || !snap.db) {
+      bar.style.display = 'none';
+      return;
+    }
+    const when = formatFullDateTimeStamp(snap.savedAt) || 'reciente';
+    bar.style.display = 'flex';
+    bar.innerHTML = `
+      <div>
+        <strong>🛡️ Snapshot previo guardado (${escapeAttr(when)})</strong>
+        <div class="muted" style="font-size:11.5px;">Antes de importar "${escapeAttr(snap.fileName || 'Excel')}". Podés volver atrás si algo no quedó como esperabas.</div>
+      </div>
+      <button type="button" class="btn-sm btn-pay" onclick="restorePreImportBackup()">↩️ Restaurar snapshot previo</button>
+    `;
+  } catch (e) {
+    bar.style.display = 'none';
+  }
+}
+
+async function restorePreImportBackup() {
+  const raw = localStorage.getItem(RAPIBARBE_PRE_IMPORT_BACKUP_KEY);
+  if (!raw) {
+    showToast('No hay respaldo previo a la importación disponible');
+    return;
+  }
+  if (!confirm('¿Restaurar todos los datos al estado exacto anterior a la última importación de Excel?')) return;
+  try {
+    const snap = JSON.parse(raw);
+    if (snap && snap.db && Array.isArray(snap.db.clients) && Array.isArray(snap.db.inv)) {
+      db = snap.db;
+      ensureDbArrays();
+      await persistData();
+      renderPreImportRestoreBar();
+      showToast('↩️ Snapshot previo restaurado correctamente');
+    } else {
+      showToast('El snapshot guardado no es válido');
+    }
+  } catch (e) {
+    showToast('Error al restaurar el snapshot previo');
+  }
 }
 
 function exportBackup() {

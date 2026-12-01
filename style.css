@@ -5041,6 +5041,380 @@ input:focus, select:focus, textarea:focus {
   }
 }
 
+/* === STOCK INLINE FLANKING STEPPER (- [QTY] +) & DIRECT EDIT === */
+.inv-stock-stepper-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  border-radius: 999px;
+  padding: 3px;
+}
+
+.inv-stock-step-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.88);
+  color: #e2e8f0;
+  font-weight: 800;
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.inv-stock-step-btn:hover {
+  background: rgba(37, 99, 235, 0.28);
+  border-color: rgba(96, 165, 250, 0.65);
+  color: #fff;
+}
+
+.inv-stock-step-btn:active {
+  transform: scale(0.93);
+}
+
+.inv-stock-val-btn {
+  min-width: 58px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+
+.inv-inline-stock-input {
+  width: 68px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1.5px solid #60a5fa;
+  background: rgba(15, 23, 42, 0.96);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.inv-stock-stepper-mobile .inv-stock-step-btn {
+  width: 32px;
+  height: 32px;
+  font-size: 16px;
+}
+
+/* === TAREAS: CATEGORÍA, ETIQUETAS DINÁMICAS, TIMESTAMPS & TOOLBAR === */
+.task-toolbar-row {
+  flex-wrap: wrap;
+}
+
+.task-toolbar-row select {
+  width: auto;
+  min-width: 175px;
+}
+
+.task-tag-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.task-tag-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.task-quick-tags-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.chip-xs {
+  padding: 3px 9px;
+  font-size: 11px;
+  min-height: 26px;
+}
+
+.task-tags-editor-list,
+.task-card-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+  align-items: center;
+}
+
+.task-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.task-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(168, 85, 247, 0.16);
+  color: #e9d5ff;
+  border: 1px solid rgba(168, 85, 247, 0.35);
+}
+
+.task-tag-remove-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  opacity: 0.8;
+}
+
+.task-tag-remove-btn:hover {
+  opacity: 1;
+  color: #fca5a5;
+}
+
+.task-timestamps-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 6px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+/* === PEDIDOS: MARCA / PROVEEDOR === */
+.order-brand-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+/* === FACTURAS: FILTROS Y VISTA PREVIA ÚNICA SIMPLIFICADA === */
+.invoices-filter-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.invoice-single-view {
+  background: rgba(10, 16, 32, 0.92);
+  color: #e2e8f0;
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  padding: 18px;
+  border-radius: 14px;
+}
+
+.inv-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.inv-detail-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.inv-detail-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.inv-detail-stat {
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.inv-detail-stat span {
+  font-size: 11px;
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.inv-detail-stat strong {
+  font-size: 16px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.inv-detail-body-box {
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.inv-detail-attachment-frame .invoice-preview-iframe {
+  height: 58vh;
+  min-height: 360px;
+}
+
+.inv-detail-attachment-frame .invoice-preview-img {
+  max-height: 58vh;
+}
+
+.inv-detail-attachment-frame .invoice-preview-table-wrap,
+.inv-detail-attachment-frame .invoice-preview-text {
+  max-height: 54vh;
+}
+
+/* === EXCEL MULTI-MÓDULO IMPORT / EXPORT === */
+.excel-io-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.excel-io-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.excel-io-card {
+  background: rgba(15, 23, 42, 0.68);
+  border: 1px solid rgba(59, 130, 246, 0.24);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.excel-io-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.excel-check-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #93c5fd;
+  cursor: pointer;
+}
+
+.excel-modules-checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.excel-mod-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  cursor: pointer;
+}
+
+.excel-mod-check.is-priority {
+  border-color: rgba(59, 130, 246, 0.42);
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.excel-auto-backup-opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.excel-import-preview,
+.excel-restore-bar {
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.excel-preview-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.excel-preview-mod-card {
+  background: rgba(30, 41, 59, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 9px;
+  padding: 9px;
+  font-size: 12px;
+}
+
+.excel-preview-errors {
+  max-height: 150px;
+  overflow-y: auto;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: #fecaca;
+}
+
+@media (max-width: 768px) {
+  .excel-io-grid,
+  .inv-detail-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
 
 
 

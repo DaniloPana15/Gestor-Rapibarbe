@@ -214,43 +214,56 @@
     <!-- TAB 2: TAREAS / PENDIENTES CON FOTOS (SIN HABIT TRACKER) -->
     <main id="tab-agenda" class="tab-content">
       <div class="two-col-form">
-        <!-- NUEVA TAREA MINIMALISTA -->
+        <!-- NUEVA TAREA MINIMALISTA (INDEPENDIENTE DE CLIENTES) -->
         <div class="glass-card panel-box">
           <div class="panel-head">
-            <h2>Nueva Tarea</h2>
+            <h2>📌 Nueva Tarea</h2>
           </div>
 
           <form id="task-form" onsubmit="saveScheduledTask(event)" class="styled-form">
             <div class="form-group">
               <label for="task-titulo">Título *</label>
-              <input type="text" id="task-titulo" placeholder="Ej: Llevar pedido / Avisar saldo / Grabar reel" required />
+              <input type="text" id="task-titulo" placeholder="Ej: Comprar reposición Wmark / Preparar pedidos / Grabar reel" required />
             </div>
 
             <div class="form-group">
-              <label for="task-desc">Descripción breve</label>
-              <textarea id="task-desc" rows="2" placeholder="Detalles opcionales..."></textarea>
+              <label for="task-desc">Descripción</label>
+              <textarea id="task-desc" rows="2" placeholder="Detalles, notas o pasos..."></textarea>
             </div>
 
             <div class="form-row">
               <div class="form-group">
-                <label for="task-fecha">Fecha</label>
+                <label for="task-fecha">Fecha objetivo</label>
                 <input type="date" id="task-fecha" required />
               </div>
               <div class="form-group">
-                <label for="task-tipo">Tipo</label>
-                <select id="task-tipo" onchange="autoFillTaskTitle()">
+                <label for="task-categoria">Categoría</label>
+                <select id="task-categoria">
                   <option value="GENERAL">📌 General</option>
-                  <option value="AVISO PAGO">💸 Aviso de pago</option>
-                  <option value="AVISO RUTA">🚚 Aviso ruta</option>
-                  <option value="GRABAR POLO">🎥 Grabar polo</option>
+                  <option value="COMPRAS">🛒 Compras / Proveedores</option>
+                  <option value="LOGISTICA">🚚 Logística / Ruta</option>
+                  <option value="STOCK">📦 Stock / Depósito</option>
+                  <option value="CONTENIDO">🎥 Contenido / Redes</option>
+                  <option value="ADMIN">🧾 Administración</option>
                 </select>
               </div>
             </div>
 
-            <div class="form-group autocomplete-wrap">
-              <label for="task-cliente">Cliente (opcional)</label>
-              <input type="text" id="task-cliente" autocomplete="off" placeholder="Barbería | Barbero" oninput="onGenericClientSearchInput('task-cliente', 'task-client-suggestions', { onChange: autoFillTaskTitle })" onkeydown="handleClientAutocompleteKeydown(event, 'task-cliente', 'task-client-suggestions', 'task')" />
-              <div id="task-client-suggestions" class="cli-suggest-list" style="display:none;"></div>
+            <div class="form-group">
+              <label for="task-tag-input">Etiquetas / Tipo</label>
+              <div class="task-tag-input-row">
+                <input type="text" id="task-tag-input" placeholder="Escribí una etiqueta y presioná Enter..." onkeydown="handleTaskTagKeydown(event, 'new')" />
+                <button type="button" class="btn-ghost" onclick="addTaskTagFromInput('new')">+ Agregar</button>
+              </div>
+              <div class="task-quick-tags-row">
+                <button type="button" class="chip chip-xs" onclick="addTaskTag('new', 'Urgente')">+ Urgente</button>
+                <button type="button" class="chip chip-xs" onclick="addTaskTag('new', 'Wmark')">+ Wmark</button>
+                <button type="button" class="chip chip-xs" onclick="addTaskTag('new', 'VGR')">+ VGR</button>
+                <button type="button" class="chip chip-xs" onclick="addTaskTag('new', 'Mosku')">+ Mosku</button>
+                <button type="button" class="chip chip-xs" onclick="addTaskTag('new', 'Envío')">+ Envío</button>
+                <button type="button" class="chip chip-xs" onclick="addTaskTag('new', 'Stock')">+ Stock</button>
+              </div>
+              <div id="task-tags-list" class="task-tags-editor-list"></div>
             </div>
 
             <div class="form-group">
@@ -277,8 +290,13 @@
             </div>
           </div>
 
-          <div class="search-bar-inline search-clear-row">
-            <input type="text" id="task-search" placeholder="🔍 Buscar tarea, cliente o descripción..." oninput="renderAgenda()" />
+          <div class="search-bar-inline search-clear-row task-toolbar-row">
+            <input type="text" id="task-search" placeholder="🔍 Buscar tarea, categoría, etiqueta o descripción..." oninput="renderAgenda()" />
+            <select id="task-sort" onchange="renderAgenda()" aria-label="Ordenar tareas">
+              <option value="RECIENTES">🕒 Más recientes primero</option>
+              <option value="MODIFICADAS">✏️ Últimas modificadas</option>
+              <option value="PROGRAMADA">📅 Por fecha objetivo</option>
+            </select>
             <button type="button" class="btn-clear-filter" onclick="resetTaskFilters()">✕ Limpiar</button>
           </div>
 
@@ -344,11 +362,29 @@
                   <option value="VENTA CONTADO">✅ Venta de Contado</option>
                   <option value="ABONO / PAGO">💵 Abono / Cobro</option>
                   <option value="PEDIDO">📦 Pedido</option>
+                  <option value="PAGO FACTURA">🧾 Abonar / Pagar Factura</option>
                 </select>
               </div>
             </div>
 
-            <div class="form-group autocomplete-wrap">
+            <div class="form-group" id="mov-order-marca-group" style="display:none;">
+              <label for="mov-order-marca">Marca / Proveedor del Pedido</label>
+              <select id="mov-order-marca">
+                <option value="AUTO">🔍 Detectar automáticamente</option>
+                <option value="WMARK">Wmark</option>
+                <option value="VGR">VGR</option>
+                <option value="MOSKU">Mosku</option>
+                <option value="OTRA">Otra marca / Proveedor</option>
+              </select>
+            </div>
+
+            <div class="form-group" id="mov-invoice-picker-group" style="display:none;">
+              <label for="mov-invoice-select">Factura a Crédito Pendiente *</label>
+              <select id="mov-invoice-select" onchange="onMovInvoiceSelectChange()"></select>
+              <div id="mov-invoice-info" class="field-hint-box" style="display:none; margin-top:6px;"></div>
+            </div>
+
+            <div class="form-group autocomplete-wrap" id="mov-client-wrap">
               <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
                 <label id="mov-cliente-label" style="margin-bottom:0;">Cliente</label>
                 <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
@@ -372,6 +408,7 @@
               </div>
               <div id="prod-pick-suggestions" class="cli-suggest-list" style="display:none;"></div>
               <div id="cart-items-list" class="cart-list"></div>
+              <div id="mov-stock-impact-preview" class="field-hint-box" style="display:none; margin-top:8px;"></div>
             </div>
 
             <div class="form-row">
@@ -453,7 +490,8 @@
                   <option value="VENTA CONTADO">Contado</option>
                   <option value="VENTA A CREDITO">Crédito</option>
                   <option value="PEDIDO">Pedidos</option>
-                  <option value="ABONO / PAGO">Abonos</option>
+                  <option value="ABONO / PAGO">Abonos de Clientes</option>
+                  <option value="PAGO FACTURA">Pagos a Facturas</option>
                 </select>
               </div>
             </div>
@@ -584,9 +622,16 @@
 
           <div class="orders-filter-bar">
             <div class="orders-search-wrap search-input-box">
-              <input type="text" id="order-search" placeholder="🔍 Buscar pedido, zona, barbería, barbero o producto..." oninput="renderOrders()" />
+              <input type="text" id="order-search" placeholder="🔍 Buscar pedido, marca, zona, barbería o producto..." oninput="renderOrders()" />
               <button type="button" class="search-clear-x" id="clear-x-order-search" onclick="clearSearchInput('order-search', renderOrders)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
             </div>
+            <select id="order-filter-marca" onchange="renderOrders()" aria-label="Filtrar pedidos por marca o proveedor">
+              <option value="TODAS">Marca: Todas</option>
+              <option value="WMARK">Wmark</option>
+              <option value="VGR">VGR</option>
+              <option value="MOSKU">Mosku</option>
+              <option value="OTRA">Otra</option>
+            </select>
             <select id="order-filter-zona" onchange="renderOrders()" aria-label="Filtrar pedidos por zona">
               <option value="TODAS">Zona: Todas</option>
             </select>
@@ -608,6 +653,7 @@
               <label for="order-group-by">Agrupar por:</label>
               <select id="order-group-by" onchange="setOrderGroupBy(this.value)" aria-label="Agrupar pedidos por">
                 <option value="ZONA">📍 Zona</option>
+                <option value="MARCA">🏷️ Marca / Proveedor</option>
                 <option value="BARBERIA">💈 Barbería</option>
                 <option value="BARBERO">✂️ Barbero</option>
               </select>
@@ -621,6 +667,7 @@
               <thead>
                 <tr>
                   <th>Fecha / Ruta</th>
+                  <th>Marca</th>
                   <th>Zona</th>
                   <th>Barbería / Barbero</th>
                   <th>Productos</th>
@@ -648,8 +695,18 @@
                 <div id="quick-order-client-suggestions" class="cli-suggest-list" style="display:none;"></div>
               </div>
               <div class="form-group">
+                <label for="quick-order-marca">Marca / Proveedor</label>
+                <select id="quick-order-marca">
+                  <option value="AUTO">🔍 Detectar automáticamente según producto</option>
+                  <option value="WMARK">Wmark</option>
+                  <option value="VGR">VGR</option>
+                  <option value="MOSKU">Mosku</option>
+                  <option value="OTRA">Otra</option>
+                </select>
+              </div>
+              <div class="form-group">
                 <label>Artículos</label>
-                <input type="text" id="quick-order-detail" placeholder="Ej: 2 capas y 1 cuchilla Magic Clip" required />
+                <input type="text" id="quick-order-detail" placeholder="Ej: 2 máquinas VGR V-001, 1 cuchilla Wmark" required />
               </div>
               <div class="form-row">
                 <div class="form-group">
@@ -1002,6 +1059,68 @@
           <div style="margin-top:16px;">
             <button type="button" class="btn-danger-outline btn-full" onclick="resetToExcelDefault()">Restaurar datos originales</button>
           </div>
+
+          <hr class="divider" />
+
+          <!-- EXPORTACIÓN E IMPORTACIÓN EXCEL MULTI-MÓDULO (.xlsx) -->
+          <div class="excel-io-section" id="excel-io-section">
+            <div class="excel-io-head">
+              <div>
+                <h3>📊 Exportar e Importar Excel (.xlsx)</h3>
+                <p class="muted" style="font-size:12px; margin-top:3px;">Elegí qué módulos exportar o importar. Al importar se empareja por ID inmutable sin borrar registros ni perder fotos/adjuntos.</p>
+              </div>
+            </div>
+
+            <div class="excel-io-grid">
+              <!-- EXPORTAR EXCEL -->
+              <div class="excel-io-card">
+                <div class="excel-io-card-head">
+                  <strong>⬇ Exportar a Excel (.xlsx)</strong>
+                  <label class="excel-check-all">
+                    <input type="checkbox" id="excel-exp-all" checked onchange="toggleAllExcelModules('export', this.checked)" />
+                    <span>Todos</span>
+                  </label>
+                </div>
+                <div class="excel-modules-checks" id="excel-export-checks">
+                  <label class="excel-mod-check"><input type="checkbox" name="excel-exp-mod" value="inv" checked onchange="syncExcelAllCheckbox('export')" /> <span>📦 Inventario</span></label>
+                  <label class="excel-mod-check"><input type="checkbox" name="excel-exp-mod" value="clients" checked onchange="syncExcelAllCheckbox('export')" /> <span>👥 Clientes</span></label>
+                  <label class="excel-mod-check"><input type="checkbox" name="excel-exp-mod" value="orders" checked onchange="syncExcelAllCheckbox('export')" /> <span>📋 Pedidos</span></label>
+                  <label class="excel-mod-check"><input type="checkbox" name="excel-exp-mod" value="tasks" checked onchange="syncExcelAllCheckbox('export')" /> <span>📌 Tareas</span></label>
+                  <label class="excel-mod-check"><input type="checkbox" name="excel-exp-mod" value="invoices" checked onchange="syncExcelAllCheckbox('export')" /> <span>🧾 Facturas</span></label>
+                </div>
+                <button type="button" class="btn-primary btn-full" onclick="exportSelectedModulesToExcel()">⬇ Exportar .xlsx Seleccionados</button>
+              </div>
+
+              <!-- IMPORTAR EXCEL -->
+              <div class="excel-io-card">
+                <div class="excel-io-card-head">
+                  <strong>⬆ Importar desde Excel (.xlsx)</strong>
+                  <label class="excel-check-all">
+                    <input type="checkbox" id="excel-imp-all" checked onchange="toggleAllExcelModules('import', this.checked)" />
+                    <span>Todos</span>
+                  </label>
+                </div>
+                <div class="excel-modules-checks" id="excel-import-checks">
+                  <label class="excel-mod-check is-priority"><input type="checkbox" name="excel-imp-mod" value="inv" checked onchange="syncExcelAllCheckbox('import'); refreshExcelImportPreview()" /> <span>📦 Inventario</span></label>
+                  <label class="excel-mod-check is-priority"><input type="checkbox" name="excel-imp-mod" value="clients" checked onchange="syncExcelAllCheckbox('import'); refreshExcelImportPreview()" /> <span>👥 Clientes</span></label>
+                  <label class="excel-mod-check"><input type="checkbox" name="excel-imp-mod" value="orders" checked onchange="syncExcelAllCheckbox('import'); refreshExcelImportPreview()" /> <span>📋 Pedidos</span></label>
+                  <label class="excel-mod-check"><input type="checkbox" name="excel-imp-mod" value="tasks" checked onchange="syncExcelAllCheckbox('import'); refreshExcelImportPreview()" /> <span>📌 Tareas</span></label>
+                  <label class="excel-mod-check"><input type="checkbox" name="excel-imp-mod" value="invoices" checked onchange="syncExcelAllCheckbox('import'); refreshExcelImportPreview()" /> <span>🧾 Facturas</span></label>
+                </div>
+                <label class="excel-auto-backup-opt">
+                  <input type="checkbox" id="excel-auto-download-backup" checked />
+                  <span>Descargar respaldo .json automático antes de aplicar</span>
+                </label>
+                <label class="btn-ghost file-btn btn-full">
+                  📂 Seleccionar archivo .xlsx para revisar
+                  <input type="file" id="excel-import-file" accept=".xlsx,.xls" onchange="handleExcelImportFileSelect(event)" hidden />
+                </label>
+              </div>
+            </div>
+
+            <div id="excel-import-preview" class="excel-import-preview" style="display:none;"></div>
+            <div id="excel-preimport-restore-bar" class="excel-restore-bar" style="display:none;"></div>
+          </div>
         </div>
       </div>
     </main>
@@ -1068,15 +1187,23 @@
 
         <!-- FILTROS Y BUSCADOR -->
         <div class="invoices-toolbar">
-          <div class="route-filters" id="invoice-brand-filters">
-            <button type="button" class="chip active" data-brand="TODAS" onclick="setInvoiceBrandFilter('TODAS', this)">Todas</button>
-            <button type="button" class="chip" data-brand="WMARK" onclick="setInvoiceBrandFilter('WMARK', this)">Wmark</button>
-            <button type="button" class="chip" data-brand="VGR" onclick="setInvoiceBrandFilter('VGR', this)">VGR</button>
-            <button type="button" class="chip" data-brand="MOSKU" onclick="setInvoiceBrandFilter('MOSKU', this)">Mosku</button>
-            <button type="button" class="chip" data-brand="OTRA" onclick="setInvoiceBrandFilter('OTRA', this)">Otra</button>
+          <div class="invoices-filter-rows">
+            <div class="route-filters" id="invoice-brand-filters">
+              <button type="button" class="chip active" data-brand="TODAS" onclick="setInvoiceBrandFilter('TODAS', this)">Todas las marcas</button>
+              <button type="button" class="chip" data-brand="WMARK" onclick="setInvoiceBrandFilter('WMARK', this)">Wmark</button>
+              <button type="button" class="chip" data-brand="VGR" onclick="setInvoiceBrandFilter('VGR', this)">VGR</button>
+              <button type="button" class="chip" data-brand="MOSKU" onclick="setInvoiceBrandFilter('MOSKU', this)">Mosku</button>
+              <button type="button" class="chip" data-brand="OTRA" onclick="setInvoiceBrandFilter('OTRA', this)">Otra</button>
+            </div>
+            <div class="route-filters" id="invoice-status-filters">
+              <button type="button" class="chip active" data-inv-status="TODAS" onclick="setInvoiceStatusFilter('TODAS', this)">Todas</button>
+              <button type="button" class="chip" data-inv-status="PAGADAS" onclick="setInvoiceStatusFilter('PAGADAS', this)">✅ Pagadas</button>
+              <button type="button" class="chip" data-inv-status="CREDITO_PENDIENTE" onclick="setInvoiceStatusFilter('CREDITO_PENDIENTE', this)">💳 Crédito (Saldo pendiente)</button>
+              <button type="button" class="chip" data-inv-status="CREDITO" onclick="setInvoiceStatusFilter('CREDITO', this)">💳 Todas Crédito</button>
+            </div>
           </div>
           <div class="invoices-search-wrap search-input-box">
-            <input type="text" id="invoice-search" placeholder="🔍 Buscar N°, cliente, detalle o empresa..." oninput="renderInvoices()" />
+            <input type="text" id="invoice-search" placeholder="🔍 Buscar N°, proveedor, detalle o marca..." oninput="renderInvoices()" />
             <button type="button" class="search-clear-x" id="clear-x-invoice-search" onclick="clearSearchInput('invoice-search', renderInvoices)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
           </div>
         </div>
@@ -1160,17 +1287,30 @@
               <option value="VENTA CONTADO">✅ VENTA DE CONTADO (Cliente opcional)</option>
               <option value="ABONO / PAGO">💵 ABONO / PAGO (Resta deuda)</option>
               <option value="PEDIDO">📦 PEDIDO</option>
+              <option value="PAGO FACTURA">🧾 PAGO / ABONO A FACTURA</option>
             </select>
           </div>
         </div>
 
-        <div class="form-group" id="edit-op-order-status-group" style="display:none;">
-          <label>Estado del Pedido</label>
-          <select id="edit-op-order-estado">
-            <option value="PENDIENTE">⏳ PENDIENTE</option>
-            <option value="PREPARADO">📦 COMPRADO / PREPARADO</option>
-            <option value="ENTREGADO">✅ ENTREGADO</option>
-          </select>
+        <div class="form-row" id="edit-op-order-status-group" style="display:none;">
+          <div class="form-group">
+            <label>Estado del Pedido</label>
+            <select id="edit-op-order-estado">
+              <option value="PENDIENTE">⏳ PENDIENTE</option>
+              <option value="PREPARADO">📦 COMPRADO / PREPARADO</option>
+              <option value="ENTREGADO">✅ ENTREGADO</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Marca / Proveedor</label>
+            <select id="edit-op-order-marca">
+              <option value="AUTO">🔍 Auto / Detectar</option>
+              <option value="WMARK">Wmark</option>
+              <option value="VGR">VGR</option>
+              <option value="MOSKU">Mosku</option>
+              <option value="OTRA">Otra</option>
+            </select>
+          </div>
         </div>
 
         <div class="form-group autocomplete-wrap">
@@ -1298,24 +1438,38 @@
     </div>
   </div>
 
-  <!-- MODAL 2B: EDITAR DEUDA BASE / SALDO DE CLIENTE -->
+  <!-- MODAL 2B: EDITAR / AJUSTAR DEUDA DE CLIENTE (CON TOPE Y REFLEJO EN OPERACIONES) -->
   <div id="deuda-base-modal" class="modal-overlay" style="display:none;">
     <div class="modal-card glass-card">
       <div class="panel-head">
-        <h3>💳 Editar Deuda Base / Saldo</h3>
+        <h3>💳 Ajustar Deuda / Saldo del Cliente</h3>
         <button class="btn-icon" onclick="closeModal('deuda-base-modal')">✕</button>
       </div>
       <form id="deuda-base-form" onsubmit="saveDeudaBaseModal(event)" class="styled-form">
         <div class="form-group">
           <label for="db-client-select">Cliente *</label>
           <select id="db-client-select" onchange="onDeudaBaseClientChange()" required></select>
+          <div id="db-client-tier-badge" class="field-hint-box" style="display:none; margin-top:6px;"></div>
         </div>
         <div class="form-group">
-          <label for="db-client-monto">Deuda / Saldo Actual ($ ARS) *</label>
+          <label>Acción</label>
+          <div class="inv-seg-control" id="db-mode-switch" role="group" aria-label="Tipo de ajuste de deuda">
+            <button type="button" class="inv-seg-btn active" data-db-mode="SET" onclick="setDeudaBaseMode('SET')">Fijar saldo exacto</button>
+            <button type="button" class="inv-seg-btn" data-db-mode="ADD" onclick="setDeudaBaseMode('ADD')">+ Sumar deuda</button>
+            <button type="button" class="inv-seg-btn" data-db-mode="SUB" onclick="setDeudaBaseMode('SUB')">− Descontar</button>
+          </div>
+          <input type="hidden" id="db-mode" value="SET" />
+        </div>
+        <div class="form-group">
+          <label for="db-client-monto" id="db-client-monto-label">Nuevo Saldo Total ($ ARS) *</label>
           <input type="number" id="db-client-monto" min="0" step="any" oninput="updateDeudaBaseModalPreview()" required />
           <div id="db-client-prev-info" class="field-hint-box" style="display:none;"></div>
         </div>
-        <button type="submit" class="btn-primary btn-full">Guardar Deuda Base</button>
+        <div class="form-group">
+          <label for="db-client-motivo">Motivo / Nota para Operaciones <span class="muted">(opcional)</span></label>
+          <input type="text" id="db-client-motivo" placeholder="Ej: Saldo inicial, corrección o recargo" />
+        </div>
+        <button type="submit" id="db-save-btn" class="btn-primary btn-full">Guardar Ajuste y Reflejar en Operaciones</button>
       </form>
     </div>
   </div>
@@ -1470,7 +1624,7 @@
     </div>
   </div>
 
-  <!-- MODAL 4: EDITAR TAREA CON DESCRIPCIÓN Y FOTOS -->
+  <!-- MODAL 4: EDITAR TAREA CON CATEGORÍA, ETIQUETAS Y FOTOS -->
   <div id="task-modal" class="modal-overlay" style="display:none;">
     <div class="modal-card glass-card">
       <div class="panel-head">
@@ -1484,29 +1638,43 @@
           <input type="text" id="edit-task-titulo" required />
         </div>
         <div class="form-group">
-          <label>Descripción breve</label>
+          <label>Descripción</label>
           <textarea id="edit-task-desc" rows="2"></textarea>
         </div>
         <div class="form-row">
           <div class="form-group">
-            <label>Fecha *</label>
+            <label>Fecha objetivo *</label>
             <input type="date" id="edit-task-fecha" required />
           </div>
           <div class="form-group">
-            <label>Tipo</label>
-            <select id="edit-task-tipo">
+            <label>Categoría</label>
+            <select id="edit-task-categoria">
               <option value="GENERAL">📌 General</option>
-              <option value="AVISO PAGO">💸 Aviso de pago</option>
-              <option value="AVISO RUTA">🚚 Aviso ruta</option>
-              <option value="GRABAR POLO">🎥 Grabar polo</option>
+              <option value="COMPRAS">🛒 Compras / Proveedores</option>
+              <option value="LOGISTICA">🚚 Logística / Ruta</option>
+              <option value="STOCK">📦 Stock / Depósito</option>
+              <option value="CONTENIDO">🎥 Contenido / Redes</option>
+              <option value="ADMIN">🧾 Administración</option>
             </select>
           </div>
         </div>
-        <div class="form-group autocomplete-wrap">
-          <label>Cliente vinculado</label>
-          <input type="text" id="edit-task-cliente" autocomplete="off" placeholder="Barbería | Barbero" oninput="onGenericClientSearchInput('edit-task-cliente', 'edit-task-client-suggestions')" onkeydown="handleClientAutocompleteKeydown(event, 'edit-task-cliente', 'edit-task-client-suggestions', 'edit-task')" />
-          <div id="edit-task-client-suggestions" class="cli-suggest-list" style="display:none;"></div>
+        <div class="form-group">
+          <label for="edit-task-tag-input">Etiquetas / Tipo</label>
+          <div class="task-tag-input-row">
+            <input type="text" id="edit-task-tag-input" placeholder="Agregar etiqueta..." onkeydown="handleTaskTagKeydown(event, 'edit')" />
+            <button type="button" class="btn-ghost" onclick="addTaskTagFromInput('edit')">+ Agregar</button>
+          </div>
+          <div class="task-quick-tags-row">
+            <button type="button" class="chip chip-xs" onclick="addTaskTag('edit', 'Urgente')">+ Urgente</button>
+            <button type="button" class="chip chip-xs" onclick="addTaskTag('edit', 'Wmark')">+ Wmark</button>
+            <button type="button" class="chip chip-xs" onclick="addTaskTag('edit', 'VGR')">+ VGR</button>
+            <button type="button" class="chip chip-xs" onclick="addTaskTag('edit', 'Mosku')">+ Mosku</button>
+            <button type="button" class="chip chip-xs" onclick="addTaskTag('edit', 'Envío')">+ Envío</button>
+            <button type="button" class="chip chip-xs" onclick="addTaskTag('edit', 'Stock')">+ Stock</button>
+          </div>
+          <div id="edit-task-tags-list" class="task-tags-editor-list"></div>
         </div>
+        <div id="edit-task-timestamps-info" class="muted" style="font-size:11.5px;"></div>
         <div class="form-group">
           <label>Imágenes adjuntas</label>
           <label class="task-upload-btn">
@@ -1595,25 +1763,31 @@
 
           <div class="form-row">
             <div class="form-group autocomplete-wrap">
-              <label for="invoice-cliente">Cliente / Proveedor</label>
-              <input type="text" id="invoice-cliente" autocomplete="off" placeholder="Ej: Distribuidora Wmark o Barbería..." oninput="onGenericClientSearchInput('invoice-cliente', 'invoice-client-suggestions')" onkeydown="handleClientAutocompleteKeydown(event, 'invoice-cliente', 'invoice-client-suggestions', 'invoice')" />
+              <label for="invoice-cliente">Proveedor / Destinatario</label>
+              <input type="text" id="invoice-cliente" autocomplete="off" placeholder="Ej: Distribuidora Wmark, VGR, Mosku..." oninput="onGenericClientSearchInput('invoice-cliente', 'invoice-client-suggestions')" onkeydown="handleClientAutocompleteKeydown(event, 'invoice-cliente', 'invoice-client-suggestions', 'invoice')" />
               <div id="invoice-client-suggestions" class="cli-suggest-list" style="display:none;"></div>
             </div>
             <div class="form-group">
-              <label for="invoice-estado">Estado</label>
-              <select id="invoice-estado">
-                <option value="PAGADA">✅ Pagada</option>
-                <option value="PENDIENTE">⏳ Pendiente</option>
+              <label for="invoice-condicion">Condición / Estado *</label>
+              <select id="invoice-condicion" onchange="onInvoiceCondicionChange()">
+                <option value="CONTADO">✅ Pagada (Contado)</option>
+                <option value="CREDITO">💳 Compra a Crédito (Pendiente)</option>
               </select>
+              <input type="hidden" id="invoice-estado" value="PAGADA" />
             </div>
           </div>
 
           <div class="form-row">
             <div class="form-group">
               <label for="invoice-monto">Monto Total ($ ARS) *</label>
-              <input type="number" id="invoice-monto" min="0" step="any" placeholder="0" required />
+              <input type="number" id="invoice-monto" min="0" step="any" placeholder="0" oninput="onInvoiceCondicionChange()" required />
             </div>
-            <div class="form-group">
+            <div class="form-group" id="invoice-pagado-group" style="display:none;">
+              <label for="invoice-pagado">Monto ya abonado ($ ARS)</label>
+              <input type="number" id="invoice-pagado" min="0" step="any" value="0" oninput="onInvoiceCondicionChange()" />
+              <div id="invoice-saldo-hint" class="muted" style="font-size:11.5px; margin-top:4px;"></div>
+            </div>
+            <div class="form-group" id="invoice-detalle-group">
               <label for="invoice-detalle">Detalle breve</label>
               <input type="text" id="invoice-detalle" placeholder="Ej: 4x Máquina NG-108, repuestos..." />
             </div>
@@ -1630,19 +1804,19 @@
     </div>
   </div>
 
-  <!-- MODAL 7: VISTA PREVIA / EXPORTAR / IMPRIMIR FACTURA -->
+  <!-- MODAL 7: VISTA SIMPLIFICADA DE FACTURA GUARDADA + ADJUNTO -->
   <div id="invoice-print-modal" class="modal-overlay" style="display:none;">
     <div class="modal-card glass-card modal-wide invoice-print-modal-card">
       <div class="panel-head invoice-print-controls-head">
-        <h3>🖨️ Comprobante de Factura</h3>
+        <h3>🧾 Detalle de Factura Guardada</h3>
         <button type="button" class="btn-icon" onclick="closeModal('invoice-print-modal')">✕</button>
       </div>
 
-      <div id="invoice-print-sheet" class="invoice-print-sheet"></div>
+      <div id="invoice-print-sheet" class="invoice-print-sheet invoice-single-view"></div>
 
       <div class="invoice-print-actions">
-        <button type="button" class="btn-primary" onclick="printInvoiceSheet()">🖨️ Imprimir / Guardar PDF</button>
-        <button type="button" class="btn-ghost" onclick="downloadCurrentInvoiceHtml()">⬇ Descargar HTML</button>
+        <button type="button" id="invoice-detail-pay-btn" class="btn-primary" style="display:none;" onclick="payCurrentDetailInvoiceInOperations()">💵 Abonar en Operaciones</button>
+        <button type="button" id="invoice-detail-download-btn" class="btn-ghost" style="display:none;" onclick="downloadCurrentDetailInvoiceAttachment()">⬇ Descargar Adjunto</button>
         <button type="button" class="btn-ghost" onclick="closeModal('invoice-print-modal')">Cerrar</button>
       </div>
     </div>
