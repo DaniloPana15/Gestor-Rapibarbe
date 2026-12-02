@@ -25,8 +25,23 @@ const RAPIBARBE_MEDIA_DB = 'rapibarbe_media_db';
 const RAPIBARBE_MEDIA_DB_VERSION = 1;
 const MEDIA_STORE_PHOTOS = 'product_photos';
 const MEDIA_STORE_INVOICES = 'invoice_files';
+const TASK_IDB_PREFIX = 'TSK::';
+const RAPIBARBE_DEVICE_ID_KEY = 'rapibarbe_device_id_v1';
+const RAPIBARBE_DIRTY_KEY = 'rapibarbe_pending_sync_v1';
+const RAPIBARBE_CLOUD_REV_KEY = 'rapibarbe_cloud_rev_v1';
+const RAPIBARBE_DIRTY_MEDIA_KEY = 'rapibarbe_dirty_media_v1';
+const RAPIBARBE_MEDIA_REVS_KEY = 'rapibarbe_synced_media_revs_v1';
+const CLOUD_SHARD_TARGET_BYTES = 72000;
+const CLOUD_MAIN_SAFE_BYTES = 88000;
+const CLOUD_CHUNK_SIZE_CHARS = 50000;
+const CLOUD_MAX_ATTACHMENT_CHARS = 360000;
+
 const invPhotoCache = new Map();
+const taskPhotoCache = new Map();
 const invoiceFileCache = new Map();
+const cloudShardCache = new Map();
+const dirtyMediaMap = new Map();
+let syncedMediaRevs = {};
 let mediaDbPromise = null;
 let pendingQuickPhotoCodigo = '';
 let currentProductModalThumb = '';
@@ -90,6 +105,9 @@ let pendingExcelImportPlan = null;
 let pendingExcelImportFileName = '';
 let isSyncingNow = false;
 let cloudAutoSaveTimer = null;
+let cloudRetryTimer = null;
+let cloudRetryDelayMs = 6000;
+let lastFocusSyncAt = 0;
 let hasPendingCloudSave = false;
 let cloudConnectionState = 'disconnected';
 let lastSyncAt = '';
@@ -271,10 +289,38 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   setInterval(() => {
-    if (config.cloudKey && config.cloudBin && document.visibilityState === 'visible' && !isSyncingNow && !hasPendingCloudSave) {
-      syncFromCloud(true);
+    if (config.cloudKey && config.cloudBin && document.visibilityState === 'visible' && !isSyncingNow) {
+      smartCloudSyncTick(false);
     }
-  }, 30000);
+  }, 12000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (!config.cloudKey || !config.cloudBin) return;
+    if (document.visibilityState === 'hidden') {
+      flushPendingOnPageExit();
+    } else if (document.visibilityState === 'visible') {
+      smartCloudSyncTick(true);
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    if (config.cloudKey && config.cloudBin) {
+      smartCloudSyncTick(true);
+    }
+  });
+
+  window.addEventListener('online', () => {
+    cloudRetryDelayMs = 6000;
+    if (config.cloudKey && config.cloudBin) {
+      smartCloudSyncTick(true);
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    if (config.cloudKey && config.cloudBin) {
+      flushPendingOnPageExit();
+    }
+  });
 });
 
 window.addEventListener('resize', () => {
@@ -290,6 +336,9 @@ function loadConfig() {
     try { config = { ...config, ...JSON.parse(saved) }; } catch (e) {}
   }
   lastSyncAt = localStorage.getItem(LAST_SYNC_KEY) || '';
+  hasPendingCloudSave = localStorage.getItem(RAPIBARBE_DIRTY_KEY) === '1';
+  loadDirtyMediaState();
+  loadSyncedMediaRevs();
   cloudConnectionState = (config.cloudKey && config.cloudBin) ? 'connected' : 'disconnected';
 
   document.getElementById('cloud-key').value = config.cloudKey || '';
@@ -493,6 +542,7 @@ function ensureDbArrays() {
   else {
     db.invoices.forEach(inv => normalizeInvoiceRecord(inv));
   }
+  ensureDbMeta(db);
 }
 
 /* --- ALMACENAMIENTO DEDICADO DE MEDIOS EN INDEXEDDB --- */
@@ -584,8 +634,145 @@ async function idbGetAll(storeName) {
   });
 }
 
+function getDeviceId() {
+  let id = localStorage.getItem(RAPIBARBE_DEVICE_ID_KEY);
+  if (!id) {
+    id = 'DEV-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    try { localStorage.setItem(RAPIBARBE_DEVICE_ID_KEY, id); } catch (e) {}
+  }
+  return id;
+}
+
+function getPendingCloudSyncFlag() {
+  return hasPendingCloudSave || localStorage.getItem(RAPIBARBE_DIRTY_KEY) === '1';
+}
+
+function setPendingCloudSyncFlag(isDirty) {
+  hasPendingCloudSave = Boolean(isDirty);
+  try {
+    if (hasPendingCloudSave) localStorage.setItem(RAPIBARBE_DIRTY_KEY, '1');
+    else localStorage.removeItem(RAPIBARBE_DIRTY_KEY);
+  } catch (e) {}
+}
+
+function getLastConfirmedCloudRev() {
+  const n = Number(localStorage.getItem(RAPIBARBE_CLOUD_REV_KEY) || 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function setLastConfirmedCloudRev(rev) {
+  const n = Number(rev) || 0;
+  if (n > 0) {
+    try { localStorage.setItem(RAPIBARBE_CLOUD_REV_KEY, String(n)); } catch (e) {}
+  }
+}
+
+function loadDirtyMediaState() {
+  dirtyMediaMap.clear();
+  try {
+    const raw = localStorage.getItem(RAPIBARBE_DIRTY_MEDIA_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      parsed.forEach(k => { if (typeof k === 'string' && k) dirtyMediaMap.set(k, 'UPSERT'); });
+    } else if (parsed && typeof parsed === 'object') {
+      Object.entries(parsed).forEach(([k, op]) => {
+        if (k) dirtyMediaMap.set(k, op === 'DELETE' ? 'DELETE' : 'UPSERT');
+      });
+    }
+  } catch (e) {}
+}
+
+function saveDirtyMediaState() {
+  try {
+    const obj = {};
+    dirtyMediaMap.forEach((op, key) => { obj[key] = op; });
+    if (Object.keys(obj).length) {
+      localStorage.setItem(RAPIBARBE_DIRTY_MEDIA_KEY, JSON.stringify(obj));
+    } else {
+      localStorage.removeItem(RAPIBARBE_DIRTY_MEDIA_KEY);
+    }
+  } catch (e) {}
+}
+
+function loadSyncedMediaRevs() {
+  syncedMediaRevs = {};
+  try {
+    const raw = localStorage.getItem(RAPIBARBE_MEDIA_REVS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') syncedMediaRevs = parsed;
+    }
+  } catch (e) {}
+}
+
+function saveSyncedMediaRevs() {
+  try {
+    localStorage.setItem(RAPIBARBE_MEDIA_REVS_KEY, JSON.stringify(syncedMediaRevs || {}));
+  } catch (e) {}
+}
+
+function enqueueMediaSync(mediaKey, deleted = false) {
+  const cleanKey = String(mediaKey || '').trim();
+  if (!cleanKey) return;
+  dirtyMediaMap.set(cleanKey, deleted ? 'DELETE' : 'UPSERT');
+  saveDirtyMediaState();
+}
+
+function ensureDbMeta(targetDb = db) {
+  if (!targetDb || typeof targetDb !== 'object') return;
+  if (!targetDb._sync || typeof targetDb._sync !== 'object') {
+    targetDb._sync = { rev: 0, deviceId: getDeviceId(), updatedAt: '' };
+  } else {
+    targetDb._sync.rev = Number(targetDb._sync.rev) || 0;
+  }
+  if (!targetDb._media || typeof targetDb._media !== 'object') {
+    targetDb._media = { version: 1, shards: [], items: {} };
+  } else {
+    targetDb._media.version = 1;
+    if (!Array.isArray(targetDb._media.shards)) targetDb._media.shards = [];
+    if (!targetDb._media.items || typeof targetDb._media.items !== 'object') targetDb._media.items = {};
+  }
+}
+
+function stampLocalRevision() {
+  ensureDbMeta(db);
+  const nextRev = Math.max(Date.now(), (Number(db._sync.rev) || 0) + 1);
+  db._sync = {
+    rev: nextRev,
+    deviceId: getDeviceId(),
+    updatedAt: new Date().toISOString()
+  };
+  return nextRev;
+}
+
+function getTaskImagesList(taskOrId) {
+  if (!taskOrId) return [];
+  if (typeof taskOrId === 'string') {
+    return taskPhotoCache.get(taskOrId) || [];
+  }
+  const id = String(taskOrId.id || '').trim();
+  const cached = id ? taskPhotoCache.get(id) : null;
+  if (Array.isArray(cached) && cached.length) return cached;
+  return Array.isArray(taskOrId.images) ? taskOrId.images : [];
+}
+
+function getTaskImageCount(task) {
+  if (!task) return 0;
+  const cached = task.id ? taskPhotoCache.get(task.id) : null;
+  if (Array.isArray(cached)) return cached.length;
+  if (Array.isArray(task.images)) return task.images.length;
+  return Math.max(0, Number(task.imageCount) || 0);
+}
+
+function hasCloudMediaEntry(mediaKey) {
+  const entry = db?._media?.items?.[mediaKey];
+  return Boolean(entry && !entry.d && (entry.b || (Array.isArray(entry.c) && entry.c.length)));
+}
+
 function stripHeavyMediaFromDb(targetDb = db) {
   if (!targetDb || typeof targetDb !== 'object') return;
+  ensureDbMeta(targetDb);
   if (Array.isArray(targetDb.inv)) {
     targetDb.inv.forEach(item => {
       if (!item || typeof item !== 'object') return;
@@ -618,6 +805,31 @@ function stripHeavyMediaFromDb(targetDb = db) {
       }
     });
   }
+  if (Array.isArray(targetDb.tasks)) {
+    targetDb.tasks.forEach(t => {
+      if (!t || typeof t !== 'object') return;
+      const tid = String(t.id || '').trim();
+      if (Array.isArray(t.images) && t.images.length > 0) {
+        if (tid && !taskPhotoCache.has(tid)) {
+          taskPhotoCache.set(tid, [...t.images]);
+        }
+        t.hasImages = true;
+        t.imageCount = t.images.length;
+        if (targetDb !== db || (tid && taskPhotoCache.has(tid))) {
+          delete t.images;
+        }
+      } else if (tid && taskPhotoCache.has(tid)) {
+        const list = taskPhotoCache.get(tid) || [];
+        if (list.length > 0) {
+          t.hasImages = true;
+          t.imageCount = list.length;
+        }
+        delete t.images;
+      } else if (Array.isArray(t.images)) {
+        delete t.images;
+      }
+    });
+  }
   if (Array.isArray(targetDb.invoices)) {
     targetDb.invoices.forEach(inv => {
       if (!inv || typeof inv !== 'object') return;
@@ -629,17 +841,40 @@ function stripHeavyMediaFromDb(targetDb = db) {
 }
 
 function buildCloudSafePayload(sourceDb = db) {
+  ensureDbMeta(sourceDb);
   const clone = {
     ...sourceDb,
     inv: Array.isArray(sourceDb.inv) ? sourceDb.inv.map(p => {
       const copy = { ...p };
       delete copy.foto;
       return copy;
-    }) : []
+    }) : [],
+    tasks: Array.isArray(sourceDb.tasks) ? sourceDb.tasks.map(t => {
+      const copy = { ...t };
+      if (Array.isArray(copy.images) && copy.images.length > 0) {
+        copy.hasImages = true;
+        copy.imageCount = copy.images.length;
+      }
+      delete copy.images;
+      return copy;
+    }) : [],
+    invoices: Array.isArray(sourceDb.invoices) ? sourceDb.invoices.map(inv => {
+      const copy = { ...inv };
+      delete copy.fileDataUrl;
+      delete copy.previewTableHtml;
+      delete copy.previewText;
+      return copy;
+    }) : [],
+    _sync: sourceDb._sync ? { ...sourceDb._sync } : { rev: 0, deviceId: getDeviceId(), updatedAt: '' },
+    _media: sourceDb._media ? {
+      version: 1,
+      shards: Array.isArray(sourceDb._media.shards) ? sourceDb._media.shards.map(s => ({ ...s })) : [],
+      items: sourceDb._media.items ? { ...sourceDb._media.items } : {}
+    } : { version: 1, shards: [], items: {} }
   };
   stripHeavyMediaFromDb(clone);
   try {
-    if (JSON.stringify(clone).length > 88000 && Array.isArray(clone.inv)) {
+    if (JSON.stringify(clone).length > CLOUD_MAIN_SAFE_BYTES && Array.isArray(clone.inv)) {
       clone.inv = clone.inv.map(p => {
         const slim = { ...p };
         if (slim.thumb) {
@@ -654,46 +889,89 @@ function buildCloudSafePayload(sourceDb = db) {
 }
 
 async function migrateLegacyInvPhotosToIdb() {
-  if (!Array.isArray(db.inv)) return;
   let changed = false;
-  for (const item of db.inv) {
-    if (!item || typeof item !== 'object') continue;
-    const code = String(item.codigo || '').trim().toUpperCase();
-    if (!code) continue;
-    const cached = invPhotoCache.get(code);
-    const legacySrc = (item.foto && typeof item.foto === 'string')
-      ? item.foto
-      : (cached && !cached.thumbDataUrl && cached.fullDataUrl ? cached.fullDataUrl : '');
+  if (Array.isArray(db.inv)) {
+    for (const item of db.inv) {
+      if (!item || typeof item !== 'object') continue;
+      const code = String(item.codigo || '').trim().toUpperCase();
+      if (!code) continue;
+      const cached = invPhotoCache.get(code);
+      const legacySrc = (item.foto && typeof item.foto === 'string')
+        ? item.foto
+        : (cached && !cached.thumbDataUrl && cached.fullDataUrl ? cached.fullDataUrl : '');
 
-    if (legacySrc) {
-      try {
-        const variants = await processProductPhotoVariants(legacySrc);
-        const rec = {
-          codigo: code,
-          fullDataUrl: variants.fullDataUrl,
-          thumbDataUrl: variants.thumbDataUrl,
-          updatedAt: Date.now()
-        };
-        invPhotoCache.set(code, rec);
-        await idbPut(MEDIA_STORE_PHOTOS, rec);
-        item.hasPhoto = true;
-        item.thumb = variants.thumbDataUrl;
-        delete item.foto;
-        changed = true;
-      } catch (e) {
-        if (item.foto) {
+      if (legacySrc) {
+        try {
+          const variants = await processProductPhotoVariants(legacySrc);
+          const rec = {
+            codigo: code,
+            fullDataUrl: variants.fullDataUrl,
+            thumbDataUrl: variants.thumbDataUrl,
+            updatedAt: Date.now()
+          };
+          invPhotoCache.set(code, rec);
+          await idbPut(MEDIA_STORE_PHOTOS, rec);
           item.hasPhoto = true;
+          item.thumb = variants.thumbDataUrl;
           delete item.foto;
+          enqueueMediaSync('INV::' + code, false);
           changed = true;
+        } catch (e) {
+          if (item.foto) {
+            item.hasPhoto = true;
+            delete item.foto;
+            changed = true;
+          }
         }
       }
     }
   }
+
+  if (Array.isArray(db.tasks)) {
+    for (const t of db.tasks) {
+      if (!t || typeof t !== 'object' || !t.id) continue;
+      if (Array.isArray(t.images) && t.images.length > 0) {
+        const compressedImgs = [];
+        for (const rawImg of t.images) {
+          if (typeof rawImg === 'string' && rawImg) {
+            try {
+              const c = rawImg.length > 42000
+                ? await compressImageToTargetBytes(rawImg, 720, 0.70, 42000)
+                : rawImg;
+              compressedImgs.push(c);
+            } catch (e) {
+              compressedImgs.push(rawImg);
+            }
+          }
+        }
+        if (compressedImgs.length > 0) {
+          const rec = {
+            codigo: TASK_IDB_PREFIX + t.id,
+            taskId: t.id,
+            images: compressedImgs,
+            updatedAt: Number(t.updatedAt) || Date.now()
+          };
+          taskPhotoCache.set(t.id, compressedImgs);
+          await idbPut(MEDIA_STORE_PHOTOS, rec);
+          t.hasImages = true;
+          t.imageCount = compressedImgs.length;
+          enqueueMediaSync(TASK_IDB_PREFIX + t.id, false);
+        }
+        delete t.images;
+        changed = true;
+      }
+    }
+  }
+
   if (changed) {
     stripHeavyMediaFromDb(db);
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
     if (typeof renderInventory === 'function') renderInventory();
+    if (typeof renderAgenda === 'function') renderAgenda();
+    if (typeof renderDashboard === 'function') renderDashboard();
   }
+
+  await autoEnqueueUnsyncedLocalMedia();
 }
 
 async function hydrateMediaFromIdb() {
@@ -703,9 +981,33 @@ async function hydrateMediaFromIdb() {
   ]);
 
   let invUpdated = false;
+  let taskUpdated = false;
+
   photos.forEach(rec => {
     if (!rec || !rec.codigo) return;
-    const code = String(rec.codigo).trim().toUpperCase();
+    const rawKey = String(rec.codigo).trim();
+    if (rawKey.startsWith(TASK_IDB_PREFIX)) {
+      const taskId = rec.taskId || rawKey.slice(TASK_IDB_PREFIX.length);
+      const imgs = Array.isArray(rec.images) ? rec.images : [];
+      if (taskId) {
+        taskPhotoCache.set(taskId, imgs);
+        const t = (db.tasks || []).find(x => x.id === taskId);
+        if (t && imgs.length > 0) {
+          if (!t.hasImages || t.imageCount !== imgs.length) {
+            t.hasImages = true;
+            t.imageCount = imgs.length;
+            taskUpdated = true;
+          }
+          if (t.images) {
+            delete t.images;
+            taskUpdated = true;
+          }
+        }
+      }
+      return;
+    }
+
+    const code = rawKey.toUpperCase();
     invPhotoCache.set(code, rec);
     const item = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === code);
     if (item) {
@@ -729,14 +1031,616 @@ async function hydrateMediaFromIdb() {
       inv.fileName = inv.fileName || rec.fileName;
       inv.fileType = inv.fileType || rec.fileType;
       inv.fileSize = inv.fileSize || rec.fileSize;
+      invUpdated = true;
     }
   });
 
-  if (invUpdated) {
+  if (invUpdated || taskUpdated) {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
   }
   if (document.getElementById('inv-body')) renderInventory();
+  if (document.getElementById('scheduled-tasks-list')) renderAgenda();
+  if (document.getElementById('dash-today-tasks')) renderDashboard();
   if (document.getElementById('invoices-body')) renderInvoices();
+}
+
+async function autoEnqueueUnsyncedLocalMedia() {
+  ensureDbMeta(db);
+  const mediaItems = db._media.items || {};
+  let enqueued = 0;
+
+  if (Array.isArray(db.inv)) {
+    for (const item of db.inv) {
+      if (!item || !item.codigo) continue;
+      const code = String(item.codigo).trim().toUpperCase();
+      const rec = invPhotoCache.get(code) || (item.hasPhoto ? await idbGet(MEDIA_STORE_PHOTOS, code) : null);
+      if (rec && (rec.fullDataUrl || rec.thumbDataUrl)) {
+        invPhotoCache.set(code, rec);
+        const key = 'INV::' + code;
+        const meta = mediaItems[key];
+        const localTs = Number(rec.updatedAt) || 0;
+        const syncedRev = Number(syncedMediaRevs[key]) || 0;
+        const alreadyInCloud = Boolean(meta && !meta.d && (meta.b || (Array.isArray(meta.c) && meta.c.length)));
+        const deletedMoreRecentlyInCloud = Boolean(meta && meta.d && Number(meta.r || 0) >= localTs && localTs > 0);
+        if (!deletedMoreRecentlyInCloud && (!alreadyInCloud || (localTs > syncedRev && localTs > Number(meta?.r || 0)))) {
+          if (!dirtyMediaMap.has(key)) {
+            enqueueMediaSync(key, false);
+            enqueued++;
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(db.tasks)) {
+    for (const t of db.tasks) {
+      if (!t || !t.id) continue;
+      const rec = taskPhotoCache.has(t.id)
+        ? { images: taskPhotoCache.get(t.id), updatedAt: Number(t.updatedAt) || Date.now() }
+        : (t.hasImages ? await idbGet(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + t.id) : null);
+      const imgs = rec && Array.isArray(rec.images) ? rec.images : [];
+      if (imgs.length > 0) {
+        taskPhotoCache.set(t.id, imgs);
+        const key = TASK_IDB_PREFIX + t.id;
+        const meta = mediaItems[key];
+        const localTs = Number(rec.updatedAt) || Number(t.updatedAt) || 0;
+        const syncedRev = Number(syncedMediaRevs[key]) || 0;
+        const alreadyInCloud = Boolean(meta && !meta.d && (meta.b || (Array.isArray(meta.c) && meta.c.length)));
+        const deletedMoreRecentlyInCloud = Boolean(meta && meta.d && Number(meta.r || 0) >= localTs && localTs > 0);
+        if (!deletedMoreRecentlyInCloud && (!alreadyInCloud || (localTs > syncedRev && localTs > Number(meta?.r || 0)))) {
+          if (!dirtyMediaMap.has(key)) {
+            enqueueMediaSync(key, false);
+            enqueued++;
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(db.invoices)) {
+    for (const inv of db.invoices) {
+      if (!inv || !inv.id) continue;
+      const rec = invoiceFileCache.get(inv.id) || (inv.hasFile ? await idbGet(MEDIA_STORE_INVOICES, inv.id) : null);
+      if (rec && (rec.dataUrl || rec.previewText || rec.previewTableHtml)) {
+        invoiceFileCache.set(inv.id, rec);
+        const key = 'FAC::' + inv.id;
+        const meta = mediaItems[key];
+        const localTs = Number(rec.updatedAt) || Number(inv.updatedAt) || 0;
+        const syncedRev = Number(syncedMediaRevs[key]) || 0;
+        const alreadyInCloud = Boolean(meta && !meta.d && (meta.b || (Array.isArray(meta.c) && meta.c.length)));
+        const deletedMoreRecentlyInCloud = Boolean(meta && meta.d && Number(meta.r || 0) >= localTs && localTs > 0);
+        if (!deletedMoreRecentlyInCloud && (!alreadyInCloud || (localTs > syncedRev && localTs > Number(meta?.r || 0)))) {
+          if (!dirtyMediaMap.has(key)) {
+            enqueueMediaSync(key, false);
+            enqueued++;
+          }
+        }
+      }
+    }
+  }
+
+  return enqueued;
+}
+
+async function buildCloudMediaItemPayload(mediaKey) {
+  if (mediaKey.startsWith('INV::')) {
+    const code = mediaKey.slice(5).trim().toUpperCase();
+    const rec = invPhotoCache.get(code) || await idbGet(MEDIA_STORE_PHOTOS, code);
+    if (!rec || (!rec.fullDataUrl && !rec.thumbDataUrl)) return null;
+    let fullDataUrl = rec.fullDataUrl || rec.thumbDataUrl;
+    let thumbDataUrl = rec.thumbDataUrl || '';
+    if (fullDataUrl.length > 46000 && typeof compressImageToTargetBytes === 'function') {
+      try {
+        fullDataUrl = await compressImageToTargetBytes(fullDataUrl, 680, 0.72, 42000);
+      } catch (e) {}
+    }
+    if (!thumbDataUrl && fullDataUrl.length <= 3000) thumbDataUrl = fullDataUrl;
+    return {
+      t: 'INV',
+      codigo: code,
+      fullDataUrl,
+      thumbDataUrl,
+      updatedAt: Number(rec.updatedAt) || Date.now()
+    };
+  }
+
+  if (mediaKey.startsWith(TASK_IDB_PREFIX)) {
+    const taskId = mediaKey.slice(TASK_IDB_PREFIX.length);
+    const idbRec = await idbGet(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + taskId);
+    const cachedImgs = taskPhotoCache.get(taskId);
+    const rawImgs = (Array.isArray(cachedImgs) && cachedImgs.length) ? cachedImgs : (idbRec?.images || []);
+    if (!rawImgs.length) return null;
+    const cleanImgs = [];
+    for (const src of rawImgs) {
+      if (typeof src !== 'string' || !src) continue;
+      if (src.length > 44000 && typeof compressImageToTargetBytes === 'function') {
+        try {
+          cleanImgs.push(await compressImageToTargetBytes(src, 700, 0.68, 40000));
+          continue;
+        } catch (e) {}
+      }
+      cleanImgs.push(src);
+    }
+    return {
+      t: 'TSK',
+      taskId,
+      images: cleanImgs,
+      updatedAt: Number(idbRec?.updatedAt) || Date.now()
+    };
+  }
+
+  if (mediaKey.startsWith('FAC::')) {
+    const invoiceId = mediaKey.slice(5);
+    const rec = invoiceFileCache.get(invoiceId) || await idbGet(MEDIA_STORE_INVOICES, invoiceId);
+    if (!rec) return null;
+    let dataUrl = rec.dataUrl || '';
+    const kind = rec.kind || detectInvoiceFileKind(rec.fileName, rec.fileType);
+    if (kind === 'IMAGE' && dataUrl && dataUrl.length > 52000 && typeof compressImageToTargetBytes === 'function') {
+      try {
+        dataUrl = await compressImageToTargetBytes(dataUrl, 900, 0.72, 50000);
+      } catch (e) {}
+    }
+    return {
+      t: 'FAC',
+      invoiceId,
+      fileName: rec.fileName || '',
+      fileType: rec.fileType || '',
+      fileSize: Number(rec.fileSize) || 0,
+      kind,
+      dataUrl,
+      previewText: String(rec.previewText || '').slice(0, 14000),
+      previewTableHtml: String(rec.previewTableHtml || '').slice(0, 18000),
+      updatedAt: Number(rec.updatedAt) || Date.now()
+    };
+  }
+
+  return null;
+}
+
+async function fetchCloudShardBin(binId, forceRefresh = false) {
+  if (!binId || !config.cloudKey) return null;
+  if (!forceRefresh && cloudShardCache.has(binId)) return cloudShardCache.get(binId);
+  try {
+    const res = await fetch(`https://api.jsonbin.io/v3/b/${binId}/latest`, {
+      headers: { 'X-Master-Key': config.cloudKey }
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const record = json && json.record && typeof json.record === 'object' ? json.record : { version: 1, items: {} };
+    if (!record.items || typeof record.items !== 'object') record.items = {};
+    cloudShardCache.set(binId, record);
+    return record;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function createCloudShardBin(initialPayload, shardIndex = 1) {
+  const res = await fetch('https://api.jsonbin.io/v3/b', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Master-Key': config.cloudKey,
+      'X-Bin-Name': `Rapibarbe_Media_${shardIndex}`,
+      'X-Bin-Private': 'true'
+    },
+    body: JSON.stringify(initialPayload)
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  const binId = data && data.metadata && data.metadata.id;
+  if (!binId) throw new Error('Sin metadata.id al crear shard');
+  cloudShardCache.set(binId, initialPayload);
+  return binId;
+}
+
+async function updateCloudShardBin(binId, payload) {
+  const res = await fetch(`https://api.jsonbin.io/v3/b/${binId}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Master-Key': config.cloudKey
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  cloudShardCache.set(binId, payload);
+  return true;
+}
+
+async function flushDirtyMediaToCloudCore() {
+  if (!config.cloudKey || !config.cloudBin || !dirtyMediaMap.size) return { uploaded: 0, deleted: 0 };
+  ensureDbMeta(db);
+
+  const pendingEntries = Array.from(dirtyMediaMap.entries());
+  const chunksToPack = [];
+  const itemMetaPending = new Map();
+  let deletedCount = 0;
+  let uploadedCount = 0;
+
+  for (const [mediaKey, op] of pendingEntries) {
+    if (op === 'DELETE') {
+      const rev = Date.now();
+      db._media.items[mediaKey] = { r: rev, d: 1 };
+      syncedMediaRevs[mediaKey] = rev;
+      dirtyMediaMap.delete(mediaKey);
+      deletedCount++;
+      continue;
+    }
+
+    const payload = await buildCloudMediaItemPayload(mediaKey);
+    if (!payload) {
+      dirtyMediaMap.delete(mediaKey);
+      continue;
+    }
+
+    const serialized = JSON.stringify(payload);
+    if (serialized.length > CLOUD_MAX_ATTACHMENT_CHARS) {
+      showToast('⚠️ Un archivo adjunto supera 360 KB y se guarda solo localmente');
+      dirtyMediaMap.delete(mediaKey);
+      continue;
+    }
+
+    const rev = Number(payload.updatedAt) || Date.now();
+    if (serialized.length <= 54000) {
+      chunksToPack.push({
+        mediaKey,
+        entryKey: mediaKey,
+        entryVal: payload,
+        approxLen: serialized.length + mediaKey.length + 20,
+        rev,
+        isChunked: false
+      });
+    } else {
+      const totalParts = Math.ceil(serialized.length / CLOUD_CHUNK_SIZE_CHARS);
+      itemMetaPending.set(mediaKey, { rev, totalParts, partBins: new Array(totalParts).fill('') });
+      for (let i = 0; i < totalParts; i++) {
+        const partStr = serialized.slice(i * CLOUD_CHUNK_SIZE_CHARS, (i + 1) * CLOUD_CHUNK_SIZE_CHARS);
+        const entryKey = `${mediaKey}#P${i}`;
+        chunksToPack.push({
+          mediaKey,
+          partIdx: i,
+          entryKey,
+          entryVal: partStr,
+          approxLen: partStr.length + entryKey.length + 20,
+          rev,
+          isChunked: true
+        });
+      }
+    }
+  }
+
+  // Group chunks into existing or new shard bins (<= CLOUD_SHARD_TARGET_BYTES each)
+  const shardBatches = [];
+  const shardFreeEstimate = new Map();
+  (db._media.shards || []).forEach(s => {
+    if (s && s.id) shardFreeEstimate.set(s.id, Number(s.s) || 0);
+  });
+
+  for (const unit of chunksToPack) {
+    let targetBatch = shardBatches.find(b => (b.currentSize + unit.approxLen) <= CLOUD_SHARD_TARGET_BYTES);
+    if (!targetBatch) {
+      const existingShard = (db._media.shards || []).find(s =>
+        s && s.id &&
+        !shardBatches.some(b => b.binId === s.id) &&
+        ((shardFreeEstimate.get(s.id) || 0) + unit.approxLen) <= CLOUD_SHARD_TARGET_BYTES
+      );
+      if (existingShard) {
+        targetBatch = {
+          binId: existingShard.id,
+          isNew: false,
+          currentSize: shardFreeEstimate.get(existingShard.id) || 0,
+          units: []
+        };
+      } else {
+        targetBatch = {
+          binId: '',
+          isNew: true,
+          currentSize: 64,
+          units: []
+        };
+      }
+      shardBatches.push(targetBatch);
+    }
+    targetBatch.units.push(unit);
+    targetBatch.currentSize += unit.approxLen;
+  }
+
+  for (const batch of shardBatches) {
+    let finalBinId = batch.binId;
+    let shardPayload = null;
+
+    if (!batch.isNew && finalBinId) {
+      shardPayload = await fetchCloudShardBin(finalBinId, true);
+      if (!shardPayload) {
+        finalBinId = '';
+      } else {
+        shardPayload = {
+          version: 1,
+          items: { ...(shardPayload.items || {}) }
+        };
+      }
+    }
+
+    if (!shardPayload) {
+      shardPayload = { version: 1, items: {} };
+    }
+
+    batch.units.forEach(u => {
+      shardPayload.items[u.entryKey] = u.entryVal;
+    });
+
+    const bodyLen = JSON.stringify(shardPayload).length;
+    if (finalBinId && bodyLen <= 94000) {
+      try {
+        await updateCloudShardBin(finalBinId, shardPayload);
+      } catch (e) {
+        // Fallback to a dedicated new shard bin if existing bin failed or was full
+        const freshPayload = { version: 1, items: {} };
+        batch.units.forEach(u => { freshPayload.items[u.entryKey] = u.entryVal; });
+        finalBinId = await createCloudShardBin(freshPayload, (db._media.shards || []).length + 1);
+        shardPayload = freshPayload;
+      }
+    } else {
+      if (finalBinId && bodyLen > 94000) {
+        const freshPayload = { version: 1, items: {} };
+        batch.units.forEach(u => { freshPayload.items[u.entryKey] = u.entryVal; });
+        shardPayload = freshPayload;
+      }
+      finalBinId = await createCloudShardBin(shardPayload, (db._media.shards || []).length + 1);
+    }
+
+    const finalSize = JSON.stringify(shardPayload).length;
+    const shardRef = (db._media.shards || []).find(s => s.id === finalBinId);
+    if (shardRef) {
+      shardRef.s = finalSize;
+    } else {
+      db._media.shards.push({ id: finalBinId, s: finalSize });
+    }
+
+    batch.units.forEach(u => {
+      if (!u.isChunked) {
+        db._media.items[u.mediaKey] = { b: finalBinId, r: u.rev };
+        syncedMediaRevs[u.mediaKey] = u.rev;
+        dirtyMediaMap.delete(u.mediaKey);
+        uploadedCount++;
+      } else {
+        const meta = itemMetaPending.get(u.mediaKey);
+        if (meta) {
+          meta.partBins[u.partIdx] = finalBinId;
+          if (meta.partBins.every(Boolean)) {
+            db._media.items[u.mediaKey] = { c: meta.partBins, r: meta.rev };
+            syncedMediaRevs[u.mediaKey] = meta.rev;
+            dirtyMediaMap.delete(u.mediaKey);
+            uploadedCount++;
+          }
+        }
+      }
+    });
+  }
+
+  saveDirtyMediaState();
+  saveSyncedMediaRevs();
+  if (uploadedCount > 0 || deletedCount > 0) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+  }
+  renderCloudStatusPanel();
+  return { uploaded: uploadedCount, deleted: deletedCount };
+}
+
+async function applyDownloadedMediaItem(mediaKey, payload, rev) {
+  if (!payload || typeof payload !== 'object') return false;
+  let updated = false;
+
+  if (mediaKey.startsWith('INV::')) {
+    const code = mediaKey.slice(5).trim().toUpperCase();
+    const rec = {
+      codigo: code,
+      fullDataUrl: payload.fullDataUrl || payload.thumbDataUrl || '',
+      thumbDataUrl: payload.thumbDataUrl || '',
+      updatedAt: Number(payload.updatedAt) || rev || Date.now()
+    };
+    if (rec.fullDataUrl || rec.thumbDataUrl) {
+      invPhotoCache.set(code, rec);
+      await idbPut(MEDIA_STORE_PHOTOS, rec);
+      const item = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === code);
+      if (item) {
+        item.hasPhoto = true;
+        if (rec.thumbDataUrl && rec.thumbDataUrl.length <= 3500) item.thumb = rec.thumbDataUrl;
+      }
+      updated = true;
+    }
+  } else if (mediaKey.startsWith(TASK_IDB_PREFIX)) {
+    const taskId = mediaKey.slice(TASK_IDB_PREFIX.length);
+    const imgs = Array.isArray(payload.images) ? payload.images : [];
+    const rec = {
+      codigo: TASK_IDB_PREFIX + taskId,
+      taskId,
+      images: imgs,
+      updatedAt: Number(payload.updatedAt) || rev || Date.now()
+    };
+    taskPhotoCache.set(taskId, imgs);
+    await idbPut(MEDIA_STORE_PHOTOS, rec);
+    const task = (db.tasks || []).find(x => x.id === taskId);
+    if (task) {
+      task.hasImages = imgs.length > 0;
+      task.imageCount = imgs.length;
+      delete task.images;
+    }
+    updated = true;
+  } else if (mediaKey.startsWith('FAC::')) {
+    const invoiceId = mediaKey.slice(5);
+    const rec = {
+      invoiceId,
+      fileName: payload.fileName || 'documento',
+      fileType: payload.fileType || '',
+      fileSize: Number(payload.fileSize) || 0,
+      kind: payload.kind || detectInvoiceFileKind(payload.fileName, payload.fileType),
+      dataUrl: payload.dataUrl || '',
+      previewText: payload.previewText || '',
+      previewTableHtml: payload.previewTableHtml || '',
+      updatedAt: Number(payload.updatedAt) || rev || Date.now()
+    };
+    invoiceFileCache.set(invoiceId, rec);
+    await idbPut(MEDIA_STORE_INVOICES, rec);
+    const inv = (db.invoices || []).find(x => x.id === invoiceId);
+    if (inv) {
+      inv.hasFile = true;
+      inv.fileName = inv.fileName || rec.fileName;
+      inv.fileType = inv.fileType || rec.fileType;
+      inv.fileSize = inv.fileSize || rec.fileSize;
+    }
+    updated = true;
+  }
+
+  syncedMediaRevs[mediaKey] = Math.max(Number(syncedMediaRevs[mediaKey]) || 0, Number(rev) || Date.now());
+  return updated;
+}
+
+async function applyCloudMediaTombstone(mediaKey, rev) {
+  const localRev = Number(syncedMediaRevs[mediaKey]) || 0;
+  if (localRev >= rev && rev > 0) return false;
+
+  if (mediaKey.startsWith('INV::')) {
+    const code = mediaKey.slice(5).trim().toUpperCase();
+    invPhotoCache.delete(code);
+    await idbDelete(MEDIA_STORE_PHOTOS, code);
+    const item = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === code);
+    if (item) {
+      delete item.hasPhoto;
+      delete item.thumb;
+      delete item.foto;
+    }
+  } else if (mediaKey.startsWith(TASK_IDB_PREFIX)) {
+    const taskId = mediaKey.slice(TASK_IDB_PREFIX.length);
+    taskPhotoCache.delete(taskId);
+    await idbDelete(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + taskId);
+    const task = (db.tasks || []).find(x => x.id === taskId);
+    if (task) {
+      delete task.hasImages;
+      delete task.imageCount;
+      delete task.images;
+    }
+  } else if (mediaKey.startsWith('FAC::')) {
+    const invoiceId = mediaKey.slice(5);
+    invoiceFileCache.delete(invoiceId);
+    await idbDelete(MEDIA_STORE_INVOICES, invoiceId);
+    const inv = (db.invoices || []).find(x => x.id === invoiceId);
+    if (inv) {
+      delete inv.hasFile;
+      delete inv.fileName;
+      delete inv.fileType;
+      delete inv.fileSize;
+    }
+  }
+
+  syncedMediaRevs[mediaKey] = rev || Date.now();
+  return true;
+}
+
+function isMediaPresentInLocalCache(mediaKey) {
+  if (mediaKey.startsWith('INV::')) {
+    const code = mediaKey.slice(5).trim().toUpperCase();
+    const rec = invPhotoCache.get(code);
+    return Boolean(rec && rec.fullDataUrl);
+  }
+  if (mediaKey.startsWith(TASK_IDB_PREFIX)) {
+    const taskId = mediaKey.slice(TASK_IDB_PREFIX.length);
+    return taskPhotoCache.has(taskId) && (taskPhotoCache.get(taskId) || []).length > 0;
+  }
+  if (mediaKey.startsWith('FAC::')) {
+    const invoiceId = mediaKey.slice(5);
+    return invoiceFileCache.has(invoiceId);
+  }
+  return false;
+}
+
+async function pullMissingMediaFromCloud(targetKeys = null) {
+  if (!config.cloudKey || !config.cloudBin) return 0;
+  ensureDbMeta(db);
+  const items = db._media.items || {};
+  const keys = Array.isArray(targetKeys) ? targetKeys : Object.keys(items);
+  const binsToFetch = new Set();
+  const keysToHydrate = [];
+  let appliedChanges = 0;
+
+  for (const mediaKey of keys) {
+    const entry = items[mediaKey];
+    if (!entry || typeof entry !== 'object') continue;
+    const rev = Number(entry.r) || 0;
+
+    if (entry.d) {
+      if (!dirtyMediaMap.has(mediaKey)) {
+        const changed = await applyCloudMediaTombstone(mediaKey, rev);
+        if (changed) appliedChanges++;
+      }
+      continue;
+    }
+
+    if (dirtyMediaMap.get(mediaKey) === 'DELETE') continue;
+
+    const localSyncedRev = Number(syncedMediaRevs[mediaKey]) || 0;
+    const hasLocal = isMediaPresentInLocalCache(mediaKey);
+    if (hasLocal && localSyncedRev >= rev && rev > 0) continue;
+
+    if (entry.b) {
+      binsToFetch.add(entry.b);
+      keysToHydrate.push({ mediaKey, entry, rev });
+    } else if (Array.isArray(entry.c) && entry.c.length) {
+      entry.c.forEach(bid => { if (bid) binsToFetch.add(bid); });
+      keysToHydrate.push({ mediaKey, entry, rev });
+    }
+  }
+
+  if (binsToFetch.size > 0) {
+    await Promise.all(Array.from(binsToFetch).map(bid => fetchCloudShardBin(bid, true)));
+
+    for (const { mediaKey, entry, rev } of keysToHydrate) {
+      let payload = null;
+      if (entry.b) {
+        const shard = cloudShardCache.get(entry.b);
+        payload = shard && shard.items ? shard.items[mediaKey] : null;
+      } else if (Array.isArray(entry.c)) {
+        const parts = [];
+        let missingPart = false;
+        for (let i = 0; i < entry.c.length; i++) {
+          const shard = cloudShardCache.get(entry.c[i]);
+          const partVal = shard && shard.items ? shard.items[`${mediaKey}#P${i}`] : null;
+          if (typeof partVal !== 'string') {
+            missingPart = true;
+            break;
+          }
+          parts.push(partVal);
+        }
+        if (!missingPart) {
+          try { payload = JSON.parse(parts.join('')); } catch (e) { payload = null; }
+        }
+      }
+
+      if (payload) {
+        const ok = await applyDownloadedMediaItem(mediaKey, payload, rev);
+        if (ok) appliedChanges++;
+      }
+    }
+  }
+
+  if (appliedChanges > 0) {
+    saveSyncedMediaRevs();
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+    if (document.getElementById('inv-body')) renderInventory();
+    if (document.getElementById('scheduled-tasks-list')) renderAgenda();
+    if (document.getElementById('dash-today-tasks')) renderDashboard();
+    if (document.getElementById('invoices-body')) renderInvoices();
+  }
+  renderCloudStatusPanel();
+  return appliedChanges;
+}
+
+async function ensureMediaItemDownloaded(mediaKey) {
+  if (!mediaKey || !config.cloudKey || !config.cloudBin) return false;
+  if (!hasCloudMediaEntry(mediaKey)) return false;
+  const count = await pullMissingMediaFromCloud([mediaKey]);
+  return count > 0 || isMediaPresentInLocalCache(mediaKey);
 }
 
 function loadLocalData() {
@@ -748,9 +1652,11 @@ function loadLocalData() {
       stripHeavyMediaFromDb(db);
     } catch (e) {
       db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [] };
+      ensureDbArrays();
     }
   } else {
     db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [] };
+    ensureDbArrays();
     localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
   }
 }
@@ -774,6 +1680,7 @@ function renderCloudStatusPanel() {
   const label = document.getElementById('cloud-conn-label');
   const autosavePill = document.getElementById('cloud-autosave-pill');
   const lastSyncEl = document.getElementById('cloud-last-sync-text');
+  const mediaSyncEl = document.getElementById('cloud-media-sync-text');
   if (!panel || !label || !autosavePill || !lastSyncEl) return;
 
   const hasCreds = Boolean(config.cloudKey && config.cloudBin);
@@ -794,6 +1701,17 @@ function renderCloudStatusPanel() {
   }
 
   lastSyncEl.textContent = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
+  if (mediaSyncEl) {
+    const cloudItems = Object.values(db?._media?.items || {}).filter(it => it && !it.d).length;
+    const pendingMedia = dirtyMediaMap.size;
+    if (!hasCreds) {
+      mediaSyncEl.textContent = 'Multimedia en nube: conectá JSONBin para sincronizar fotos entre dispositivos';
+    } else if (pendingMedia > 0) {
+      mediaSyncEl.textContent = `Multimedia en nube: ${cloudItems} sincronizados · ${pendingMedia} pendiente(s) de subir`;
+    } else {
+      mediaSyncEl.textContent = `Multimedia en nube: ${cloudItems} fotos/adjuntos sincronizados entre dispositivos`;
+    }
+  }
   if (typeof renderPreImportRestoreBar === 'function') {
     renderPreImportRestoreBar();
   }
@@ -854,18 +1772,55 @@ function fallbackCopyText(value, label) {
   document.body.removeChild(ta);
 }
 
+function scheduleCloudRetry() {
+  if (!config.cloudKey || !config.cloudBin) return;
+  if (cloudRetryTimer) return;
+  const delay = cloudRetryDelayMs;
+  cloudRetryDelayMs = Math.min(30000, Math.round(cloudRetryDelayMs * 1.5));
+  cloudRetryTimer = setTimeout(() => {
+    cloudRetryTimer = null;
+    if (getPendingCloudSyncFlag() || dirtyMediaMap.size > 0) {
+      pushToCloud(true);
+    }
+  }, delay);
+}
+
+function flushPendingOnPageExit() {
+  if (!config.cloudKey || !config.cloudBin) return;
+  if (!getPendingCloudSyncFlag() && dirtyMediaMap.size === 0) return;
+  if (cloudAutoSaveTimer) {
+    clearTimeout(cloudAutoSaveTimer);
+    cloudAutoSaveTimer = null;
+  }
+  pushToCloud(true, { keepalive: true });
+}
+
+function smartCloudSyncTick(fromFocus = false) {
+  if (!config.cloudKey || !config.cloudBin || isSyncingNow) return;
+  if (fromFocus) {
+    const now = Date.now();
+    if (now - lastFocusSyncAt < 3500) return;
+    lastFocusSyncAt = now;
+  }
+  if (getPendingCloudSyncFlag()) {
+    pushToCloud(true);
+  } else {
+    syncFromCloud(true);
+  }
+}
+
 function scheduleCloudAutoSave() {
   if (!config.cloudKey || !config.cloudBin) return;
-  hasPendingCloudSave = true;
+  setPendingCloudSyncFlag(true);
   if (cloudAutoSaveTimer) clearTimeout(cloudAutoSaveTimer);
   setSyncStatus('Guardado local · Sincronizando en 2s...', false);
   cloudAutoSaveTimer = setTimeout(() => {
     cloudAutoSaveTimer = null;
     pushToCloud(true);
-  }, 2000);
+  }, 1500);
 }
 
-async function pushToCloud(isAuto = true) {
+async function pushToCloud(isAuto = true, options = {}) {
   if (!config.cloudKey || !config.cloudBin) {
     cloudConnectionState = 'disconnected';
     renderCloudStatusPanel();
@@ -876,45 +1831,75 @@ async function pushToCloud(isAuto = true) {
     return false;
   }
 
-  hasPendingCloudSave = false;
   isSyncingNow = true;
   cloudConnectionState = 'syncing';
   renderCloudStatusPanel();
   setSyncStatus('Subiendo a la nube...', false);
 
   try {
+    await autoEnqueueUnsyncedLocalMedia();
+    if (dirtyMediaMap.size > 0) {
+      setSyncStatus(`Subiendo ${dirtyMediaMap.size} foto(s)/adjunto(s)...`, false);
+      await flushDirtyMediaToCloudCore();
+    }
+
+    const revBeforeSend = Number(db._sync?.rev) || stampLocalRevision();
     const cloudPayload = buildCloudSafePayload(db);
-    const res = await fetch(`https://api.jsonbin.io/v3/b/${config.cloudBin}`, {
+    const bodyStr = JSON.stringify(cloudPayload);
+
+    const fetchOpts = {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'X-Master-Key': config.cloudKey },
-      body: JSON.stringify(cloudPayload)
-    });
+      body: bodyStr
+    };
+    if (options.keepalive && bodyStr.length < 60000) {
+      fetchOpts.keepalive = true;
+    }
+
+    const res = await fetch(`https://api.jsonbin.io/v3/b/${config.cloudBin}`, fetchOpts);
     if (res.ok) {
+      const revAfterSend = Number(db._sync?.rev) || 0;
+      const morePendingEdits = revAfterSend > revBeforeSend || dirtyMediaMap.size > 0;
+      setPendingCloudSyncFlag(morePendingEdits);
+      setLastConfirmedCloudRev(revBeforeSend);
+      cloudRetryDelayMs = 6000;
+      if (cloudRetryTimer) {
+        clearTimeout(cloudRetryTimer);
+        cloudRetryTimer = null;
+      }
       markSyncSuccess('Sincronizado en la nube ✓');
+      if (morePendingEdits) {
+        scheduleCloudAutoSave();
+      }
       return true;
     } else {
+      setPendingCloudSyncFlag(true);
       cloudConnectionState = 'disconnected';
-      setSyncStatus('Error al subir (guardado local OK)', false);
+      setSyncStatus('Pendiente de subir (guardado local OK)', false);
       renderCloudStatusPanel();
+      scheduleCloudRetry();
       return false;
     }
   } catch (err) {
+    setPendingCloudSyncFlag(true);
     cloudConnectionState = 'disconnected';
-    setSyncStatus('Sin internet (guardado local)', false);
+    setSyncStatus('Sin internet (pendiente de subir)', false);
     renderCloudStatusPanel();
+    scheduleCloudRetry();
     return false;
   } finally {
     isSyncingNow = false;
   }
 }
 
-/* GUARDADO INSTANTÁNEO EN PANTALLA + GUARDADO AUTOMÁTICO EN NUBE (2 SEGUNDOS) */
+/* GUARDADO INSTANTÁNEO EN PANTALLA + GUARDADO AUTOMÁTICO EN NUBE */
 async function persistData() {
   ensureDbArrays();
   stripHeavyMediaFromDb(db);
+  stampLocalRevision();
   localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
   renderAll();
-  migrateLegacyInvPhotosToIdb();
+  await migrateLegacyInvPhotosToIdb();
 
   if (config.cloudKey && config.cloudBin) {
     scheduleCloudAutoSave();
@@ -933,21 +1918,33 @@ async function syncFromCloud(silent = false) {
       showToast('Configurá X-Master-Key y Bin ID para descargar desde la nube.');
       switchTab('nube');
     }
-    return;
+    return false;
   }
-  if (silent && hasPendingCloudSave) return;
-  if (isSyncingNow) return;
 
-  if (!silent && cloudAutoSaveTimer) {
-    clearTimeout(cloudAutoSaveTimer);
-    cloudAutoSaveTimer = null;
-    hasPendingCloudSave = false;
+  // Si este dispositivo tiene cambios locales pendientes, subirlos primero en lugar de sobrescribirlos
+  if (getPendingCloudSyncFlag()) {
+    if (silent) {
+      return await pushToCloud(true);
+    } else {
+      const isLocalEmpty = !db.clients.length && !db.movs.length && !db.inv.length && !(db.orders || []).length && !(db.tasks || []).length;
+      if (!isLocalEmpty) {
+        const pushed = await pushToCloud(false);
+        if (!pushed) {
+          showToast('⚠️ Tenés cambios locales pendientes y no se pudieron subir todavía');
+          return false;
+        }
+      }
+    }
   }
+
+  if (isSyncingNow) return false;
 
   isSyncingNow = true;
   cloudConnectionState = 'syncing';
   renderCloudStatusPanel();
   if (!silent) setSyncStatus('Descargando de la nube...', false);
+
+  let shouldPushLocalMediaAfter = false;
 
   try {
     const res = await fetch(`https://api.jsonbin.io/v3/b/${config.cloudBin}/latest`, {
@@ -956,15 +1953,32 @@ async function syncFromCloud(silent = false) {
     if (!res.ok) throw new Error('Error');
     const json = await res.json();
     if (json.record && json.record.clients) {
-      db = json.record;
+      const remoteRecord = json.record;
+      const remoteRev = Number(remoteRecord._sync?.rev) || 0;
+      const localRev = Number(db._sync?.rev) || 0;
+      const lastConfirmedRev = getLastConfirmedCloudRev();
+
+      // Si el estado local tiene una revisión confirmada/propia más reciente que el remoto, no retroceder
+      if (silent && localRev > 0 && remoteRev > 0 && localRev > remoteRev && lastConfirmedRev < localRev) {
+        isSyncingNow = false;
+        return await pushToCloud(true);
+      }
+
+      db = remoteRecord;
       ensureDbArrays();
       stripHeavyMediaFromDb(db);
       await hydrateMediaFromIdb();
+      await pullMissingMediaFromCloud();
       await migrateLegacyInvPhotosToIdb();
       localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+      if (remoteRev > 0) setLastConfirmedCloudRev(remoteRev);
       renderAll();
       markSyncSuccess('Nube actualizada ✓');
-      if (!silent) showToast('☁️ Datos descargados desde la nube');
+      if (!silent) showToast('☁️ Datos y multimedia descargados desde la nube');
+
+      if (dirtyMediaMap.size > 0) {
+        shouldPushLocalMediaAfter = true;
+      }
     } else {
       throw new Error('Formato inválido');
     }
@@ -975,9 +1989,15 @@ async function syncFromCloud(silent = false) {
       setSyncStatus('No se pudo conectar a la nube', false);
       showToast('❌ Error al descargar desde la nube. Revisá tus claves.');
     }
+    return false;
   } finally {
     isSyncingNow = false;
   }
+
+  if (shouldPushLocalMediaAfter) {
+    await pushToCloud(true);
+  }
+  return true;
 }
 
 async function createCloudBin() {
@@ -996,6 +2016,8 @@ async function createCloudBin() {
   renderCloudStatusPanel();
   showToast('Creando base de datos privada en la nube...');
   try {
+    ensureDbMeta(db);
+    stampLocalRevision();
     const res = await fetch('https://api.jsonbin.io/v3/b', {
       method: 'POST',
       headers: {
@@ -1011,7 +2033,13 @@ async function createCloudBin() {
       config.cloudBin = data.metadata.id;
       document.getElementById('cloud-bin').value = config.cloudBin;
       saveConfigLocal();
-      markSyncSuccess('Nube privada conectada ✓');
+      await autoEnqueueUnsyncedLocalMedia();
+      if (dirtyMediaMap.size > 0) {
+        await pushToCloud(false);
+      } else {
+        setPendingCloudSyncFlag(false);
+        markSyncSuccess('Nube privada conectada ✓');
+      }
       showToast('¡Nueva nube creada y conectada!');
     } else {
       cloudConnectionState = 'disconnected';
@@ -1036,16 +2064,16 @@ async function saveCloudConfig(e) {
   if (cloudAutoSaveTimer) {
     clearTimeout(cloudAutoSaveTimer);
     cloudAutoSaveTimer = null;
-    hasPendingCloudSave = false;
   }
 
   if (config.cloudKey && config.cloudBin) {
     const isLocalEmpty = !db.clients.length && !db.movs.length && !db.inv.length && !(db.orders || []).length && !(db.tasks || []).length;
     if (isLocalEmpty) {
+      setPendingCloudSyncFlag(false);
       await syncFromCloud(false);
     } else {
       const ok = await pushToCloud(false);
-      showToast(ok ? '✅ Configuración guardada y nube sincronizada' : '⚠️ Config guardada, pero falló la conexión con la nube');
+      showToast(ok ? '✅ Configuración guardada y nube sincronizada (datos y fotos)' : '⚠️ Config guardada, pero falló la conexión con la nube');
     }
   } else {
     cloudConnectionState = 'disconnected';
@@ -1121,8 +2149,16 @@ function showApp() {
   const dock = document.getElementById('mobile-dock');
   if (dock && window.innerWidth <= 960) dock.style.display = 'flex';
   renderAll();
-  hydrateMediaFromIdb().then(() => migrateLegacyInvPhotosToIdb());
-  if (config.cloudKey && config.cloudBin) syncFromCloud(true);
+  hydrateMediaFromIdb().then(async () => {
+    await migrateLegacyInvPhotosToIdb();
+    if (config.cloudKey && config.cloudBin) {
+      if (getPendingCloudSyncFlag()) {
+        await pushToCloud(true);
+      } else {
+        await syncFromCloud(true);
+      }
+    }
+  });
 }
 
 function lockApp() {
@@ -1502,7 +2538,8 @@ function renderDashboard() {
   const dashTasksEl = document.getElementById('dash-today-tasks');
   if (dashTasksEl) {
     dashTasksEl.innerHTML = pendingTasks.length ? pendingTasks.map(t => {
-      const thumbBadge = (t.images && t.images.length) ? ` · 📷 ${t.images.length}` : '';
+      const imgCount = getTaskImageCount(t);
+      const thumbBadge = imgCount ? ` · 📷 ${imgCount}` : '';
       const catMeta = TASK_CATEGORIES[normalizeTaskCategory(t.categoria, t.tipo)] || TASK_CATEGORIES.GENERAL;
       return `
         <div class="activity-item">
@@ -2057,74 +3094,99 @@ function formatFullDateTimeStamp(ms) {
   return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
 }
 
-function compressImageFile(file, maxSide = 900, quality = 0.72) {
+function encodeCanvasCompact(canvas, quality = 0.72) {
+  const jpegUrl = canvas.toDataURL('image/jpeg', quality);
+  try {
+    const webpUrl = canvas.toDataURL('image/webp', quality);
+    if (webpUrl && webpUrl.startsWith('data:image/webp') && webpUrl.length < jpegUrl.length) {
+      return webpUrl;
+    }
+  } catch (e) {}
+  return jpegUrl;
+}
+
+function drawImageScaledToDataUrl(img, maxSide, quality) {
+  let { width, height } = img;
+  if (width > maxSide || height > maxSide) {
+    if (width >= height) {
+      height = Math.max(1, Math.round((height * maxSide) / width));
+      width = maxSide;
+    } else {
+      width = Math.max(1, Math.round((width * maxSide) / height));
+      height = maxSide;
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0, width, height);
+  return encodeCanvasCompact(canvas, quality);
+}
+
+function loadImageElementFromSrc(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
+function compressImageFile(file, maxSide = 720, quality = 0.72) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        let { width, height } = img;
-        if (width > maxSide || height > maxSide) {
-          if (width >= height) {
-            height = Math.round((height * maxSide) / width);
-            width = maxSide;
-          } else {
-            width = Math.round((width * maxSide) / height);
-            height = maxSide;
-          }
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
-      img.onerror = reject;
-      img.src = reader.result;
+    reader.onload = async () => {
+      try {
+        const img = await loadImageElementFromSrc(reader.result);
+        resolve(drawImageScaledToDataUrl(img, maxSide, quality));
+      } catch (err) {
+        reject(err);
+      }
     };
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
 }
 
+async function compressImageToTargetBytes(srcOrFile, startMaxSide = 680, startQuality = 0.74, maxChars = 42000) {
+  const rawSrc = typeof srcOrFile === 'string'
+    ? srcOrFile
+    : await readFileAsDataUrl(srcOrFile);
+  const img = await loadImageElementFromSrc(rawSrc);
+
+  const attempts = [
+    [startMaxSide, startQuality],
+    [Math.min(startMaxSide, 560), Math.min(startQuality, 0.62)],
+    [Math.min(startMaxSide, 460), 0.50],
+    [Math.min(startMaxSide, 360), 0.42]
+  ];
+
+  let out = '';
+  for (const [side, qual] of attempts) {
+    out = drawImageScaledToDataUrl(img, side, qual);
+    if (out.length <= maxChars) return out;
+  }
+  return out;
+}
+
 function compressTaskImage(file) {
-  return compressImageFile(file, 900, 0.72);
+  return compressImageToTargetBytes(file, 720, 0.70, 40000);
 }
 
 function compressProductImage(file) {
-  return compressImageFile(file, 800, 0.80);
+  return compressImageToTargetBytes(file, 680, 0.74, 42000);
 }
 
-function compressImageSourceToDataUrl(srcOrFile, maxSize = 800, quality = 0.80) {
+function compressImageSourceToDataUrl(srcOrFile, maxSize = 680, quality = 0.74) {
   if (typeof srcOrFile !== 'string') {
     return compressImageFile(srcOrFile, maxSize, quality);
   }
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      let { width, height } = img;
-      if (width > height && width > maxSize) {
-        height = Math.max(1, Math.round((height * maxSize) / width));
-        width = maxSize;
-      } else if (height >= width && height > maxSize) {
-        width = Math.max(1, Math.round((width * maxSize) / height));
-        height = maxSize;
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL('image/jpeg', quality));
-    };
-    img.onerror = reject;
-    img.src = srcOrFile;
-  });
+  return loadImageElementFromSrc(srcOrFile).then(img => drawImageScaledToDataUrl(img, maxSize, quality));
 }
 
 async function processProductPhotoVariants(fileOrDataUrl) {
-  const fullDataUrl = await compressImageSourceToDataUrl(fileOrDataUrl, 800, 0.80);
+  const fullDataUrl = await compressImageToTargetBytes(fileOrDataUrl, 680, 0.74, 42000);
   let thumbDataUrl = await compressImageSourceToDataUrl(fullDataUrl, 64, 0.45);
   if (thumbDataUrl.length > 2600) {
     thumbDataUrl = await compressImageSourceToDataUrl(fullDataUrl, 48, 0.35);
@@ -2317,14 +3379,25 @@ async function saveScheduledTask(e) {
   if (!titulo) return;
 
   const nowTs = Date.now();
+  const taskId = 'TSK-' + nowTs;
+  const imgs = [...newTaskImages];
+
+  if (imgs.length > 0) {
+    const rec = { codigo: TASK_IDB_PREFIX + taskId, taskId, images: imgs, updatedAt: nowTs };
+    taskPhotoCache.set(taskId, imgs);
+    await idbPut(MEDIA_STORE_PHOTOS, rec);
+    enqueueMediaSync(TASK_IDB_PREFIX + taskId, false);
+  }
+
   db.tasks.unshift({
-    id: 'TSK-' + nowTs,
+    id: taskId,
     fecha,
     categoria,
     tags: [...newTaskTags],
     titulo,
     desc,
-    images: [...newTaskImages],
+    hasImages: imgs.length > 0,
+    imageCount: imgs.length,
     done: false,
     createdAt: nowTs,
     updatedAt: nowTs
@@ -2349,8 +3422,24 @@ function openEditTaskModal(id) {
   }
   editTaskTags = normalizeTaskTags(t.tags, (!t.tags && !t.categoria) ? t.tipo : '');
   renderTaskTagsEditor('edit');
-  editTaskImages = Array.isArray(t.images) ? [...t.images] : [];
+  editTaskImages = [...getTaskImagesList(t)];
   renderTaskImagePreviews('edit');
+
+  if (!editTaskImages.length && (t.hasImages || hasCloudMediaEntry(TASK_IDB_PREFIX + t.id))) {
+    idbGet(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + t.id).then(async rec => {
+      let imgs = rec && Array.isArray(rec.images) ? rec.images : [];
+      if (!imgs.length && hasCloudMediaEntry(TASK_IDB_PREFIX + t.id)) {
+        await ensureMediaItemDownloaded(TASK_IDB_PREFIX + t.id);
+        imgs = getTaskImagesList(t);
+      } else if (imgs.length) {
+        taskPhotoCache.set(t.id, imgs);
+      }
+      if (imgs.length && document.getElementById('edit-task-id')?.value === t.id) {
+        editTaskImages = [...imgs];
+        renderTaskImagePreviews('edit');
+      }
+    });
+  }
 
   const tsInfo = document.getElementById('edit-task-timestamps-info');
   if (tsInfo) {
@@ -2374,16 +3463,34 @@ async function saveEditedTask(e) {
   const pendingTagInput = document.getElementById('edit-task-tag-input')?.value?.trim();
   if (pendingTagInput) addTaskTagFromInput('edit');
 
+  const nowTs = Date.now();
+  const imgs = [...editTaskImages];
   t.fecha = document.getElementById('edit-task-fecha').value || todayISO();
   t.categoria = normalizeTaskCategory(document.getElementById('edit-task-categoria')?.value || 'GENERAL');
   t.tags = [...editTaskTags];
   t.titulo = document.getElementById('edit-task-titulo').value.trim();
   t.desc = (document.getElementById('edit-task-desc')?.value || '').trim();
-  t.images = [...editTaskImages];
+  delete t.images;
   delete t.cliente;
   delete t.tipo;
-  if (!t.createdAt) t.createdAt = Date.now();
-  t.updatedAt = Date.now();
+  if (!t.createdAt) t.createdAt = nowTs;
+  t.updatedAt = nowTs;
+
+  if (imgs.length > 0) {
+    const rec = { codigo: TASK_IDB_PREFIX + t.id, taskId: t.id, images: imgs, updatedAt: nowTs };
+    taskPhotoCache.set(t.id, imgs);
+    await idbPut(MEDIA_STORE_PHOTOS, rec);
+    t.hasImages = true;
+    t.imageCount = imgs.length;
+    enqueueMediaSync(TASK_IDB_PREFIX + t.id, false);
+  } else {
+    const hadImages = Boolean(t.hasImages || taskPhotoCache.has(t.id) || hasCloudMediaEntry(TASK_IDB_PREFIX + t.id));
+    taskPhotoCache.delete(t.id);
+    await idbDelete(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + t.id);
+    delete t.hasImages;
+    delete t.imageCount;
+    if (hadImages) enqueueMediaSync(TASK_IDB_PREFIX + t.id, true);
+  }
 
   resetEditTaskForm();
   closeModal('task-modal');
@@ -2402,7 +3509,12 @@ async function toggleTaskDone(id) {
 
 async function deleteScheduledTask(id) {
   if (!confirm('¿Eliminar esta tarea?')) return;
+  const target = (db.tasks || []).find(x => x.id === id);
+  const hadMedia = Boolean(target?.hasImages || taskPhotoCache.has(id) || hasCloudMediaEntry(TASK_IDB_PREFIX + id));
   db.tasks = db.tasks.filter(x => x.id !== id);
+  taskPhotoCache.delete(id);
+  await idbDelete(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + id);
+  if (hadMedia) enqueueMediaSync(TASK_IDB_PREFIX + id, true);
   await persistData();
   showToast('Tarea eliminada');
 }
@@ -2444,10 +3556,11 @@ function renderAgenda() {
     const isOverdue = !t.done && t.fecha && t.fecha < today;
     const isToday = !t.done && t.fecha === today;
     const cardClass = t.done ? 'task-done' : (isOverdue ? 'task-overdue' : (isToday ? 'task-today' : ''));
-    const imgs = Array.isArray(t.images) ? t.images : [];
+    const imgs = getTaskImagesList(t);
+    const pendingCount = !imgs.length && t.hasImages ? Math.max(1, Number(t.imageCount) || 1) : 0;
     const thumbsHtml = imgs.length
       ? `<div class="task-thumbs-row">${imgs.map(src => `<img src="${src}" class="task-thumb-img" alt="Adjunto" onclick="openLightbox('${src}')" />`).join('')}</div>`
-      : '';
+      : (pendingCount ? `<div class="muted" style="font-size:11.5px; margin-top:6px;">☁️ ${pendingCount} foto(s) sincronizando desde la nube...</div>` : '');
 
     const catMeta = TASK_CATEGORIES[normalizeTaskCategory(t.categoria, t.tipo)] || TASK_CATEGORIES.GENERAL;
     const tags = normalizeTaskTags(t.tags, (!t.tags && !t.categoria) ? t.tipo : '');
@@ -7541,8 +8654,16 @@ function renderInvThumbHtml(item) {
       </button>
     `;
   }
+  const hasCloudPhoto = hasCloudMediaEntry('INV::' + String(item.codigo || '').trim().toUpperCase());
+  if (hasCloudPhoto) {
+    return `
+      <button type="button" class="inv-thumb-placeholder inv-thumb-upload-btn" onclick="openProductLightbox('${safeCode}')" title="Descargar y ver foto desde la nube" aria-label="Ver foto de ${escapeAttr(item.producto)}">
+        <span style="font-size:15px; line-height:1;">☁️</span>
+      </button>
+    `;
+  }
   return `
-    <button type="button" class="inv-thumb-placeholder inv-thumb-upload-btn" onclick="triggerQuickProductPhotoUpload('${safeCode}')" title="${item.hasPhoto ? 'Subir foto en este dispositivo' : 'Tocar para subir foto rápido'}" aria-label="Subir foto de ${escapeAttr(item.producto)}">
+    <button type="button" class="inv-thumb-placeholder inv-thumb-upload-btn" onclick="triggerQuickProductPhotoUpload('${safeCode}')" title="Tocar para subir foto rápido" aria-label="Subir foto de ${escapeAttr(item.producto)}">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
       <span class="inv-thumb-add-dot">+</span>
     </button>
@@ -7576,6 +8697,7 @@ async function handleQuickProductPhotoUpload(event) {
     prod.hasPhoto = true;
     prod.thumb = thumbDataUrl;
     delete prod.foto;
+    enqueueMediaSync('INV::' + targetCode, false);
     await persistData();
     showToast(`📷 Foto guardada en ${prod.producto}`);
   } catch (err) {
@@ -7598,11 +8720,20 @@ async function openProductLightbox(codigo) {
     openLightbox(idbRec.fullDataUrl);
     return;
   }
+  if (hasCloudMediaEntry('INV::' + code)) {
+    showToast('☁️ Descargando foto...');
+    await ensureMediaItemDownloaded('INV::' + code);
+    const syncedRec = invPhotoCache.get(code);
+    if (syncedRec && (syncedRec.fullDataUrl || syncedRec.thumbDataUrl)) {
+      openLightbox(syncedRec.fullDataUrl || syncedRec.thumbDataUrl);
+      return;
+    }
+  }
   const fallback = (cached && cached.thumbDataUrl) || (prod && (prod.foto || prod.thumb));
   if (fallback) {
     openLightbox(fallback);
   } else {
-    showToast('Este artículo aún no tiene foto guardada en este dispositivo');
+    showToast('Este artículo aún no tiene foto guardada');
   }
 }
 
@@ -9040,6 +10171,7 @@ function persistInvActionPhotoToIdb(codigo, act) {
   const rec = { codigo: cleanCode, fullDataUrl: full || thumb, thumbDataUrl: thumb || full, updatedAt: Date.now() };
   invPhotoCache.set(cleanCode, rec);
   idbPut(MEDIA_STORE_PHOTOS, rec);
+  enqueueMediaSync('INV::' + cleanCode, false);
   return rec;
 }
 
@@ -9139,9 +10271,12 @@ function applySingleInvActionToDb(act) {
       || findExactInventoryMatch(act.nombre, act.targetCodigo)
       || findBestInventoryMatch(act.nombre);
     if (!prod) return { ok: false, reason: `No se encontró "${act.nombre || act.targetCodigo || 'producto'}" para eliminar.` };
+    const delCode = String(prod.codigo || '').trim().toUpperCase();
+    const hadPhoto = Boolean(prod.hasPhoto || invPhotoCache.has(delCode) || hasCloudMediaEntry('INV::' + delCode));
     db.inv = db.inv.filter(p => p.codigo !== prod.codigo);
-    invPhotoCache.delete(String(prod.codigo || '').toUpperCase());
-    idbDelete(MEDIA_STORE_PHOTOS, String(prod.codigo || '').toUpperCase());
+    invPhotoCache.delete(delCode);
+    idbDelete(MEDIA_STORE_PHOTOS, delCode);
+    if (hadPhoto) enqueueMediaSync('INV::' + delCode, true);
     return { ok: true, msg: `Eliminado ${prod.producto}` };
   }
 
@@ -9606,6 +10741,7 @@ async function applyInvBulkImport(e) {
         const rec = { codigo: code, ...variants, updatedAt: Date.now() };
         invPhotoCache.set(code, rec);
         await idbPut(MEDIA_STORE_PHOTOS, rec);
+        enqueueMediaSync('INV::' + code, false);
         entry.hasPhoto = true;
         entry.thumb = variants.thumbDataUrl;
       } else if (oldMatch) {
@@ -9616,6 +10752,7 @@ async function applyInvBulkImport(e) {
             const movedRec = { ...cachedOld, codigo: code, updatedAt: Date.now() };
             invPhotoCache.set(code, movedRec);
             await idbPut(MEDIA_STORE_PHOTOS, movedRec);
+            enqueueMediaSync('INV::' + code, false);
           }
           entry.hasPhoto = true;
           if (cachedOld.thumbDataUrl) entry.thumb = cachedOld.thumbDataUrl;
@@ -9658,6 +10795,7 @@ async function applyInvBulkImport(e) {
         const rec = { codigo: exCode, ...variants, updatedAt: Date.now() };
         invPhotoCache.set(exCode, rec);
         await idbPut(MEDIA_STORE_PHOTOS, rec);
+        enqueueMediaSync('INV::' + exCode, false);
         existing.hasPhoto = true;
         existing.thumb = variants.thumbDataUrl;
       }
@@ -9678,6 +10816,7 @@ async function applyInvBulkImport(e) {
         const rec = { codigo: code, ...variants, updatedAt: Date.now() };
         invPhotoCache.set(code, rec);
         await idbPut(MEDIA_STORE_PHOTOS, rec);
+        enqueueMediaSync('INV::' + code, false);
         entry.hasPhoto = true;
         entry.thumb = variants.thumbDataUrl;
       }
@@ -9978,8 +11117,12 @@ function openProductModal(codigo = null, forcedMode = null) {
     renderProductModalPhotoPreview();
     setProductModalMode(isCombo ? 'COMBO' : 'SINGLE');
 
-    if (!cached?.fullDataUrl && prod.hasPhoto) {
-      idbGet(MEDIA_STORE_PHOTOS, cleanCode).then(rec => {
+    if (!cached?.fullDataUrl && (prod.hasPhoto || hasCloudMediaEntry('INV::' + cleanCode))) {
+      idbGet(MEDIA_STORE_PHOTOS, cleanCode).then(async rec => {
+        if (!rec?.fullDataUrl && hasCloudMediaEntry('INV::' + cleanCode)) {
+          await ensureMediaItemDownloaded('INV::' + cleanCode);
+          rec = invPhotoCache.get(cleanCode);
+        }
         if (rec && rec.fullDataUrl && document.getElementById('edit-prod-original-code')?.value === prod.codigo) {
           invPhotoCache.set(cleanCode, rec);
           currentProductModalFoto = rec.fullDataUrl;
@@ -10009,6 +11152,7 @@ async function applyProductModalPhotoToRecord(prod, targetCode, oldCode = '') {
   if (cleanOld && cleanOld !== cleanNew) {
     invPhotoCache.delete(cleanOld);
     await idbDelete(MEDIA_STORE_PHOTOS, cleanOld);
+    enqueueMediaSync('INV::' + cleanOld, true);
   }
   if (currentProductModalFoto) {
     let fullDataUrl = currentProductModalFoto;
@@ -10021,15 +11165,18 @@ async function applyProductModalPhotoToRecord(prod, targetCode, oldCode = '') {
     const rec = { codigo: cleanNew, fullDataUrl, thumbDataUrl, updatedAt: Date.now() };
     invPhotoCache.set(cleanNew, rec);
     await idbPut(MEDIA_STORE_PHOTOS, rec);
+    enqueueMediaSync('INV::' + cleanNew, false);
     prod.hasPhoto = true;
     prod.thumb = thumbDataUrl;
     delete prod.foto;
   } else {
+    const hadPhoto = Boolean(prod.hasPhoto || invPhotoCache.has(cleanNew) || hasCloudMediaEntry('INV::' + cleanNew));
     delete prod.hasPhoto;
     delete prod.thumb;
     delete prod.foto;
     invPhotoCache.delete(cleanNew);
     await idbDelete(MEDIA_STORE_PHOTOS, cleanNew);
+    if (hadPhoto) enqueueMediaSync('INV::' + cleanNew, true);
   }
 }
 
@@ -10189,8 +11336,10 @@ function deleteProduct(codigo) {
   if (typeof renderCart === 'function') renderCart();
   if (typeof renderEditOpCart === 'function') renderEditOpCart(true);
 
+  const hadPhoto = Boolean(prod.hasPhoto || invPhotoCache.has(cleanCode) || hasCloudMediaEntry('INV::' + cleanCode));
   invPhotoCache.delete(cleanCode);
   idbDelete(MEDIA_STORE_PHOTOS, cleanCode);
+  if (hadPhoto) enqueueMediaSync('INV::' + cleanCode, true);
   syncComboDerivedFields();
   persistData();
   showInvStockFeedback(`🗑️ Artículo eliminado (${prod.producto})`);
@@ -11328,9 +12477,13 @@ async function openInvoiceModal(id = null) {
     document.getElementById('invoice-detalle').value = inv.detalle || '';
     document.getElementById('invoice-notas').value = inv.notas || '';
 
-    if (inv.hasFile || invoiceFileCache.has(inv.id)) {
+    if (inv.hasFile || invoiceFileCache.has(inv.id) || hasCloudMediaEntry('FAC::' + inv.id)) {
       setInvoiceModalMode('ATTACH');
-      const cachedFile = invoiceFileCache.get(inv.id) || await idbGet(MEDIA_STORE_INVOICES, inv.id);
+      let cachedFile = invoiceFileCache.get(inv.id) || await idbGet(MEDIA_STORE_INVOICES, inv.id);
+      if (!cachedFile && hasCloudMediaEntry('FAC::' + inv.id)) {
+        await ensureMediaItemDownloaded('FAC::' + inv.id);
+        cachedFile = invoiceFileCache.get(inv.id);
+      }
       if (cachedFile) {
         invoiceFileCache.set(inv.id, cachedFile);
         currentInvoiceAttachment = cachedFile;
@@ -11418,26 +12571,36 @@ async function saveInvoice(e) {
 
   if (invRecord) {
     if (currentInvoiceAttachment) {
+      const kind = currentInvoiceAttachment.kind || detectInvoiceFileKind(currentInvoiceAttachment.fileName, currentInvoiceAttachment.fileType);
+      let attDataUrl = currentInvoiceAttachment.dataUrl || '';
+      if (kind === 'IMAGE' && attDataUrl && attDataUrl.length > 52000) {
+        try {
+          attDataUrl = await compressImageToTargetBytes(attDataUrl, 900, 0.72, 50000);
+        } catch (e) {}
+      }
       const fileRecord = {
         invoiceId: targetInvoiceId,
         fileName: currentInvoiceAttachment.fileName,
         fileType: currentInvoiceAttachment.fileType,
         fileSize: currentInvoiceAttachment.fileSize,
-        kind: currentInvoiceAttachment.kind || detectInvoiceFileKind(currentInvoiceAttachment.fileName, currentInvoiceAttachment.fileType),
-        dataUrl: currentInvoiceAttachment.dataUrl,
+        kind,
+        dataUrl: attDataUrl,
         previewText: currentInvoiceAttachment.previewText || '',
         previewTableHtml: currentInvoiceAttachment.previewTableHtml || '',
         updatedAt: Date.now()
       };
       invoiceFileCache.set(targetInvoiceId, fileRecord);
       await idbPut(MEDIA_STORE_INVOICES, fileRecord);
+      enqueueMediaSync('FAC::' + targetInvoiceId, false);
       invRecord.hasFile = true;
       invRecord.fileName = fileRecord.fileName;
       invRecord.fileType = fileRecord.fileType;
       invRecord.fileSize = fileRecord.fileSize;
     } else if (currentInvoiceAttachmentRemoved) {
+      const hadFile = Boolean(invRecord.hasFile || invoiceFileCache.has(targetInvoiceId) || hasCloudMediaEntry('FAC::' + targetInvoiceId));
       invoiceFileCache.delete(targetInvoiceId);
       await idbDelete(MEDIA_STORE_INVOICES, targetInvoiceId);
+      if (hadFile) enqueueMediaSync('FAC::' + targetInvoiceId, true);
       delete invRecord.hasFile;
       delete invRecord.fileName;
       delete invRecord.fileType;
@@ -11465,9 +12628,11 @@ function deleteInvoice(id) {
   const inv = (db.invoices || []).find(x => x.id === id);
   if (!inv) return;
   if (!confirm(`¿Eliminar la factura ${inv.numero} (${inv.empresa})?`)) return;
+  const hadFile = Boolean(inv.hasFile || invoiceFileCache.has(id) || hasCloudMediaEntry('FAC::' + id));
   db.invoices = (db.invoices || []).filter(x => x.id !== id);
   invoiceFileCache.delete(id);
   idbDelete(MEDIA_STORE_INVOICES, id);
+  if (hadFile) enqueueMediaSync('FAC::' + id, true);
   persistData();
   showToast('Factura eliminada');
 }
@@ -11576,8 +12741,12 @@ async function openInvoicePrintPreview(id) {
 
   document.getElementById('invoice-print-modal').style.display = 'flex';
 
-  if (inv.hasFile || invoiceFileCache.has(id)) {
-    const att = invoiceFileCache.get(id) || await idbGet(MEDIA_STORE_INVOICES, id);
+  if (inv.hasFile || invoiceFileCache.has(id) || hasCloudMediaEntry('FAC::' + id)) {
+    let att = invoiceFileCache.get(id) || await idbGet(MEDIA_STORE_INVOICES, id);
+    if (!att && hasCloudMediaEntry('FAC::' + id)) {
+      await ensureMediaItemDownloaded('FAC::' + id);
+      att = invoiceFileCache.get(id);
+    }
     if (currentPrintInvoiceId !== id) return;
     const frameEl = document.getElementById('invoice-detail-attachment-frame');
     if (att) {
@@ -11585,7 +12754,7 @@ async function openInvoicePrintPreview(id) {
       if (dlBtn) dlBtn.style.display = att.dataUrl ? 'inline-flex' : 'none';
       if (frameEl) renderInvoicePreviewIntoElement(frameEl, att);
     } else if (frameEl) {
-      frameEl.innerHTML = `<div class="muted" style="font-size:12.5px; padding:12px;">El archivo adjunto se guardó en otro navegador/dispositivo y no está disponible localmente.</div>`;
+      frameEl.innerHTML = `<div class="muted" style="font-size:12.5px; padding:12px;">El archivo adjunto no pudo descargarse aún o supera el límite de la nube gratuita.</div>`;
     }
   }
 }
