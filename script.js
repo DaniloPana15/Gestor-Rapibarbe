@@ -1,4 +1,5 @@
-const INITIAL_DATA = { clients: [], movs: [], inv: [], invoices: [] };
+const INITIAL_DATA = { clients: [], movs: [], inv: [], invoices: [], trash: [] };
+const TRASH_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 const STORAGE_KEY = 'rapibarbe_db_v3';
 const CONFIG_KEY = 'rapibarbe_config_v2';
@@ -62,8 +63,11 @@ const TASK_CATEGORIES = {
   ADMIN:     { key: 'ADMIN',     label: '🧾 Administración' }
 };
 
-let db = { clients: [], movs: [], inv: [], orders: [], tasks: [], invoices: [] };
+let db = { clients: [], movs: [], inv: [], orders: [], tasks: [], invoices: [], trash: [] };
 let config = { pin: '1234', cloudKey: '', cloudBin: '', geminiKey: '' };
+let activeTrashFilter = 'TODOS';
+let pendingTrashConfirmAction = null;
+let trashCountdownTimer = null;
 let activeRouteFilter = 'TODOS';
 let activeOrderFilter = 'PENDIENTE';
 let activeOrderViewMode = 'TABLE';
@@ -295,7 +299,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }, 12000);
 
+  setInterval(() => {
+    purgeExpiredTrashItems({ silent: true });
+  }, 60000);
+
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      purgeExpiredTrashItems({ silent: true });
+    }
     if (!config.cloudKey || !config.cloudBin) return;
     if (document.visibilityState === 'hidden') {
       flushPendingOnPageExit();
@@ -542,6 +553,19 @@ function ensureDbArrays() {
   if (!Array.isArray(db.invoices)) db.invoices = [];
   else {
     db.invoices.forEach(inv => normalizeInvoiceRecord(inv));
+  }
+  if (!Array.isArray(db.trash)) db.trash = [];
+  else {
+    db.trash = db.trash.filter(tr => tr && typeof tr === 'object' && tr.type && tr.data).map(tr => {
+      const delAt = Number(tr.deletedAt) || Date.now();
+      const expAt = Number(tr.expiresAt) || (delAt + TRASH_RETENTION_MS);
+      return {
+        ...tr,
+        trashId: tr.trashId || ('TRASH-' + delAt + '-' + Math.random().toString(36).slice(2, 6)),
+        deletedAt: delAt,
+        expiresAt: expAt
+      };
+    });
   }
   ensureDbMeta(db);
 }
@@ -839,6 +863,33 @@ function stripHeavyMediaFromDb(targetDb = db) {
       if (inv.previewText) delete inv.previewText;
     });
   }
+  if (Array.isArray(targetDb.trash)) {
+    targetDb.trash.forEach(tr => {
+      if (!tr || !tr.data || typeof tr.data !== 'object') return;
+      if (tr.type === 'PRODUCT') {
+        if (tr.data.foto) {
+          tr.data.hasPhoto = true;
+          delete tr.data.foto;
+        }
+        if (tr.data.thumb && tr.data.thumb.length > 3500) {
+          tr.data.hasPhoto = true;
+          delete tr.data.thumb;
+        }
+      } else if (tr.type === 'TASK') {
+        if (Array.isArray(tr.data.images)) {
+          if (tr.data.images.length > 0) {
+            tr.data.hasImages = true;
+            tr.data.imageCount = tr.data.images.length;
+          }
+          delete tr.data.images;
+        }
+      } else if (tr.type === 'INVOICE') {
+        if (tr.data.fileDataUrl) delete tr.data.fileDataUrl;
+        if (tr.data.previewTableHtml) delete tr.data.previewTableHtml;
+        if (tr.data.previewText) delete tr.data.previewText;
+      }
+    });
+  }
 }
 
 function buildCloudSafePayload(sourceDb = db) {
@@ -866,6 +917,10 @@ function buildCloudSafePayload(sourceDb = db) {
       delete copy.previewText;
       return copy;
     }) : [],
+    trash: Array.isArray(sourceDb.trash) ? sourceDb.trash.map(tr => ({
+      ...tr,
+      data: tr && tr.data ? { ...tr.data } : {}
+    })) : [],
     _sync: sourceDb._sync ? { ...sourceDb._sync } : { rev: 0, deviceId: getDeviceId(), updatedAt: '' },
     _media: sourceDb._media ? {
       version: 1,
@@ -884,6 +939,14 @@ function buildCloudSafePayload(sourceDb = db) {
         }
         return slim;
       });
+      if (Array.isArray(clone.trash)) {
+        clone.trash = clone.trash.map(tr => {
+          if (tr?.type === 'PRODUCT' && tr?.data?.thumb) {
+            return { ...tr, data: { ...tr.data, hasPhoto: true, thumb: undefined } };
+          }
+          return tr;
+        });
+      }
     }
   } catch (e) {}
   return clone;
@@ -1114,6 +1177,70 @@ async function autoEnqueueUnsyncedLocalMedia() {
           if (!dirtyMediaMap.has(key)) {
             enqueueMediaSync(key, false);
             enqueued++;
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(db.trash)) {
+    for (const tr of db.trash) {
+      if (!tr || !tr.data) continue;
+      if (tr.type === 'PRODUCT' && tr.data.codigo) {
+        const code = String(tr.data.codigo).trim().toUpperCase();
+        const rec = invPhotoCache.get(code) || (tr.data.hasPhoto ? await idbGet(MEDIA_STORE_PHOTOS, code) : null);
+        if (rec && (rec.fullDataUrl || rec.thumbDataUrl)) {
+          invPhotoCache.set(code, rec);
+          const key = 'INV::' + code;
+          const meta = mediaItems[key];
+          const localTs = Number(rec.updatedAt) || 0;
+          const syncedRev = Number(syncedMediaRevs[key]) || 0;
+          const alreadyInCloud = Boolean(meta && !meta.d && (meta.b || (Array.isArray(meta.c) && meta.c.length)));
+          const deletedMoreRecentlyInCloud = Boolean(meta && meta.d && Number(meta.r || 0) >= localTs && localTs > 0);
+          if (!deletedMoreRecentlyInCloud && (!alreadyInCloud || (localTs > syncedRev && localTs > Number(meta?.r || 0)))) {
+            if (!dirtyMediaMap.has(key)) {
+              enqueueMediaSync(key, false);
+              enqueued++;
+            }
+          }
+        }
+      } else if (tr.type === 'TASK' && tr.data.id) {
+        const t = tr.data;
+        const rec = taskPhotoCache.has(t.id)
+          ? { images: taskPhotoCache.get(t.id), updatedAt: Number(t.updatedAt) || Date.now() }
+          : (t.hasImages ? await idbGet(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + t.id) : null);
+        const imgs = rec && Array.isArray(rec.images) ? rec.images : [];
+        if (imgs.length > 0) {
+          taskPhotoCache.set(t.id, imgs);
+          const key = TASK_IDB_PREFIX + t.id;
+          const meta = mediaItems[key];
+          const localTs = Number(rec.updatedAt) || Number(t.updatedAt) || 0;
+          const syncedRev = Number(syncedMediaRevs[key]) || 0;
+          const alreadyInCloud = Boolean(meta && !meta.d && (meta.b || (Array.isArray(meta.c) && meta.c.length)));
+          const deletedMoreRecentlyInCloud = Boolean(meta && meta.d && Number(meta.r || 0) >= localTs && localTs > 0);
+          if (!deletedMoreRecentlyInCloud && (!alreadyInCloud || (localTs > syncedRev && localTs > Number(meta?.r || 0)))) {
+            if (!dirtyMediaMap.has(key)) {
+              enqueueMediaSync(key, false);
+              enqueued++;
+            }
+          }
+        }
+      } else if (tr.type === 'INVOICE' && tr.data.id) {
+        const inv = tr.data;
+        const rec = invoiceFileCache.get(inv.id) || (inv.hasFile ? await idbGet(MEDIA_STORE_INVOICES, inv.id) : null);
+        if (rec && (rec.dataUrl || rec.previewText || rec.previewTableHtml)) {
+          invoiceFileCache.set(inv.id, rec);
+          const key = 'FAC::' + inv.id;
+          const meta = mediaItems[key];
+          const localTs = Number(rec.updatedAt) || Number(inv.updatedAt) || 0;
+          const syncedRev = Number(syncedMediaRevs[key]) || 0;
+          const alreadyInCloud = Boolean(meta && !meta.d && (meta.b || (Array.isArray(meta.c) && meta.c.length)));
+          const deletedMoreRecentlyInCloud = Boolean(meta && meta.d && Number(meta.r || 0) >= localTs && localTs > 0);
+          if (!deletedMoreRecentlyInCloud && (!alreadyInCloud || (localTs > syncedRev && localTs > Number(meta?.r || 0)))) {
+            if (!dirtyMediaMap.has(key)) {
+              enqueueMediaSync(key, false);
+              enqueued++;
+            }
           }
         }
       }
@@ -1651,12 +1778,16 @@ function loadLocalData() {
       db = JSON.parse(saved);
       ensureDbArrays();
       stripHeavyMediaFromDb(db);
+      const purged = purgeExpiredTrashItemsCore(Date.now(), false);
+      if (purged > 0) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+      }
     } catch (e) {
-      db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [] };
+      db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
       ensureDbArrays();
     }
   } else {
-    db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [] };
+    db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
     ensureDbArrays();
     localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
   }
@@ -1967,12 +2098,14 @@ async function syncFromCloud(silent = false) {
 
       db = remoteRecord;
       ensureDbArrays();
+      const purgedRemote = purgeExpiredTrashItemsCore(Date.now(), false);
       stripHeavyMediaFromDb(db);
       await hydrateMediaFromIdb();
       await pullMissingMediaFromCloud();
       await migrateLegacyInvPhotosToIdb();
       localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
       if (remoteRev > 0) setLastConfirmedCloudRev(remoteRev);
+      if (purgedRemote > 0) setPendingCloudSyncFlag(true);
       renderAll();
       markSyncSuccess('Nube actualizada ✓');
       if (!silent) showToast('☁️ Datos y multimedia descargados desde la nube');
@@ -2397,6 +2530,11 @@ function renderAll() {
   renderInventory();
   renderInvoices();
   populateDatalists();
+  if (typeof updateTrashBadges === 'function') updateTrashBadges();
+  const trashModal = document.getElementById('trash-modal');
+  if (trashModal && trashModal.style.display === 'flex' && typeof renderTrashModal === 'function') {
+    renderTrashModal();
+  }
 }
 
 function updateRedBadge(id, count) {
@@ -3063,9 +3201,9 @@ function resetEditOpModalForm() {
 function deleteFromEditOpModal() {
   const id = document.getElementById('edit-op-id').value;
   const wasOrder = document.getElementById('edit-op-was-order').value === '1';
-  closeModal('edit-op-modal');
-  if (wasOrder) deleteOrder(id);
-  else deleteMovement(id);
+  const onDone = () => closeModal('edit-op-modal');
+  if (wasOrder) deleteOrder(id, onDone);
+  else deleteMovement(id, onDone);
 }
 
 /* --- GESTOR MINIMALISTA DE TAREAS (SIN CLIENTES, CON CATEGORÍA, ETIQUETAS Y TIMESTAMPS) --- */
@@ -3613,16 +3751,20 @@ async function toggleTaskDone(id) {
   showToast(t.done ? '✔ Tarea completada' : 'Tarea marcada como pendiente');
 }
 
-async function deleteScheduledTask(id) {
-  if (!confirm('¿Eliminar esta tarea?')) return;
+function deleteScheduledTask(id) {
   const target = (db.tasks || []).find(x => x.id === id);
-  const hadMedia = Boolean(target?.hasImages || taskPhotoCache.has(id) || hasCloudMediaEntry(TASK_IDB_PREFIX + id));
-  db.tasks = db.tasks.filter(x => x.id !== id);
-  taskPhotoCache.delete(id);
-  await idbDelete(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + id);
-  if (hadMedia) enqueueMediaSync(TASK_IDB_PREFIX + id, true);
-  await persistData();
-  showToast('Tarea eliminada');
+  if (!target) return;
+  openTrashConfirmModal({
+    typeLabel: '📌 Tarea / Agenda',
+    itemTitle: target.titulo || 'Tarea sin título',
+    itemSub: `${target.fecha || ''}${target.categoria ? ' · ' + target.categoria : ''}`,
+    question: '¿Estás seguro de borrar esta tarea y ponerla en la papelera?',
+    onConfirm: async () => {
+      moveTaskToTrash(target.id);
+      await persistData();
+      showToast('🗑️ Tarea movida a la papelera (24h)');
+    }
+  });
 }
 
 function renderAgenda() {
@@ -7183,28 +7325,28 @@ async function saveMovement(e) {
   }
 }
 
-function deleteMovement(id) {
-  if (!confirm('¿Eliminar este movimiento? Se recalculará el saldo y se devolverá el stock si tenía productos.')) return;
-  const mov = db.movs.find(m => m.id === id);
-  if (mov) {
-    const normTipo = normalizeOpType(mov.tipo);
-    if (mov.items && mov.items.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'PAGO FACTURA') {
-      mov.items.forEach(it => {
-        applyInventoryStockDelta(it.codigo, Number(it.qty));
-      });
+function deleteMovement(id, onConfirmed = null) {
+  const mov = (db.movs || []).find(m => m.id === id);
+  if (!mov) return;
+  const normTipo = normalizeOpType(mov.tipo);
+  const willRevertStock = Boolean(mov.items && mov.items.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'PAGO FACTURA');
+  const extraParts = [];
+  if (willRevertStock) extraParts.push('Se devolverá el stock descontado y se recalculará el saldo.');
+  else extraParts.push('Se recalculará el saldo correspondiente al quitar este movimiento.');
+
+  openTrashConfirmModal({
+    typeLabel: `💸 Operación (${mov.tipo || 'Movimiento'})`,
+    itemTitle: `${mov.barberia || 'Sin cliente'}${mov.barbero ? ' · ' + mov.barbero : ''} — ${fmtMoney(mov.monto)}`,
+    itemSub: `${mov.fecha || ''} · ${mov.detalle || 'Sin detalle'}`,
+    question: '¿Estás seguro de borrar este movimiento y ponerlo en la papelera?',
+    extraWarning: extraParts.join(' '),
+    onConfirm: async () => {
+      moveMovementToTrash(id);
+      if (typeof onConfirmed === 'function') onConfirmed();
+      await persistData();
+      showToast('🗑️ Movimiento movido a la papelera (24h)');
     }
-    if (normTipo === 'PAGO FACTURA' && mov.invoiceId) {
-      const inv = (db.invoices || []).find(x => x.id === mov.invoiceId);
-      if (inv) {
-        inv.montoPagado = Math.max(0, (Number(inv.montoPagado) || 0) - (Number(mov.monto) || 0));
-        inv.condicion = 'CREDITO';
-        normalizeInvoiceRecord(inv);
-      }
-    }
-  }
-  db.movs = db.movs.filter(m => m.id !== id);
-  persistData();
-  showToast('Movimiento eliminado y saldos actualizados');
+  });
 }
 
 function setReportZoneFilter(zone) {
@@ -8034,17 +8176,23 @@ async function setOrderStatus(orderId, targetStatus) {
   else showToast('Estado de pedido actualizado');
 }
 
-function deleteOrder(id) {
-  if (!confirm('¿Eliminar este pedido?')) return;
+function deleteOrder(id, onConfirmed = null) {
   const ord = (db.orders || []).find(o => o.id === id);
-  if (ord && (ord.stockDeducted || ord.estado === 'ENTREGADO') && ord.items && ord.items.length) {
-    ord.items.forEach(it => {
-      applyInventoryStockDelta(it.codigo, Number(it.qty));
-    });
-  }
-  db.orders = db.orders.filter(o => o.id !== id);
-  persistData();
-  showToast('Pedido eliminado');
+  if (!ord) return;
+  const willRevertStock = Boolean((ord.stockDeducted || ord.estado === 'ENTREGADO') && ord.items && ord.items.length);
+  openTrashConfirmModal({
+    typeLabel: '📋 Pedido',
+    itemTitle: `${String(ord.cliente || 'Cliente').replace('|', ' · ')} — ${fmtMoney(ord.total)}`,
+    itemSub: `${ord.fecha || ''} · Estado: ${ord.estado || 'PENDIENTE'}`,
+    question: '¿Estás seguro de borrar este pedido y ponerlo en la papelera?',
+    extraWarning: willRevertStock ? 'Como ya estaba entregado, se devolverá el stock al moverlo a la papelera.' : '',
+    onConfirm: async () => {
+      moveOrderToTrash(id);
+      if (typeof onConfirmed === 'function') onConfirmed();
+      await persistData();
+      showToast('🗑️ Pedido movido a la papelera (24h)');
+    }
+  });
 }
 
 /* --- CLIENTES (FILTRADO AVANZADO, CREAR, EDITAR, DEUDA BASE Y ELIMINAR) --- */
@@ -8628,7 +8776,7 @@ function saveClient(e) {
 }
 
 function deleteClient(id) {
-  const c = db.clients.find(x => x.id === id);
+  const c = (db.clients || []).find(x => x.id === id);
   if (!c) return;
   const b1 = (c.barberia || '').trim().toUpperCase();
   const b2 = (c.barbero || '').trim().toUpperCase();
@@ -8640,12 +8788,22 @@ function deleteClient(id) {
     return (parts[0] || '').trim().toUpperCase() === b1 && (!b2 || (parts[1] || '').trim().toUpperCase() === b2);
   }).length;
   const extraMsg = (linkedMovs || linkedOrders)
-    ? `\n\nTiene ${linkedMovs} operación(es) y ${linkedOrders} pedido(s) en el historial (se conservarán como registro histórico).`
+    ? `Tiene ${linkedMovs} operación(es) y ${linkedOrders} pedido(s) en el historial (se conservarán como registro histórico).`
     : '';
-  if (!confirm(`¿Eliminar a ${c.barberia} (${c.barbero}) del directorio?${extraMsg}`)) return;
-  db.clients = db.clients.filter(x => x.id !== id);
-  persistData();
-  showToast('Cliente eliminado');
+  const tier = getClientTierMeta(c);
+
+  openTrashConfirmModal({
+    typeLabel: '👥 Cliente',
+    itemTitle: `${c.barberia || 'Sin nombre'}${c.barbero ? ' · ' + c.barbero : ''}`,
+    itemSub: `${c.zona || 'Sin zona'} · ${tier.emoji} Nivel ${tier.label}`,
+    question: '¿Estás seguro de borrar este cliente y ponerlo en la papelera?',
+    extraWarning: extraMsg,
+    onConfirm: async () => {
+      moveClientToTrash(id);
+      await persistData();
+      showToast('🗑️ Cliente movido a la papelera (24h)');
+    }
+  });
 }
 
 /* --- INVENTARIO (FOTOS, CARGA RÁPIDA/LOTE IA, IMPORTADOR ANTI-DUPLICADOS, TARJETAS MÓVILES) --- */
@@ -10502,13 +10660,9 @@ function applySingleInvActionToDb(act) {
       || findExactInventoryMatch(act.nombre, act.targetCodigo)
       || findBestInventoryMatch(act.nombre);
     if (!prod) return { ok: false, reason: `No se encontró "${act.nombre || act.targetCodigo || 'producto'}" para eliminar.` };
-    const delCode = String(prod.codigo || '').trim().toUpperCase();
-    const hadPhoto = Boolean(prod.hasPhoto || invPhotoCache.has(delCode) || hasCloudMediaEntry('INV::' + delCode));
-    db.inv = db.inv.filter(p => p.codigo !== prod.codigo);
-    invPhotoCache.delete(delCode);
-    idbDelete(MEDIA_STORE_PHOTOS, delCode);
-    if (hadPhoto) enqueueMediaSync('INV::' + delCode, true);
-    return { ok: true, msg: `Eliminado ${prod.producto}` };
+    const moved = moveProductToTrash(prod.codigo);
+    if (!moved) return { ok: false, reason: `No se pudo mover "${prod.producto}" a la papelera.` };
+    return { ok: true, msg: `Enviado a papelera: ${prod.producto}` };
   }
 
   return { ok: false, reason: 'Acción no reconocida' };
@@ -10516,19 +10670,37 @@ function applySingleInvActionToDb(act) {
 
 async function confirmInvQuickSinglePreview() {
   if (!invQuickSingleDraft) return;
-  const res = applySingleInvActionToDb(invQuickSingleDraft);
-  if (!res.ok) {
-    showToast(`⚠️ ${res.reason}`);
+  const execConfirm = async () => {
+    const res = applySingleInvActionToDb(invQuickSingleDraft);
+    if (!res.ok) {
+      showToast(`⚠️ ${res.reason}`);
+      return;
+    }
+    dismissInvQuickSinglePreview();
+    const voiceEl = document.getElementById('inv-voice-input');
+    if (voiceEl) voiceEl.value = '';
+    const hintEl = document.getElementById('inv-drop-hint-text');
+    if (hintEl) hintEl.textContent = 'Ingresá stock, cambiá precios, creá productos o eliminá (con detección anti-duplicados)';
+    await persistData();
+    showInvStockFeedback(`✅ ${res.msg}`);
+    showToast(`✅ ${res.msg}`);
+  };
+
+  if (normalizeInvActionType(invQuickSingleDraft.tipo) === 'ELIMINAR') {
+    const prod = (invQuickSingleDraft.targetCodigo ? db.inv.find(p => p.codigo === invQuickSingleDraft.targetCodigo) : null)
+      || findExactInventoryMatch(invQuickSingleDraft.nombre, invQuickSingleDraft.targetCodigo)
+      || findBestInventoryMatch(invQuickSingleDraft.nombre);
+    openTrashConfirmModal({
+      typeLabel: '📦 Artículo de Stock',
+      itemTitle: prod ? `${prod.producto} (${prod.codigo})` : (invQuickSingleDraft.nombre || invQuickSingleDraft.targetCodigo || 'Artículo'),
+      itemSub: prod ? `Stock actual: ${prod.stock} · Venta: ${fmtMoney(prod.venta)}` : '',
+      question: '¿Estás seguro de borrar este artículo y ponerlo en la papelera?',
+      onConfirm: execConfirm
+    });
     return;
   }
-  dismissInvQuickSinglePreview();
-  const voiceEl = document.getElementById('inv-voice-input');
-  if (voiceEl) voiceEl.value = '';
-  const hintEl = document.getElementById('inv-drop-hint-text');
-  if (hintEl) hintEl.textContent = 'Ingresá stock, cambiá precios, creá productos o eliminá (con detección anti-duplicados)';
-  await persistData();
-  showInvStockFeedback(`✅ ${res.msg}`);
-  showToast(`✅ ${res.msg}`);
+
+  await execConfirm();
 }
 
 function renderInvBatchReview(actions) {
@@ -10756,30 +10928,47 @@ function closeInvBatchReview() {
 
 async function applyAllInvBatchActions() {
   if (!invPendingBatchOps.length) return;
-  let okCount = 0;
-  const errors = [];
+  const execBatch = async () => {
+    let okCount = 0;
+    const errors = [];
 
-  for (const act of invPendingBatchOps) {
-    const res = applySingleInvActionToDb(act);
-    if (res.ok) okCount++;
-    else errors.push(res.reason);
+    for (const act of invPendingBatchOps) {
+      const res = applySingleInvActionToDb(act);
+      if (res.ok) okCount++;
+      else errors.push(res.reason);
+    }
+
+    if (okCount > 0) {
+      closeInvBatchReview();
+      const voiceEl = document.getElementById('inv-voice-input');
+      if (voiceEl) voiceEl.value = '';
+      const hintEl = document.getElementById('inv-drop-hint-text');
+      if (hintEl) hintEl.textContent = 'Ingresá stock, cambiá precios, creá productos o eliminá (con detección anti-duplicados)';
+      await persistData();
+      const msg = errors.length
+        ? `✅ ${okCount} acciones aplicadas (${errors.length} sin coincidencia)`
+        : `✅ ${okCount} cambios aplicados al stock`;
+      showInvStockFeedback(msg);
+      showToast(msg);
+    } else {
+      showToast(`⚠️ ${errors[0] || 'No se pudo aplicar ninguna acción'}`);
+    }
+  };
+
+  const deleteOps = invPendingBatchOps.filter(a => normalizeInvActionType(a.tipo) === 'ELIMINAR');
+  if (deleteOps.length > 0) {
+    const names = deleteOps.map(a => a.nombre || a.targetCodigo || 'Artículo').slice(0, 4).join(', ');
+    openTrashConfirmModal({
+      typeLabel: `📦 Lote con ${deleteOps.length} eliminación(es)`,
+      itemTitle: deleteOps.length > 4 ? `${names} y ${deleteOps.length - 4} más` : names,
+      itemSub: `Total de acciones en el lote: ${invPendingBatchOps.length}`,
+      question: '¿Estás seguro de borrar los artículos marcados y ponerlos en la papelera?',
+      onConfirm: execBatch
+    });
+    return;
   }
 
-  if (okCount > 0) {
-    closeInvBatchReview();
-    const voiceEl = document.getElementById('inv-voice-input');
-    if (voiceEl) voiceEl.value = '';
-    const hintEl = document.getElementById('inv-drop-hint-text');
-    if (hintEl) hintEl.textContent = 'Ingresá stock, cambiá precios, creá productos o eliminá (con detección anti-duplicados)';
-    await persistData();
-    const msg = errors.length
-      ? `✅ ${okCount} acciones aplicadas (${errors.length} sin coincidencia)`
-      : `✅ ${okCount} cambios aplicados al stock`;
-    showInvStockFeedback(msg);
-    showToast(msg);
-  } else {
-    showToast(`⚠️ ${errors[0] || 'No se pudo aplicar ninguna acción'}`);
-  }
+  await execBatch();
 }
 
 /* --- IMPORTADOR / REEMPLAZO MASIVO ANTI-DUPLICADOS --- */
@@ -11587,9 +11776,10 @@ async function saveProduct(e) {
   await persistData();
 }
 
-function deleteProduct(codigo) {
-  const prod = db.inv.find(x => x.codigo === codigo);
+function deleteProduct(codigo, onConfirmed = null) {
+  const prod = (db.inv || []).find(x => x.codigo === codigo);
   if (!prod) return false;
+  const isCombo = isInvCombo(prod);
   const cleanCode = String(prod.codigo || '').trim().toUpperCase();
   const pendingOrdersCount = (db.orders || []).filter(o =>
     (o.estado || 'PENDIENTE') !== 'ENTREGADO' &&
@@ -11597,39 +11787,31 @@ function deleteProduct(codigo) {
     o.items.some(it => String(it.codigo || '').toUpperCase() === cleanCode)
   ).length;
 
-  const confirmMsg = pendingOrdersCount > 0
-    ? `⚠️ "${prod.producto}" (${prod.codigo}) figura en ${pendingOrdersCount} pedido(s) pendiente(s). Si lo eliminás, los movimientos históricos conservarán su registro.\n\n¿Eliminar artículo del inventario?`
-    : `¿Eliminar "${prod.producto}" (${prod.codigo}) del inventario?`;
-  if (!confirm(confirmMsg)) return false;
+  const extraMsg = pendingOrdersCount > 0
+    ? `Figura en ${pendingOrdersCount} pedido(s) pendiente(s). Si lo movés a papelera, los movimientos históricos conservarán su registro.`
+    : '';
 
-  db.inv = db.inv.filter(x => x.codigo !== codigo);
-  (db.inv || []).forEach(c => {
-    if (isInvCombo(c) && Array.isArray(c.components)) {
-      c.components = c.components.filter(comp => String(comp.codigo || '').toUpperCase() !== cleanCode);
+  openTrashConfirmModal({
+    typeLabel: isCombo ? '📦 Combo de Stock' : '📦 Artículo de Stock',
+    itemTitle: `${prod.producto} (${prod.codigo})`,
+    itemSub: `Stock: ${getEffectiveInvStock(prod)} · Venta: ${fmtMoney(prod.venta)}`,
+    question: `¿Estás seguro de borrar este ${isCombo ? 'combo' : 'artículo'} y ponerlo en la papelera?`,
+    extraWarning: extraMsg,
+    onConfirm: async () => {
+      moveProductToTrash(codigo);
+      if (typeof onConfirmed === 'function') onConfirmed();
+      await persistData();
+      showInvStockFeedback(`🗑️ Enviado a papelera (${prod.producto})`);
+      showToast('🗑️ Artículo movido a la papelera (24h)');
     }
   });
-  currentCart = currentCart.filter(it => String(it.codigo || '').toUpperCase() !== cleanCode);
-  editOpCart = editOpCart.filter(it => String(it.codigo || '').toUpperCase() !== cleanCode);
-  if (typeof renderCart === 'function') renderCart();
-  if (typeof renderEditOpCart === 'function') renderEditOpCart(true);
-
-  const hadPhoto = Boolean(prod.hasPhoto || invPhotoCache.has(cleanCode) || hasCloudMediaEntry('INV::' + cleanCode));
-  invPhotoCache.delete(cleanCode);
-  idbDelete(MEDIA_STORE_PHOTOS, cleanCode);
-  if (hadPhoto) enqueueMediaSync('INV::' + cleanCode, true);
-  syncComboDerivedFields();
-  persistData();
-  showInvStockFeedback(`🗑️ Artículo eliminado (${prod.producto})`);
-  showToast('Artículo eliminado del inventario');
   return true;
 }
 
 function deleteProductFromModal() {
   const originalCode = document.getElementById('edit-prod-original-code')?.value;
   if (!originalCode) return;
-  if (deleteProduct(originalCode)) {
-    closeModal('product-modal');
-  }
+  deleteProduct(originalCode, () => closeModal('product-modal'));
 }
 
 /* --- COMBOS DINÁMICOS EN INVENTARIO (INTEGRADOS EN MODAL DE PRODUCTO) --- */
@@ -12915,14 +13097,17 @@ async function saveInvoice(e) {
 function deleteInvoice(id) {
   const inv = (db.invoices || []).find(x => x.id === id);
   if (!inv) return;
-  if (!confirm(`¿Eliminar la factura ${inv.numero} (${inv.empresa})?`)) return;
-  const hadFile = Boolean(inv.hasFile || invoiceFileCache.has(id) || hasCloudMediaEntry('FAC::' + id));
-  db.invoices = (db.invoices || []).filter(x => x.id !== id);
-  invoiceFileCache.delete(id);
-  idbDelete(MEDIA_STORE_INVOICES, id);
-  if (hadFile) enqueueMediaSync('FAC::' + id, true);
-  persistData();
-  showToast('Factura eliminada');
+  openTrashConfirmModal({
+    typeLabel: '🧾 Factura',
+    itemTitle: `${inv.numero || 'Sin N°'} — ${inv.empresa || 'Otra'}`,
+    itemSub: `${inv.fecha || ''} · Total: ${fmtMoney(inv.monto)} (${inv.estado || 'PAGADA'})`,
+    question: '¿Estás seguro de borrar esta factura y ponerla en la papelera?',
+    onConfirm: async () => {
+      moveInvoiceToTrash(id);
+      await persistData();
+      showToast('🗑️ Factura movida a la papelera (24h)');
+    }
+  });
 }
 
 async function openInvoiceAttachmentViewer(id) {
@@ -14030,6 +14215,584 @@ function showToast(msg) {
   t.textContent = msg;
   t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), 3200);
+}
+
+/* =====================================================
+   PAPELERA DE RECICLAJE UNIVERSAL (RETENCIÓN 24 HORAS)
+   ===================================================== */
+const TRASH_TYPE_META = {
+  CLIENT:   { label: '👥 Cliente',     short: 'Cliente' },
+  PRODUCT:  { label: '📦 Artículo',    short: 'Artículo' },
+  TASK:     { label: '📌 Tarea',       short: 'Tarea' },
+  MOVEMENT: { label: '💸 Operación',   short: 'Operación' },
+  ORDER:    { label: '📋 Pedido',      short: 'Pedido' },
+  INVOICE:  { label: '🧾 Factura',     short: 'Factura' }
+};
+
+function makeTrashId() {
+  return 'TRASH-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+}
+
+function pushTrashEntry(type, title, subtitle, data, meta = {}) {
+  ensureDbArrays();
+  const now = Date.now();
+  const entry = {
+    trashId: makeTrashId(),
+    type,
+    title: String(title || 'Elemento borrado'),
+    subtitle: String(subtitle || ''),
+    deletedAt: now,
+    expiresAt: now + TRASH_RETENTION_MS,
+    data: JSON.parse(JSON.stringify(data || {})),
+    meta: JSON.parse(JSON.stringify(meta || {}))
+  };
+  stripHeavyMediaFromDb({ trash: [entry] });
+  db.trash.unshift(entry);
+  return entry;
+}
+
+function moveClientToTrash(id) {
+  const idx = (db.clients || []).findIndex(x => x.id === id);
+  if (idx === -1) return null;
+  const c = db.clients[idx];
+  db.clients.splice(idx, 1);
+  const tier = getClientTierMeta(c);
+  return pushTrashEntry(
+    'CLIENT',
+    `${c.barberia || 'Sin barbería'}${c.barbero ? ' · ' + c.barbero : ''}`,
+    `${c.zona || 'Sin zona'} · ${tier.emoji} ${tier.label}`,
+    c
+  );
+}
+
+function moveProductToTrash(codigo) {
+  const cleanCode = String(codigo || '').trim().toUpperCase();
+  const idx = (db.inv || []).findIndex(x => String(x.codigo || '').trim().toUpperCase() === cleanCode);
+  if (idx === -1) return null;
+  const prod = db.inv[idx];
+  const isCombo = isInvCombo(prod);
+  const snapshot = JSON.parse(JSON.stringify(prod));
+
+  const comboRefs = [];
+  (db.inv || []).forEach(c => {
+    if (c.codigo !== prod.codigo && isInvCombo(c) && Array.isArray(c.components)) {
+      const removed = c.components.filter(comp => String(comp.codigo || '').toUpperCase() === cleanCode);
+      if (removed.length > 0) {
+        comboRefs.push({ comboCodigo: c.codigo, components: JSON.parse(JSON.stringify(removed)) });
+        c.components = c.components.filter(comp => String(comp.codigo || '').toUpperCase() !== cleanCode);
+      }
+    }
+  });
+
+  db.inv.splice(idx, 1);
+  currentCart = currentCart.filter(it => String(it.codigo || '').toUpperCase() !== cleanCode);
+  editOpCart = editOpCart.filter(it => String(it.codigo || '').toUpperCase() !== cleanCode);
+  if (typeof renderCart === 'function') renderCart();
+  if (typeof renderEditOpCart === 'function') renderEditOpCart(true);
+  syncComboDerivedFields();
+
+  return pushTrashEntry(
+    'PRODUCT',
+    `${prod.producto} (${prod.codigo})`,
+    `${isCombo ? 'Combo · ' : ''}Stock: ${getEffectiveInvStock(prod)} · Venta: ${fmtMoney(prod.venta)}`,
+    snapshot,
+    { comboRefs }
+  );
+}
+
+function moveTaskToTrash(id) {
+  const idx = (db.tasks || []).findIndex(x => x.id === id);
+  if (idx === -1) return null;
+  const t = db.tasks[idx];
+  db.tasks.splice(idx, 1);
+  return pushTrashEntry(
+    'TASK',
+    t.titulo || 'Tarea sin título',
+    `${t.fecha || ''}${t.categoria ? ' · ' + (TASK_CATEGORIES[t.categoria]?.label || t.categoria) : ''}${t.done ? ' · Completada' : ''}`,
+    t
+  );
+}
+
+function moveMovementToTrash(id) {
+  const idx = (db.movs || []).findIndex(m => m.id === id);
+  if (idx === -1) return null;
+  const mov = db.movs[idx];
+  const snapshot = JSON.parse(JSON.stringify(mov));
+  const normTipo = normalizeOpType(mov.tipo);
+  let stockReverted = false;
+  let invoicePaymentReverted = 0;
+
+  if (mov.items && mov.items.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'PAGO FACTURA') {
+    mov.items.forEach(it => {
+      applyInventoryStockDelta(it.codigo, Number(it.qty));
+    });
+    stockReverted = true;
+  }
+  if (normTipo === 'PAGO FACTURA' && mov.invoiceId) {
+    const inv = (db.invoices || []).find(x => x.id === mov.invoiceId);
+    if (inv) {
+      const prevPaid = Number(inv.montoPagado) || 0;
+      const revertAmt = Number(mov.monto) || 0;
+      inv.montoPagado = Math.max(0, prevPaid - revertAmt);
+      inv.condicion = 'CREDITO';
+      normalizeInvoiceRecord(inv);
+      invoicePaymentReverted = Math.min(prevPaid, revertAmt);
+    }
+  }
+
+  db.movs.splice(idx, 1);
+  return pushTrashEntry(
+    'MOVEMENT',
+    `${mov.barberia || 'Venta rápida'}${mov.barbero ? ' · ' + mov.barbero : ''} — ${fmtMoney(mov.monto)}`,
+    `${mov.fecha || ''} · ${mov.tipo || 'Operación'}${mov.detalle ? ' · ' + mov.detalle : ''}`,
+    snapshot,
+    { stockReverted, invoicePaymentReverted }
+  );
+}
+
+function moveOrderToTrash(id) {
+  const idx = (db.orders || []).findIndex(o => o.id === id);
+  if (idx === -1) return null;
+  const ord = db.orders[idx];
+  const snapshot = JSON.parse(JSON.stringify(ord));
+  let stockReverted = false;
+
+  if ((ord.stockDeducted || ord.estado === 'ENTREGADO') && ord.items && ord.items.length) {
+    ord.items.forEach(it => {
+      applyInventoryStockDelta(it.codigo, Number(it.qty));
+    });
+    stockReverted = true;
+  }
+
+  db.orders.splice(idx, 1);
+  return pushTrashEntry(
+    'ORDER',
+    `${String(ord.cliente || 'Cliente').replace('|', ' · ')} — ${fmtMoney(ord.total)}`,
+    `${ord.fecha || ''} · Estado: ${ord.estado || 'PENDIENTE'}`,
+    snapshot,
+    { stockReverted }
+  );
+}
+
+function moveInvoiceToTrash(id) {
+  const idx = (db.invoices || []).findIndex(x => x.id === id);
+  if (idx === -1) return null;
+  const inv = db.invoices[idx];
+  db.invoices.splice(idx, 1);
+  return pushTrashEntry(
+    'INVOICE',
+    `${inv.numero || 'Sin N°'} — ${inv.empresa || 'Otra'}`,
+    `${inv.fecha || ''} · ${fmtMoney(inv.monto)} · ${inv.estado || 'PAGADA'}`,
+    inv
+  );
+}
+
+function permanentlyDeleteTrashEntryMedia(entry) {
+  if (!entry || !entry.data) return;
+  if (entry.type === 'PRODUCT') {
+    const cleanCode = String(entry.data.codigo || '').trim().toUpperCase();
+    if (!cleanCode) return;
+    const stillActiveOrInTrash = (db.inv || []).some(p => String(p.codigo || '').trim().toUpperCase() === cleanCode)
+      || (db.trash || []).some(tr => tr !== entry && tr.type === 'PRODUCT' && String(tr.data?.codigo || '').trim().toUpperCase() === cleanCode);
+    if (!stillActiveOrInTrash) {
+      const hadPhoto = Boolean(entry.data.hasPhoto || invPhotoCache.has(cleanCode) || hasCloudMediaEntry('INV::' + cleanCode));
+      invPhotoCache.delete(cleanCode);
+      idbDelete(MEDIA_STORE_PHOTOS, cleanCode);
+      if (hadPhoto) enqueueMediaSync('INV::' + cleanCode, true);
+    }
+  } else if (entry.type === 'TASK') {
+    const tid = String(entry.data.id || '').trim();
+    if (!tid) return;
+    const stillActiveOrInTrash = (db.tasks || []).some(t => t.id === tid)
+      || (db.trash || []).some(tr => tr !== entry && tr.type === 'TASK' && tr.data?.id === tid);
+    if (!stillActiveOrInTrash) {
+      const hadMedia = Boolean(entry.data.hasImages || taskPhotoCache.has(tid) || hasCloudMediaEntry(TASK_IDB_PREFIX + tid));
+      taskPhotoCache.delete(tid);
+      idbDelete(MEDIA_STORE_PHOTOS, TASK_IDB_PREFIX + tid);
+      if (hadMedia) enqueueMediaSync(TASK_IDB_PREFIX + tid, true);
+    }
+  } else if (entry.type === 'INVOICE') {
+    const invId = String(entry.data.id || '').trim();
+    if (!invId) return;
+    const stillActiveOrInTrash = (db.invoices || []).some(x => x.id === invId)
+      || (db.trash || []).some(tr => tr !== entry && tr.type === 'INVOICE' && tr.data?.id === invId);
+    if (!stillActiveOrInTrash) {
+      const hadFile = Boolean(entry.data.hasFile || invoiceFileCache.has(invId) || hasCloudMediaEntry('FAC::' + invId));
+      invoiceFileCache.delete(invId);
+      idbDelete(MEDIA_STORE_INVOICES, invId);
+      if (hadFile) enqueueMediaSync('FAC::' + invId, true);
+    }
+  }
+}
+
+function purgeExpiredTrashItemsCore(nowMs = Date.now(), allowSyncFlag = true) {
+  if (!Array.isArray(db.trash) || db.trash.length === 0) return 0;
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const kept = [];
+  const expired = [];
+
+  for (const entry of db.trash) {
+    if (!entry || typeof entry !== 'object') continue;
+    const deletedAt = Number(entry.deletedAt) || 0;
+    const expiresAt = Number(entry.expiresAt) || (deletedAt + TRASH_RETENTION_MS);
+    if (now >= expiresAt || (deletedAt > 0 && (now - deletedAt) >= TRASH_RETENTION_MS)) {
+      expired.push(entry);
+    } else {
+      kept.push(entry);
+    }
+  }
+
+  if (expired.length === 0) return 0;
+  db.trash = kept;
+  expired.forEach(entry => permanentlyDeleteTrashEntryMedia(entry));
+  if (allowSyncFlag && expired.length > 0 && typeof setPendingCloudSyncFlag === 'function' && config.cloudKey && config.cloudBin) {
+    setPendingCloudSyncFlag(true);
+  }
+  return expired.length;
+}
+
+async function purgeExpiredTrashItems(options = {}) {
+  const purged = purgeExpiredTrashItemsCore(Date.now(), true);
+  if (purged > 0) {
+    await persistData();
+    if (!options.silent) {
+      showToast(`🗑️ Se eliminaron definitivamente ${purged} elemento(s) vencidos (24h)`);
+    }
+  }
+  return purged;
+}
+
+async function restoreTrashItem(trashId) {
+  const idx = (db.trash || []).findIndex(x => x.trashId === trashId);
+  if (idx === -1) return false;
+  const entry = db.trash[idx];
+  const item = JSON.parse(JSON.stringify(entry.data || {}));
+
+  if (entry.type === 'CLIENT') {
+    if ((db.clients || []).some(c => c.id === item.id)) {
+      item.id = 'CLI-' + Date.now();
+    }
+    item.categoria = normalizeClientTier(item.categoria);
+    db.clients.unshift(item);
+  } else if (entry.type === 'PRODUCT') {
+    const origCode = String(item.codigo || '').trim().toUpperCase();
+    const codeExists = (db.inv || []).some(p => String(p.codigo || '').trim().toUpperCase() === origCode);
+    const finalCode = (!origCode || codeExists) ? getNextProductCode(db.inv) : origCode;
+    item.codigo = finalCode;
+    const cached = invPhotoCache.get(origCode);
+    if (finalCode !== origCode && cached) {
+      const clonedRec = { ...cached, codigo: finalCode, updatedAt: Date.now() };
+      invPhotoCache.set(finalCode, clonedRec);
+      idbPut(MEDIA_STORE_PHOTOS, clonedRec);
+      enqueueMediaSync('INV::' + finalCode, false);
+    } else if (cached) {
+      item.hasPhoto = true;
+      if (cached.thumbDataUrl && cached.thumbDataUrl.length <= 3500) item.thumb = cached.thumbDataUrl;
+    }
+    db.inv.unshift(item);
+
+    const refs = Array.isArray(entry.meta?.comboRefs) ? entry.meta.comboRefs : [];
+    refs.forEach(ref => {
+      const combo = (db.inv || []).find(c => c.codigo === ref.comboCodigo && isInvCombo(c));
+      if (combo && Array.isArray(ref.components)) {
+        combo.components = combo.components || [];
+        ref.components.forEach(rc => {
+          const restoredComp = { ...rc, codigo: finalCode, producto: item.producto };
+          if (!combo.components.some(x => String(x.codigo || '').toUpperCase() === finalCode)) {
+            combo.components.push(restoredComp);
+          }
+        });
+      }
+    });
+    syncComboDerivedFields();
+  } else if (entry.type === 'TASK') {
+    if ((db.tasks || []).some(t => t.id === item.id)) {
+      item.id = 'TSK-' + Date.now();
+    }
+    item.categoria = normalizeTaskCategory(item.categoria, item.tipo);
+    item.tags = normalizeTaskTags(item.tags, (!item.tags && !item.categoria) ? item.tipo : '');
+    item.updatedAt = Date.now();
+    db.tasks.unshift(item);
+  } else if (entry.type === 'MOVEMENT') {
+    if ((db.movs || []).some(m => m.id === item.id)) {
+      item.id = 'MOV-' + Date.now();
+    }
+    const normTipo = normalizeOpType(item.tipo);
+    if (entry.meta?.stockReverted && Array.isArray(item.items) && item.items.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'PAGO FACTURA') {
+      item.items.forEach(it => {
+        applyInventoryStockDelta(it.codigo, -Number(it.qty));
+      });
+    }
+    if (entry.meta?.invoicePaymentReverted > 0 && item.invoiceId) {
+      const inv = (db.invoices || []).find(x => x.id === item.invoiceId);
+      if (inv) {
+        inv.montoPagado = (Number(inv.montoPagado) || 0) + Number(entry.meta.invoicePaymentReverted);
+        normalizeInvoiceRecord(inv);
+      }
+    }
+    db.movs.unshift(item);
+  } else if (entry.type === 'ORDER') {
+    if ((db.orders || []).some(o => o.id === item.id)) {
+      item.id = 'ORD-' + Date.now();
+    }
+    if (entry.meta?.stockReverted && Array.isArray(item.items) && item.items.length) {
+      item.items.forEach(it => {
+        applyInventoryStockDelta(it.codigo, -Number(it.qty));
+      });
+    }
+    db.orders.unshift(item);
+  } else if (entry.type === 'INVOICE') {
+    if ((db.invoices || []).some(x => x.id === item.id)) {
+      item.id = 'FAC-' + Date.now();
+    }
+    normalizeInvoiceRecord(item);
+    db.invoices.unshift(item);
+  } else {
+    return false;
+  }
+
+  db.trash.splice(idx, 1);
+  await persistData();
+  renderTrashModal();
+  showToast(`♻️ Restaurado: ${entry.title}`);
+  return true;
+}
+
+function deleteTrashItemPermanently(trashId) {
+  const entry = (db.trash || []).find(x => x.trashId === trashId);
+  if (!entry) return;
+  const meta = TRASH_TYPE_META[entry.type] || { label: 'Elemento' };
+
+  openTrashConfirmModal({
+    modalTitle: '⛔ ¿Eliminar definitivamente?',
+    typeLabel: meta.label,
+    itemTitle: entry.title,
+    itemSub: entry.subtitle,
+    question: '¿Estás seguro de eliminarlo definitivamente ahora?',
+    retentionText: '⚠️ Esta acción es irreversible: no se podrá recuperar ni restaurar luego.',
+    confirmBtnText: '⛔ Sí, eliminar definitivamente',
+    onConfirm: async () => {
+      const idx = (db.trash || []).findIndex(x => x.trashId === trashId);
+      if (idx !== -1) {
+        const [removed] = db.trash.splice(idx, 1);
+        permanentlyDeleteTrashEntryMedia(removed);
+        await persistData();
+        renderTrashModal();
+        showToast('Eliminado definitivamente');
+      }
+    }
+  });
+}
+
+function emptyTrashNow() {
+  const count = (db.trash || []).length;
+  if (!count) return;
+  openTrashConfirmModal({
+    modalTitle: '⛔ ¿Vaciar toda la Papelera?',
+    typeLabel: `🗑️ ${count} elemento(s) en papelera`,
+    itemTitle: `Se eliminarán definitivamente los ${count} elemento(s)`,
+    itemSub: 'Incluye clientes, artículos, tareas, operaciones, pedidos y facturas borrados.',
+    question: '¿Estás seguro de vaciar la papelera por completo?',
+    retentionText: '⚠️ Todos estos elementos y sus fotos/adjuntos asociados se perderán de forma permanente.',
+    confirmBtnText: '⛔ Sí, vaciar papelera',
+    onConfirm: async () => {
+      const all = [...(db.trash || [])];
+      db.trash = [];
+      all.forEach(entry => permanentlyDeleteTrashEntryMedia(entry));
+      await persistData();
+      renderTrashModal();
+      showToast('🗑️ Papelera vaciada definitivamente');
+    }
+  });
+}
+
+function formatTrashRemaining(expiresAt, nowMs = Date.now()) {
+  const diff = Math.max(0, (Number(expiresAt) || 0) - nowMs);
+  if (diff <= 60000) return { text: 'Menos de 1 min', urgent: true };
+  const totalMins = Math.floor(diff / 60000);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  const text = hours > 0 ? `${hours}h ${String(mins).padStart(2, '0')}m` : `${mins}m`;
+  return { text, urgent: hours < 1 };
+}
+
+function updateTrashBadges() {
+  const count = Array.isArray(db.trash) ? db.trash.length : 0;
+  const topBadge = document.getElementById('trash-topbar-count');
+  if (topBadge) {
+    if (count > 0) {
+      topBadge.textContent = count > 99 ? '99+' : String(count);
+      topBadge.style.display = 'inline-block';
+    } else {
+      topBadge.style.display = 'none';
+    }
+  }
+  const settingsCnt = document.getElementById('trash-settings-count');
+  if (settingsCnt) settingsCnt.textContent = String(count);
+}
+
+function setTrashFilter(filter, btnEl) {
+  activeTrashFilter = filter || 'TODOS';
+  document.querySelectorAll('#trash-filter-bar .chip').forEach(c => c.classList.remove('active'));
+  if (btnEl) btnEl.classList.add('active');
+  else {
+    const m = document.querySelector(`#trash-filter-bar .chip[data-trash-filter="${activeTrashFilter}"]`);
+    if (m) m.classList.add('active');
+  }
+  renderTrashModal();
+}
+
+function renderTrashModal() {
+  const listEl = document.getElementById('trash-list');
+  if (!listEl) return;
+  ensureDbArrays();
+  updateTrashBadges();
+
+  const items = db.trash || [];
+  const counts = { TODOS: items.length, CLIENT: 0, PRODUCT: 0, TASK: 0, MOVEMENT: 0, ORDER: 0, INVOICE: 0 };
+  items.forEach(it => {
+    if (counts[it.type] !== undefined) counts[it.type]++;
+  });
+  Object.keys(counts).forEach(k => {
+    const el = document.getElementById('trash-cnt-' + k);
+    if (el) el.textContent = String(counts[k]);
+  });
+
+  const emptyBtn = document.getElementById('trash-empty-btn');
+  if (emptyBtn) emptyBtn.style.display = items.length > 0 ? 'inline-flex' : 'none';
+
+  const q = stripAccents(document.getElementById('trash-search')?.value || '').trim().toLowerCase();
+  const filtered = items
+    .filter(it => activeTrashFilter === 'TODOS' || it.type === activeTrashFilter)
+    .filter(it => {
+      if (!q) return true;
+      const haystack = stripAccents(`${it.title || ''} ${it.subtitle || ''} ${TRASH_TYPE_META[it.type]?.short || ''}`).toLowerCase();
+      return haystack.includes(q);
+    })
+    .sort((a, b) => (Number(b.deletedAt) || 0) - (Number(a.deletedAt) || 0));
+
+  if (!filtered.length) {
+    listEl.innerHTML = `
+      <div class="trash-empty-state">
+        <div class="trash-empty-icon">🗑️</div>
+        <div class="font-bold" style="color:#e2e8f0; font-size:14px;">${items.length ? 'Sin coincidencias en la papelera' : 'La papelera está vacía'}</div>
+        <div style="font-size:12.5px; max-width:380px; line-height:1.45;">
+          ${items.length ? 'Probá con otro filtro o búsqueda.' : 'Todo lo que borres (clientes, artículos, tareas, operaciones, pedidos o facturas) se guardará acá por 24 horas antes de eliminarse definitivamente.'}
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const now = Date.now();
+  listEl.innerHTML = filtered.map(it => {
+    const meta = TRASH_TYPE_META[it.type] || { label: 'Elemento' };
+    const rem = formatTrashRemaining(it.expiresAt, now);
+    const delDate = it.deletedAt ? new Date(it.deletedAt).toLocaleString('es-AR', {
+      day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
+    }) : '';
+    const safeId = escapeAttr(it.trashId);
+
+    return `
+      <div class="trash-row">
+        <div class="trash-row-main">
+          <div class="trash-row-meta">
+            <span class="trash-row-type">${meta.label}</span>
+            <span aria-hidden="true">·</span>
+            <span>Borrado: ${escapeAttr(delDate)}</span>
+            <span aria-hidden="true">·</span>
+            <span class="trash-row-countdown ${rem.urgent ? 'is-urgent' : ''}">⏳ Se elimina en ${rem.text}</span>
+          </div>
+          <div class="trash-row-title">${escapeAttr(it.title)}</div>
+          ${it.subtitle ? `<div class="trash-row-sub">${escapeAttr(it.subtitle)}</div>` : ''}
+        </div>
+        <div class="trash-row-actions">
+          <button type="button" class="btn-sm btn-pay" onclick="restoreTrashItem('${safeId}')">♻️ Restaurar</button>
+          <button type="button" class="btn-sm btn-danger-outline" onclick="deleteTrashItemPermanently('${safeId}')">✕ Borrar ya</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function openTrashModal() {
+  await purgeExpiredTrashItems({ silent: true });
+  const modal = document.getElementById('trash-modal');
+  if (!modal) return;
+  const searchEl = document.getElementById('trash-search');
+  if (searchEl) searchEl.value = '';
+  setTrashFilter('TODOS');
+  modal.style.display = 'flex';
+  if (trashCountdownTimer) clearInterval(trashCountdownTimer);
+  trashCountdownTimer = setInterval(() => {
+    const m = document.getElementById('trash-modal');
+    if (m && m.style.display === 'flex') {
+      purgeExpiredTrashItems({ silent: true }).then(() => renderTrashModal());
+    }
+  }, 30000);
+}
+
+function closeTrashModal() {
+  const modal = document.getElementById('trash-modal');
+  if (modal) modal.style.display = 'none';
+  if (trashCountdownTimer) {
+    clearInterval(trashCountdownTimer);
+    trashCountdownTimer = null;
+  }
+}
+
+function openTrashConfirmModal(opts = {}) {
+  const modal = document.getElementById('trash-confirm-modal');
+  if (!modal) {
+    if (typeof opts.onConfirm === 'function') opts.onConfirm();
+    return;
+  }
+  const titleEl = document.getElementById('trash-confirm-title');
+  const typeEl = document.getElementById('trash-confirm-type');
+  const nameEl = document.getElementById('trash-confirm-name');
+  const subEl = document.getElementById('trash-confirm-sub');
+  const qEl = document.getElementById('trash-confirm-question');
+  const extraEl = document.getElementById('trash-confirm-extra');
+  const retEl = document.getElementById('trash-confirm-retention');
+  const okBtn = document.getElementById('trash-confirm-ok-btn');
+
+  if (titleEl) titleEl.textContent = opts.modalTitle || '🗑️ ¿Mover a la Papelera?';
+  if (typeEl) typeEl.textContent = opts.typeLabel || 'Elemento';
+  if (nameEl) nameEl.textContent = opts.itemTitle || '';
+  if (subEl) {
+    subEl.textContent = opts.itemSub || '';
+    subEl.style.display = opts.itemSub ? 'block' : 'none';
+  }
+  if (qEl) qEl.textContent = opts.question || '¿Estás seguro de borrarlo y ponerlo en la papelera?';
+  if (extraEl) {
+    extraEl.textContent = opts.extraWarning || '';
+    extraEl.style.display = opts.extraWarning ? 'block' : 'none';
+  }
+  if (retEl) {
+    retEl.textContent = opts.retentionText || '⏳ Se guardará en la Papelera y se eliminará definitivamente en 24 horas. Podés restaurarlo antes si te arrepentís.';
+  }
+  if (okBtn) {
+    okBtn.textContent = opts.confirmBtnText || '🗑️ Sí, mover a Papelera';
+  }
+
+  pendingTrashConfirmAction = typeof opts.onConfirm === 'function' ? opts.onConfirm : null;
+  modal.style.display = 'flex';
+}
+
+function cancelTrashConfirmModal() {
+  pendingTrashConfirmAction = null;
+  const modal = document.getElementById('trash-confirm-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+async function confirmTrashModalAction() {
+  const fn = pendingTrashConfirmAction;
+  pendingTrashConfirmAction = null;
+  const modal = document.getElementById('trash-confirm-modal');
+  if (modal) modal.style.display = 'none';
+  if (typeof fn === 'function') {
+    await fn();
+  }
 }
 
 
