@@ -277,6 +277,7 @@ document.addEventListener('DOMContentLoaded', () => {
   toggleProductPicker();
   setupAudioDropzone();
   setupInvAudioDropzone();
+  setupGlobalImageDropSafety();
   renderCloudStatusPanel();
 
   document.addEventListener('click', (ev) => {
@@ -3194,12 +3195,97 @@ async function processProductPhotoVariants(fileOrDataUrl) {
   return { fullDataUrl, thumbDataUrl };
 }
 
-async function handleTaskImagesSelect(event, mode) {
-  const files = Array.from(event.target.files || []);
-  if (!files.length) return;
-  const targetArr = mode === 'edit' ? editTaskImages : newTaskImages;
+function isImageFile(file) {
+  if (!file) return false;
+  const type = String(file.type || '').toLowerCase();
+  if (type.startsWith('image/')) return true;
+  const name = String(file.name || '');
+  return /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif|svg)$/i.test(name);
+}
 
-  for (const file of files) {
+function hasDragFiles(event) {
+  const dt = event && event.dataTransfer;
+  if (!dt) return false;
+  if (dt.files && dt.files.length > 0) return true;
+  if (dt.types) {
+    try {
+      return Array.from(dt.types).includes('Files');
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function clearAllImageDragHighlights() {
+  if (typeof document === 'undefined' || !document.querySelectorAll) return;
+  document.querySelectorAll('.is-dragover, .is-photo-dragover').forEach(el => {
+    el.classList.remove('is-dragover', 'is-photo-dragover');
+  });
+}
+
+function setupGlobalImageDropSafety() {
+  if (typeof document === 'undefined') return;
+  document.addEventListener('dragover', (e) => {
+    if (hasDragFiles(e)) {
+      e.preventDefault();
+    }
+  });
+  document.addEventListener('drop', (e) => {
+    if (hasDragFiles(e)) {
+      e.preventDefault();
+    }
+    clearAllImageDragHighlights();
+  });
+  document.addEventListener('dragend', clearAllImageDragHighlights);
+  document.addEventListener('dragleave', (e) => {
+    if (!e.relatedTarget) clearAllImageDragHighlights();
+  });
+}
+
+function triggerChildFileInput(event, inputId) {
+  if (event && event.target && event.target.closest) {
+    if (event.target.closest('button, img, input, select, textarea, a')) return;
+  }
+  const input = document.getElementById(inputId);
+  if (input) input.click();
+}
+
+function handleImageDropzoneDragOver(event, zoneEl) {
+  if (!hasDragFiles(event)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  if (zoneEl && zoneEl.classList) zoneEl.classList.add('is-dragover');
+}
+
+function handleImageDropzoneDragLeave(event, zoneEl) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (!zoneEl || !zoneEl.classList) return;
+  if (event.relatedTarget && zoneEl.contains && zoneEl.contains(event.relatedTarget)) return;
+  zoneEl.classList.remove('is-dragover');
+}
+
+function extractDroppedImageFiles(event) {
+  const all = Array.from((event && event.dataTransfer && event.dataTransfer.files) || []);
+  const valid = all.filter(isImageFile);
+  const rejectedCount = all.length - valid.length;
+  if (rejectedCount > 0 && valid.length === 0) {
+    showToast('⚠️ Arrastrá un archivo de imagen (JPG, PNG, WEBP, etc.)');
+  } else if (rejectedCount > 0) {
+    showToast(`⚠️ Se omitieron ${rejectedCount} archivo(s) que no son imagen`);
+  }
+  return valid;
+}
+
+async function processTaskImageFiles(files, mode) {
+  const list = Array.from(files || []).filter(isImageFile);
+  if (!list.length) return 0;
+  const targetArr = mode === 'edit' ? editTaskImages : newTaskImages;
+  let added = 0;
+
+  for (const file of list) {
     if (targetArr.length >= 6) {
       showToast('Máximo 6 fotos por tarea');
       break;
@@ -3207,12 +3293,32 @@ async function handleTaskImagesSelect(event, mode) {
     try {
       const dataUrl = await compressTaskImage(file);
       targetArr.push(dataUrl);
+      added++;
     } catch (err) {
       console.error('Error procesando imagen:', err);
     }
   }
-  event.target.value = '';
   renderTaskImagePreviews(mode);
+  if (added > 0) {
+    showToast(`🖼️ ${added === 1 ? 'Foto agregada' : `${added} fotos agregadas`} a la tarea`);
+  }
+  return added;
+}
+
+async function handleTaskImagesSelect(event, mode) {
+  const files = Array.from((event && event.target && event.target.files) || []);
+  if (event && event.target) event.target.value = '';
+  if (!files.length) return;
+  await processTaskImageFiles(files, mode);
+}
+
+async function handleTaskImagesDrop(event, mode) {
+  event.preventDefault();
+  event.stopPropagation();
+  clearAllImageDragHighlights();
+  const files = extractDroppedImageFiles(event);
+  if (!files.length) return;
+  await processTaskImageFiles(files, mode);
 }
 
 function removeTaskImage(mode, idx) {
@@ -8644,9 +8750,10 @@ function getInvThumbSrc(item) {
 function renderInvThumbHtml(item) {
   const safeCode = escapeAttr(item.codigo);
   const thumbSrc = getInvThumbSrc(item);
+  const dropHandlers = `ondragenter="handleInvRowPhotoDragOver(event, this)" ondragover="handleInvRowPhotoDragOver(event, this)" ondragleave="handleInvRowPhotoDragLeave(event, this)" ondrop="handleQuickProductPhotoDrop(event, '${safeCode}', this)"`;
   if (thumbSrc) {
     return `
-      <button type="button" class="inv-thumb-btn" onclick="openProductLightbox('${safeCode}')" title="Tocar para ampliar foto" aria-label="Ver foto de ${escapeAttr(item.producto)}">
+      <button type="button" class="inv-thumb-btn" ${dropHandlers} onclick="openProductLightbox('${safeCode}')" title="Tocar para ampliar · Arrastrá una imagen para reemplazar" aria-label="Ver foto de ${escapeAttr(item.producto)}">
         <img src="${thumbSrc}" class="inv-thumb" alt="${escapeAttr(item.producto)}" />
         <span class="inv-thumb-zoom" aria-hidden="true">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="M8 11h6"/></svg>
@@ -8657,17 +8764,38 @@ function renderInvThumbHtml(item) {
   const hasCloudPhoto = hasCloudMediaEntry('INV::' + String(item.codigo || '').trim().toUpperCase());
   if (hasCloudPhoto) {
     return `
-      <button type="button" class="inv-thumb-placeholder inv-thumb-upload-btn" onclick="openProductLightbox('${safeCode}')" title="Descargar y ver foto desde la nube" aria-label="Ver foto de ${escapeAttr(item.producto)}">
+      <button type="button" class="inv-thumb-placeholder inv-thumb-upload-btn" ${dropHandlers} onclick="openProductLightbox('${safeCode}')" title="Tocar para ver foto desde la nube · Arrastrá una imagen para reemplazar" aria-label="Ver foto de ${escapeAttr(item.producto)}">
         <span style="font-size:15px; line-height:1;">☁️</span>
       </button>
     `;
   }
   return `
-    <button type="button" class="inv-thumb-placeholder inv-thumb-upload-btn" onclick="triggerQuickProductPhotoUpload('${safeCode}')" title="Tocar para subir foto rápido" aria-label="Subir foto de ${escapeAttr(item.producto)}">
+    <button type="button" class="inv-thumb-placeholder inv-thumb-upload-btn" ${dropHandlers} onclick="triggerQuickProductPhotoUpload('${safeCode}')" title="Tocar o arrastrar una imagen para subir foto" aria-label="Subir foto de ${escapeAttr(item.producto)}">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
       <span class="inv-thumb-add-dot">+</span>
     </button>
   `;
+}
+
+function handleInvRowPhotoDragOver(event, el) {
+  if (!hasDragFiles(event)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  if (el && el.classList && !el.classList.contains('is-photo-dragover')) {
+    document.querySelectorAll('.is-photo-dragover').forEach(node => {
+      if (node !== el) node.classList.remove('is-photo-dragover');
+    });
+    el.classList.add('is-photo-dragover');
+  }
+}
+
+function handleInvRowPhotoDragLeave(event, el) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (!el || !el.classList) return;
+  if (event.relatedTarget && el.contains && el.contains(event.relatedTarget)) return;
+  el.classList.remove('is-photo-dragover');
 }
 
 function triggerQuickProductPhotoUpload(codigo) {
@@ -8679,31 +8807,53 @@ function triggerQuickProductPhotoUpload(codigo) {
   }
 }
 
+async function uploadQuickProductPhotoFile(targetCode, file) {
+  const cleanCode = String(targetCode || '').trim().toUpperCase();
+  if (!file || !cleanCode) return false;
+  if (!isImageFile(file)) {
+    showToast('⚠️ Arrastrá un archivo de imagen válido');
+    return false;
+  }
+
+  const prod = (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === cleanCode);
+  if (!prod) return false;
+
+  try {
+    const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
+    const rec = { codigo: cleanCode, fullDataUrl, thumbDataUrl, updatedAt: Date.now() };
+    invPhotoCache.set(cleanCode, rec);
+    await idbPut(MEDIA_STORE_PHOTOS, rec);
+    prod.hasPhoto = true;
+    prod.thumb = thumbDataUrl;
+    delete prod.foto;
+    enqueueMediaSync('INV::' + cleanCode, false);
+    await persistData();
+    showToast(`📷 Foto guardada en ${prod.producto}`);
+    return true;
+  } catch (err) {
+    console.error('Error subiendo foto rápida:', err);
+    showToast('No se pudo procesar la foto');
+    return false;
+  }
+}
+
 async function handleQuickProductPhotoUpload(event) {
   const file = event.target.files && event.target.files[0];
   const targetCode = pendingQuickPhotoCodigo;
   pendingQuickPhotoCodigo = '';
   event.target.value = '';
   if (!file || !targetCode) return;
+  await uploadQuickProductPhotoFile(targetCode, file);
+}
 
-  const prod = (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === targetCode);
-  if (!prod) return;
-
-  try {
-    const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
-    const rec = { codigo: targetCode, fullDataUrl, thumbDataUrl, updatedAt: Date.now() };
-    invPhotoCache.set(targetCode, rec);
-    await idbPut(MEDIA_STORE_PHOTOS, rec);
-    prod.hasPhoto = true;
-    prod.thumb = thumbDataUrl;
-    delete prod.foto;
-    enqueueMediaSync('INV::' + targetCode, false);
-    await persistData();
-    showToast(`📷 Foto guardada en ${prod.producto}`);
-  } catch (err) {
-    console.error('Error subiendo foto rápida:', err);
-    showToast('No se pudo procesar la foto');
-  }
+async function handleQuickProductPhotoDrop(event, codigo, highlightEl) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (highlightEl && highlightEl.classList) highlightEl.classList.remove('is-photo-dragover');
+  clearAllImageDragHighlights();
+  const files = extractDroppedImageFiles(event);
+  if (!files.length) return;
+  await uploadQuickProductPhotoFile(codigo, files[0]);
 }
 
 async function openProductLightbox(codigo) {
@@ -8745,35 +8895,57 @@ function openCurrentProductModalLightbox() {
 
 function renderProductModalPhotoPreview() {
   const wrap = document.getElementById('prod-foto-preview-wrap');
+  const emptyState = document.getElementById('prod-foto-empty-state');
   const img = document.getElementById('prod-foto-preview-img');
   const lbl = document.getElementById('prod-foto-btn-label');
   if (!wrap || !img) return;
   if (currentProductModalFoto) {
     img.src = currentProductModalFoto;
-    wrap.style.display = 'inline-flex';
-    if (lbl) lbl.textContent = 'Cambiar foto';
+    wrap.style.display = 'flex';
+    if (emptyState) emptyState.style.display = 'none';
+    if (lbl) lbl.textContent = 'Cambiar foto o arrastrar otra';
   } else {
     img.src = '';
     wrap.style.display = 'none';
-    if (lbl) lbl.textContent = 'Subir foto';
+    if (emptyState) emptyState.style.display = 'flex';
+    if (lbl) lbl.textContent = 'Tocá o arrastrá una imagen aquí';
   }
 }
 
-async function handleProductImageSelect(event) {
-  const file = event.target.files && event.target.files[0];
-  if (!file) return;
+async function applyProductModalImageFile(file) {
+  if (!file) return false;
+  if (!isImageFile(file)) {
+    showToast('⚠️ Arrastrá un archivo de imagen válido');
+    return false;
+  }
   try {
     const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
     currentProductModalFoto = fullDataUrl;
     currentProductModalThumb = thumbDataUrl;
     renderProductModalPhotoPreview();
     showToast('📷 Foto optimizada y lista');
+    return true;
   } catch (err) {
     console.error('Error procesando imagen de producto:', err);
     showToast('No se pudo procesar la imagen');
-  } finally {
-    event.target.value = '';
+    return false;
   }
+}
+
+async function handleProductImageSelect(event) {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  await applyProductModalImageFile(file);
+}
+
+async function handleProductModalPhotoDrop(event) {
+  event.preventDefault();
+  event.stopPropagation();
+  clearAllImageDragHighlights();
+  const files = extractDroppedImageFiles(event);
+  if (!files.length) return;
+  await applyProductModalImageFile(files[0]);
 }
 
 function removeProductModalPhoto() {
@@ -9180,7 +9352,7 @@ function renderInventory() {
       const editAction = `openProductModal('${safeCode}')`;
 
       return `
-        <tr class="${isChecked ? 'inv-row-selected' : ''} ${isCombo ? 'inv-row-combo' : ''}">
+        <tr class="inv-photo-drop-row ${isChecked ? 'inv-row-selected' : ''} ${isCombo ? 'inv-row-combo' : ''}" ondragenter="handleInvRowPhotoDragOver(event, this)" ondragover="handleInvRowPhotoDragOver(event, this)" ondragleave="handleInvRowPhotoDragLeave(event, this)" ondrop="handleQuickProductPhotoDrop(event, '${safeCode}', this)">
           <td class="inv-col-chk">
             <input type="checkbox" class="inv-row-chk" ${isChecked ? 'checked' : ''} onchange="toggleInvRowSelection('${safeCode}', this.checked)" aria-label="Seleccionar ${escapeAttr(i.producto)}" title="Marcar para sumar en el resumen" />
           </td>
@@ -9194,6 +9366,7 @@ function renderInventory() {
                   ${isCombo ? `<span class="inv-combo-badge">COMBO</span>` : ''}
                 </div>
                 ${isCombo && comboSub ? `<div class="inv-combo-sub">${escapeAttr(comboSub)}</div>` : (i.categoria ? `<div class="muted" style="font-size:11px;">${escapeAttr(i.categoria)}</div>` : '')}
+                <div class="inv-row-drop-pill">📷 Soltá aquí para guardar foto</div>
               </div>
             </div>
           </td>
@@ -9240,7 +9413,7 @@ function renderInventory() {
       const editAction = `openProductModal('${safeCode}')`;
 
       return `
-        <div class="inv-card ${isChecked ? 'inv-card-selected' : ''} ${isCombo ? 'inv-card-combo' : ''}">
+        <div class="inv-card inv-photo-drop-card ${isChecked ? 'inv-card-selected' : ''} ${isCombo ? 'inv-card-combo' : ''}" ondragenter="handleInvRowPhotoDragOver(event, this)" ondragover="handleInvRowPhotoDragOver(event, this)" ondragleave="handleInvRowPhotoDragLeave(event, this)" ondrop="handleQuickProductPhotoDrop(event, '${safeCode}', this)">
           <div class="inv-card-top">
             <div class="inv-card-title-wrap">
               <label class="inv-card-chk-wrap" title="Marcar para sumar en el resumen">
@@ -9254,6 +9427,7 @@ function renderInventory() {
                 </div>
                 <div class="inv-card-sub">${metaSub}</div>
                 ${isCombo && comboSub ? `<div class="inv-combo-sub">${escapeAttr(comboSub)}</div>` : ''}
+                <div class="inv-row-drop-pill">📷 Soltá aquí para guardar foto</div>
               </div>
             </div>
             ${renderInvStockStepperHtml(i, true)}
@@ -10068,12 +10242,38 @@ function renderInvQuickSingleCard() {
       ${!isDel ? `
       <div class="quick-preview-field quick-preview-field-full">
         <label>Foto del producto (opcional)</label>
-        <div class="inv-photo-chip">
-          <label class="task-upload-btn" style="margin:0; padding:5px 10px; font-size:11.5px;">
-            📷 ${act.foto ? 'Cambiar foto' : 'Adjuntar foto'}
-            <input type="file" accept="image/*" onchange="handleInvQuickSinglePhotoSelect(event)" hidden />
-          </label>
-          ${act.foto ? `<img src="${act.foto}" class="inv-photo-mini" alt="Foto" onclick="openLightbox('${act.foto}')" /><button type="button" class="btn-sm btn-danger-outline" onclick="removeInvQuickSinglePhoto()">✕</button>` : ''}
+        <div
+          class="img-dropzone img-dropzone-compact ${act.foto ? 'img-dropzone-compact-has-photo' : ''}"
+          role="button"
+          tabindex="0"
+          onclick="triggerChildFileInput(event, 'inv-qs-photo-input')"
+          ondragenter="handleImageDropzoneDragOver(event, this)"
+          ondragover="handleImageDropzoneDragOver(event, this)"
+          ondragleave="handleImageDropzoneDragLeave(event, this)"
+          ondrop="handleInvQuickSinglePhotoDrop(event)"
+        >
+          <input type="file" id="inv-qs-photo-input" accept="image/*" onchange="handleInvQuickSinglePhotoSelect(event)" hidden />
+          ${act.foto ? `
+            <div class="img-dropzone-compact-left">
+              <img src="${act.foto}" class="inv-photo-mini" alt="Foto" onclick="event.stopPropagation(); openLightbox('${act._fullFoto || act.foto}')" />
+              <div class="img-dropzone-text">
+                <div class="img-dropzone-title">Foto lista</div>
+                <div class="img-dropzone-sub">Arrastrá otra imagen encima para reemplazar</div>
+              </div>
+            </div>
+            <div class="img-dropzone-preview-actions">
+              <button type="button" class="btn-sm btn-ghost" onclick="event.stopPropagation(); document.getElementById('inv-qs-photo-input').click()">🔄 Cambiar</button>
+              <button type="button" class="btn-sm btn-danger-outline" onclick="event.stopPropagation(); removeInvQuickSinglePhoto()">✕</button>
+            </div>
+          ` : `
+            <div class="img-dropzone-content">
+              <div class="img-dropzone-icon">📷</div>
+              <div class="img-dropzone-text">
+                <div class="img-dropzone-title">Tocá o arrastrá una foto aquí</div>
+                <div class="img-dropzone-sub">También podés soltar la imagen en cualquier parte de esta tarjeta</div>
+              </div>
+            </div>
+          `}
         </div>
       </div>` : ''}
     </div>
@@ -10082,6 +10282,18 @@ function renderInvQuickSingleCard() {
       <button type="button" class="btn-primary" style="flex:1; padding:10px 14px;" onclick="confirmInvQuickSinglePreview()">✅ Confirmar y Aplicar al Stock</button>
     </div>
   `;
+
+  if (!isDel) {
+    box.ondragenter = (ev) => handleInvRowPhotoDragOver(ev, box);
+    box.ondragover = (ev) => handleInvRowPhotoDragOver(ev, box);
+    box.ondragleave = (ev) => handleInvRowPhotoDragLeave(ev, box);
+    box.ondrop = (ev) => handleInvQuickSinglePhotoDrop(ev);
+  } else {
+    box.ondragenter = null;
+    box.ondragover = null;
+    box.ondragleave = null;
+    box.ondrop = null;
+  }
 }
 
 function updateInvQuickSingleField(field, value) {
@@ -10133,20 +10345,39 @@ function updateInvQuickSingleField(field, value) {
   if (profitEl) profitEl.innerHTML = getInvActionProfitSummaryText(invQuickSingleDraft);
 }
 
-async function handleInvQuickSinglePhotoSelect(event) {
-  const file = event.target.files && event.target.files[0];
-  if (!file || !invQuickSingleDraft) return;
+async function applyInvQuickSinglePhotoFile(file) {
+  if (!file || !invQuickSingleDraft) return false;
+  if (!isImageFile(file)) {
+    showToast('⚠️ Arrastrá un archivo de imagen válido');
+    return false;
+  }
   try {
     const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
     invQuickSingleDraft.foto = thumbDataUrl;
     invQuickSingleDraft._fullFoto = fullDataUrl;
     renderInvQuickSingleCard();
     showToast('📷 Foto adjuntada');
+    return true;
   } catch (err) {
     showToast('Error procesando la foto');
-  } finally {
-    event.target.value = '';
+    return false;
   }
+}
+
+async function handleInvQuickSinglePhotoSelect(event) {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  await applyInvQuickSinglePhotoFile(file);
+}
+
+async function handleInvQuickSinglePhotoDrop(event) {
+  event.preventDefault();
+  event.stopPropagation();
+  clearAllImageDragHighlights();
+  const files = extractDroppedImageFiles(event);
+  if (!files.length) return;
+  await applyInvQuickSinglePhotoFile(files[0]);
 }
 
 function removeInvQuickSinglePhoto() {
@@ -10335,7 +10566,7 @@ function renderInvBatchCardHtml(act) {
   const isDel = act.tipo === 'ELIMINAR';
 
   return `
-    <div class="batch-card" data-inv-batch-uid="${uid}">
+    <div class="batch-card" data-inv-batch-uid="${uid}" ${!isDel ? `ondragenter="handleInvRowPhotoDragOver(event, this)" ondragover="handleInvRowPhotoDragOver(event, this)" ondragleave="handleInvRowPhotoDragLeave(event, this)" ondrop="handleInvBatchPhotoDrop(event, '${uid}')"` : ''}>
       <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
         <select onchange="updateInvBatchField('${uid}', 'tipo', this.value)" style="padding:5px 8px; font-size:11.5px; font-weight:700; width:auto;">
           <option value="INGRESO" ${isIngreso ? 'selected' : ''}>📦 INGRESO (+)</option>
@@ -10382,12 +10613,38 @@ function renderInvBatchCardHtml(act) {
 
       ${!isDel ? `
       <div class="field-hint-box" style="margin-top:2px; font-size:11.5px;" data-inv-batch-profit="${uid}">${getInvActionProfitSummaryText(act)}</div>
-      <div class="inv-photo-chip">
-        <label class="task-upload-btn" style="margin:0; padding:4px 9px; font-size:11px;">
-          📷 ${act.foto ? 'Cambiar foto' : 'Adjuntar foto'}
-          <input type="file" accept="image/*" onchange="handleInvBatchPhotoSelect(event, '${uid}')" hidden />
-        </label>
-        ${act.foto ? `<img src="${act.foto}" class="inv-photo-mini" alt="Foto" onclick="openLightbox('${act.foto}')" /><button type="button" class="btn-sm btn-danger-outline" onclick="removeInvBatchPhoto('${uid}')">✕</button>` : ''}
+      <div
+        class="img-dropzone img-dropzone-compact ${act.foto ? 'img-dropzone-compact-has-photo' : ''}"
+        role="button"
+        tabindex="0"
+        onclick="triggerChildFileInput(event, 'inv-batch-photo-input-${uid}')"
+        ondragenter="handleImageDropzoneDragOver(event, this)"
+        ondragover="handleImageDropzoneDragOver(event, this)"
+        ondragleave="handleImageDropzoneDragLeave(event, this)"
+        ondrop="handleInvBatchPhotoDrop(event, '${uid}')"
+      >
+        <input type="file" id="inv-batch-photo-input-${uid}" accept="image/*" onchange="handleInvBatchPhotoSelect(event, '${uid}')" hidden />
+        ${act.foto ? `
+          <div class="img-dropzone-compact-left">
+            <img src="${act.foto}" class="inv-photo-mini" alt="Foto" onclick="event.stopPropagation(); openLightbox('${act._fullFoto || act.foto}')" />
+            <div class="img-dropzone-text">
+              <div class="img-dropzone-title">Foto lista</div>
+              <div class="img-dropzone-sub">Arrastrá otra encima para reemplazar</div>
+            </div>
+          </div>
+          <div class="img-dropzone-preview-actions">
+            <button type="button" class="btn-sm btn-ghost" onclick="event.stopPropagation(); document.getElementById('inv-batch-photo-input-${uid}').click()">🔄 Cambiar</button>
+            <button type="button" class="btn-sm btn-danger-outline" onclick="event.stopPropagation(); removeInvBatchPhoto('${uid}')">✕</button>
+          </div>
+        ` : `
+          <div class="img-dropzone-content">
+            <div class="img-dropzone-icon">📷</div>
+            <div class="img-dropzone-text">
+              <div class="img-dropzone-title">Tocá o arrastrá una foto aquí</div>
+              <div class="img-dropzone-sub">También podés soltarla en cualquier parte de esta tarjeta</div>
+            </div>
+          </div>
+        `}
       </div>` : ''}
     </div>
   `;
@@ -10439,20 +10696,40 @@ function updateInvBatchField(uid, field, value) {
   if (strip) strip.innerHTML = getInvActionProfitSummaryText(act);
 }
 
-async function handleInvBatchPhotoSelect(event, uid) {
-  const file = event.target.files && event.target.files[0];
+async function applyInvBatchPhotoFile(file, uid) {
   const act = invPendingBatchOps.find(x => x._uid === uid);
-  if (!file || !act) return;
+  if (!file || !act) return false;
+  if (!isImageFile(file)) {
+    showToast('⚠️ Arrastrá un archivo de imagen válido');
+    return false;
+  }
   try {
     const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
     act.foto = thumbDataUrl;
     act._fullFoto = fullDataUrl;
     renderInvBatchReview(invPendingBatchOps);
+    showToast('📷 Foto adjuntada');
+    return true;
   } catch (err) {
     showToast('Error procesando la foto');
-  } finally {
-    event.target.value = '';
+    return false;
   }
+}
+
+async function handleInvBatchPhotoSelect(event, uid) {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  await applyInvBatchPhotoFile(file, uid);
+}
+
+async function handleInvBatchPhotoDrop(event, uid) {
+  event.preventDefault();
+  event.stopPropagation();
+  clearAllImageDragHighlights();
+  const files = extractDroppedImageFiles(event);
+  if (!files.length) return;
+  await applyInvBatchPhotoFile(files[0], uid);
 }
 
 function removeInvBatchPhoto(uid) {
@@ -11727,7 +12004,7 @@ function renderInvoiceModalAttachmentUI() {
   if (bar) bar.style.display = 'flex';
   if (badgeEl) badgeEl.textContent = kind;
   if (nameEl) nameEl.textContent = currentInvoiceAttachment.fileName || 'Documento adjunto';
-  if (sizeEl) sizeEl.textContent = formatFileSizeShort(currentInvoiceAttachment.fileSize);
+  if (sizeEl) sizeEl.textContent = `${formatFileSizeShort(currentInvoiceAttachment.fileSize)} · Arrastrá otro archivo encima para reemplazar`;
   renderInvoicePreviewIntoElement(previewBox, currentInvoiceAttachment);
 }
 
@@ -11744,16 +12021,27 @@ function setInvoiceModalMode(mode) {
 }
 
 function handleInvoiceDropzoneDrag(event, isOver) {
+  if (isOver && !hasDragFiles(event)) return;
   event.preventDefault();
   event.stopPropagation();
+  const panel = document.getElementById('invoice-attach-panel');
   const dz = document.getElementById('invoice-file-dropzone');
+  if (!isOver && panel && event.relatedTarget && panel.contains && panel.contains(event.relatedTarget)) {
+    return;
+  }
+  if (isOver && event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
   if (dz) dz.classList.toggle('is-dragover', Boolean(isOver));
+  if (panel) panel.classList.toggle('is-dragover', Boolean(isOver));
 }
 
 async function handleInvoiceFileDrop(event) {
   event.preventDefault();
   event.stopPropagation();
-  handleInvoiceDropzoneDrag(event, false);
+  const panel = document.getElementById('invoice-attach-panel');
+  const dz = document.getElementById('invoice-file-dropzone');
+  if (dz) dz.classList.remove('is-dragover');
+  if (panel) panel.classList.remove('is-dragover');
+  clearAllImageDragHighlights();
   const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
   if (file) await loadInvoiceFileIntoModal(file);
 }

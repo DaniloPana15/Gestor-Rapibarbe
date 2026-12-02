@@ -268,11 +268,35 @@
 
             <div class="form-group">
               <label>Imágenes adjuntas</label>
-              <label class="task-upload-btn">
-                📷 Adjuntar fotos
+              <div
+                id="task-images-dropzone"
+                class="img-dropzone"
+                role="button"
+                tabindex="0"
+                onclick="triggerChildFileInput(event, 'task-images-input')"
+                onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();document.getElementById('task-images-input').click();}"
+                ondragenter="handleImageDropzoneDragOver(event, this)"
+                ondragover="handleImageDropzoneDragOver(event, this)"
+                ondragleave="handleImageDropzoneDragLeave(event, this)"
+                ondrop="handleTaskImagesDrop(event, 'new')"
+              >
                 <input type="file" id="task-images-input" accept="image/*" multiple onchange="handleTaskImagesSelect(event, 'new')" hidden />
-              </label>
-              <div id="task-images-preview" class="task-thumbs-edit"></div>
+                <div class="img-dropzone-content">
+                  <div class="img-dropzone-icon">🖼️</div>
+                  <div class="img-dropzone-text">
+                    <div class="img-dropzone-title">Tocá o arrastrá fotos aquí</div>
+                    <div class="img-dropzone-sub">Soltá una o varias imágenes juntas para subirlas al instante (máx. 6)</div>
+                  </div>
+                </div>
+              </div>
+              <div
+                id="task-images-preview"
+                class="task-thumbs-edit"
+                ondragenter="handleImageDropzoneDragOver(event, document.getElementById('task-images-dropzone'))"
+                ondragover="handleImageDropzoneDragOver(event, document.getElementById('task-images-dropzone'))"
+                ondragleave="handleImageDropzoneDragLeave(event, document.getElementById('task-images-dropzone'))"
+                ondrop="handleTaskImagesDrop(event, 'new')"
+              ></div>
             </div>
 
             <button type="submit" class="btn-primary btn-full">+ Guardar Tarea</button>
@@ -1539,13 +1563,39 @@
         <div class="form-group">
           <label id="prod-foto-section-label">Foto del Producto (opcional)</label>
           <div class="prod-photo-field">
-            <label class="task-upload-btn" style="margin:0;">
-              📷 <span id="prod-foto-btn-label">Subir foto</span>
+            <div
+              id="prod-foto-dropzone"
+              class="img-dropzone"
+              role="button"
+              tabindex="0"
+              onclick="triggerChildFileInput(event, 'prod-foto-input')"
+              onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();document.getElementById('prod-foto-input').click();}"
+              ondragenter="handleImageDropzoneDragOver(event, this)"
+              ondragover="handleImageDropzoneDragOver(event, this)"
+              ondragleave="handleImageDropzoneDragLeave(event, this)"
+              ondrop="handleProductModalPhotoDrop(event)"
+            >
               <input type="file" id="prod-foto-input" accept="image/*" onchange="handleProductImageSelect(event)" hidden />
-            </label>
-            <div id="prod-foto-preview-wrap" class="prod-foto-preview-wrap" style="display:none;">
-              <img id="prod-foto-preview-img" src="" alt="Vista previa" onclick="openCurrentProductModalLightbox()" title="Tocar para ampliar" />
-              <button type="button" class="btn-sm btn-danger-outline" onclick="removeProductModalPhoto()">✕ Quitar foto</button>
+              <div id="prod-foto-empty-state" class="img-dropzone-content">
+                <div class="img-dropzone-icon">📷</div>
+                <div class="img-dropzone-text">
+                  <div class="img-dropzone-title" id="prod-foto-btn-label">Tocá o arrastrá una imagen aquí</div>
+                  <div class="img-dropzone-sub">Soltá cualquier foto y se optimiza y guarda en la nube automáticamente</div>
+                </div>
+              </div>
+              <div id="prod-foto-preview-wrap" class="prod-foto-preview-wrap" style="display:none;" onclick="event.stopPropagation()">
+                <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+                  <img id="prod-foto-preview-img" src="" alt="Vista previa" onclick="event.stopPropagation(); openCurrentProductModalLightbox()" title="Tocar para ampliar" />
+                  <div style="text-align:left;">
+                    <div class="img-dropzone-title" style="font-size:12.5px;">Foto cargada</div>
+                    <div class="img-dropzone-replace-hint">Arrastrá otra imagen encima para reemplazar</div>
+                  </div>
+                </div>
+                <div class="img-dropzone-preview-actions">
+                  <button type="button" class="btn-sm btn-ghost" onclick="event.stopPropagation(); document.getElementById('prod-foto-input').click()">🔄 Cambiar</button>
+                  <button type="button" class="btn-sm btn-danger-outline" onclick="event.stopPropagation(); removeProductModalPhoto()">✕ Quitar</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1678,11 +1728,35 @@
         <div id="edit-task-timestamps-info" class="muted" style="font-size:11.5px;"></div>
         <div class="form-group">
           <label>Imágenes adjuntas</label>
-          <label class="task-upload-btn">
-            📷 Agregar fotos
+          <div
+            id="edit-task-images-dropzone"
+            class="img-dropzone"
+            role="button"
+            tabindex="0"
+            onclick="triggerChildFileInput(event, 'edit-task-images-input')"
+            onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();document.getElementById('edit-task-images-input').click();}"
+            ondragenter="handleImageDropzoneDragOver(event, this)"
+            ondragover="handleImageDropzoneDragOver(event, this)"
+            ondragleave="handleImageDropzoneDragLeave(event, this)"
+            ondrop="handleTaskImagesDrop(event, 'edit')"
+          >
             <input type="file" id="edit-task-images-input" accept="image/*" multiple onchange="handleTaskImagesSelect(event, 'edit')" hidden />
-          </label>
-          <div id="edit-task-images-preview" class="task-thumbs-edit"></div>
+            <div class="img-dropzone-content">
+              <div class="img-dropzone-icon">🖼️</div>
+              <div class="img-dropzone-text">
+                <div class="img-dropzone-title">Tocá o arrastrá fotos aquí</div>
+                <div class="img-dropzone-sub">Soltá más imágenes encima para agregarlas al instante (máx. 6)</div>
+              </div>
+            </div>
+          </div>
+          <div
+            id="edit-task-images-preview"
+            class="task-thumbs-edit"
+            ondragenter="handleImageDropzoneDragOver(event, document.getElementById('edit-task-images-dropzone'))"
+            ondragover="handleImageDropzoneDragOver(event, document.getElementById('edit-task-images-dropzone'))"
+            ondragleave="handleImageDropzoneDragLeave(event, document.getElementById('edit-task-images-dropzone'))"
+            ondrop="handleTaskImagesDrop(event, 'edit')"
+          ></div>
         </div>
         <button type="submit" class="btn-primary btn-full">Guardar Cambios</button>
       </form>
@@ -1708,12 +1782,19 @@
         <input type="hidden" id="invoice-empresa" value="" />
 
         <!-- MODO A: ADJUNTAR DOCUMENTO + PREVISUALIZACIÓN INMEDIATA + IA -->
-        <div id="invoice-attach-panel" class="invoice-attach-panel">
-          <div id="invoice-file-dropzone" class="invoice-dropzone" onclick="document.getElementById('invoice-file-input').click()" ondragover="handleInvoiceDropzoneDrag(event, true)" ondragleave="handleInvoiceDropzoneDrag(event, false)" ondrop="handleInvoiceFileDrop(event)">
+        <div
+          id="invoice-attach-panel"
+          class="invoice-attach-panel"
+          ondragenter="handleInvoiceDropzoneDrag(event, true)"
+          ondragover="handleInvoiceDropzoneDrag(event, true)"
+          ondragleave="handleInvoiceDropzoneDrag(event, false)"
+          ondrop="handleInvoiceFileDrop(event)"
+        >
+          <div id="invoice-file-dropzone" class="invoice-dropzone" onclick="document.getElementById('invoice-file-input').click()">
             <input type="file" id="invoice-file-input" accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.jpg,.jpeg,.png,.webp" onchange="handleInvoiceFileSelect(event)" hidden />
             <div class="invoice-dropzone-icon">📎</div>
-            <div class="invoice-dropzone-title">Tocá o arrastrá tu factura aquí</div>
-            <div class="invoice-dropzone-sub">PDF, Foto (JPG/PNG), Excel (.xlsx/.xls/.csv), Word (.docx/.doc) o TXT</div>
+            <div class="invoice-dropzone-title">Tocá o arrastrá tu factura o imagen aquí</div>
+            <div class="invoice-dropzone-sub">Foto (JPG/PNG/WEBP), PDF, Excel (.xlsx/.xls/.csv), Word (.docx/.doc) o TXT</div>
           </div>
 
           <div id="invoice-attached-file-bar" class="invoice-attached-bar" style="display:none;">
@@ -1721,10 +1802,13 @@
               <span id="invoice-attached-badge" class="kpi-badge badge-blue">DOC</span>
               <div style="min-width:0;">
                 <div id="invoice-attached-name" class="font-bold" style="font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
-                <div id="invoice-attached-size" class="muted" style="font-size:11px;"></div>
+                <div id="invoice-attached-size" class="muted" style="font-size:11px;">Arrastrá otro archivo encima para reemplazarlo</div>
               </div>
             </div>
-            <button type="button" class="btn-sm btn-danger-outline" onclick="removeInvoiceModalAttachment()">✕ Quitar</button>
+            <div class="invoice-attached-actions">
+              <button type="button" class="btn-sm btn-ghost" onclick="document.getElementById('invoice-file-input').click()">🔄 Cambiar</button>
+              <button type="button" class="btn-sm btn-danger-outline" onclick="removeInvoiceModalAttachment()">✕ Quitar</button>
+            </div>
           </div>
 
           <div id="invoice-file-preview-box" class="invoice-preview-box" style="display:none;"></div>
