@@ -93,6 +93,9 @@ let invPendingBatchOps = [];
 let invBatchUidSeq = 1;
 let invVoiceCollapsed = false;
 let returnNewClientToSaleForm = false;
+let returnEditedClientContext = null;
+let returnProductModalContext = null;
+let lastEditedClientFlash = null;
 let currentCart = [];
 let editOpCart = [];
 let lastDetectedOrder = null;
@@ -2887,7 +2890,27 @@ function openEditOperationModal(id, isOrder) {
 
   toggleEditOpOrderStatus();
   renderEditOpCart(false);
+  updateEditOpClientEditBtn();
+  updateOpProductEditBtn('edit-op-prod-search', 'edit-op-edit-prod-btn');
   document.getElementById('edit-op-modal').style.display = 'flex';
+}
+
+function onEditOpClientSearchInput() {
+  onGenericClientSearchInput('edit-op-cliente', 'edit-op-client-suggestions');
+  updateEditOpClientEditBtn();
+}
+
+function updateEditOpClientEditBtn() {
+  const btn = document.getElementById('edit-op-edit-client-btn');
+  const inp = document.getElementById('edit-op-cliente');
+  if (!btn || !inp) return;
+  const matched = resolveMatchedClientForEdit(inp.value);
+  if (matched) {
+    btn.style.display = 'inline-flex';
+    btn.title = `Editar datos de ${matched.barberia}${matched.barbero ? ' · ' + matched.barbero : ''}`;
+  } else {
+    btn.style.display = 'none';
+  }
 }
 
 function toggleEditOpOrderStatus() {
@@ -2943,6 +2966,55 @@ function removeEditOpCartItem(idx) {
   renderEditOpCart(true);
 }
 
+function syncEditOpCartTotalsToModal(recalculateFields = true) {
+  let total = 0;
+  const details = [];
+  editOpCart.forEach(item => {
+    const qty = Math.max(1, Number(item.qty) || 1);
+    const precio = Math.max(0, Number(item.precio) || 0);
+    total += qty * precio;
+    details.push(`${qty}x ${item.producto}`);
+  });
+  if (recalculateFields) {
+    const montoEl = document.getElementById('edit-op-monto');
+    const detEl = document.getElementById('edit-op-detalle');
+    if (montoEl) montoEl.value = total;
+    if (detEl) detEl.value = details.join(', ');
+  }
+}
+
+function changeEditOpCartQty(idx, delta) {
+  const item = editOpCart[idx];
+  if (!item) return;
+  const nextQty = Math.max(1, Math.round((Number(item.qty) || 1) + delta));
+  item.qty = nextQty;
+  renderEditOpCart(true);
+}
+
+function setEditOpCartQty(idx, rawVal, commit = false) {
+  const item = editOpCart[idx];
+  if (!item) return;
+  const parsed = Math.round(Number(rawVal));
+  if (!commit && (!Number.isFinite(parsed) || parsed < 1)) return;
+  item.qty = Math.max(1, Number.isFinite(parsed) ? parsed : 1);
+  const subEl = document.getElementById(`edit-op-cart-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtMoney(item.qty * (Number(item.precio) || 0));
+  syncEditOpCartTotalsToModal(true);
+  if (commit) renderEditOpCart(true);
+}
+
+function setEditOpCartPrice(idx, rawVal, commit = false) {
+  const item = editOpCart[idx];
+  if (!item) return;
+  const parsed = Number(rawVal);
+  if (!commit && (!Number.isFinite(parsed) || parsed < 0)) return;
+  item.precio = Math.max(0, Number.isFinite(parsed) ? parsed : 0);
+  const subEl = document.getElementById(`edit-op-cart-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtMoney((Number(item.qty) || 1) * item.precio);
+  syncEditOpCartTotalsToModal(true);
+  if (commit) renderEditOpCart(true);
+}
+
 function renderEditOpCart(recalculateFields = true) {
   const list = document.getElementById('edit-op-cart-list');
   if (!list) return;
@@ -2951,24 +3023,56 @@ function renderEditOpCart(recalculateFields = true) {
     return;
   }
 
-  let total = 0;
-  const details = [];
+  const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   list.innerHTML = editOpCart.map((item, idx) => {
-    const sub = Number(item.qty) * Number(item.precio || 0);
-    total += sub;
-    details.push(`${item.qty}x ${item.producto}`);
+    const qty = Math.max(1, Number(item.qty) || 1);
+    const precio = Math.max(0, Number(item.precio) || 0);
+    const sub = qty * precio;
+    const prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(item.codigo || '').toUpperCase());
+    const safeCode = escapeAttr(item.codigo || '');
+    const jsCode = escJs(prod ? prod.codigo : item.codigo || '');
+    const thumbSrc = prod ? getInvThumbSrc(prod) : '';
+    const stockLive = prod ? getEffectiveInvStock(prod) : null;
+    const isCombo = prod ? isInvCombo(prod) : false;
+
     return `
-      <div class="cart-chip">
-        <span><strong>${item.qty}x</strong> ${item.producto} (${fmtMoney(sub)})</span>
-        <button type="button" class="btn-icon" onclick="removeEditOpCartItem(${idx})" style="font-size:13px;">✕</button>
+      <div class="cart-item-card">
+        <div class="cart-item-top">
+          <button type="button" class="cart-item-thumb-btn" onclick="${thumbSrc && prod ? `openProductLightbox('${jsCode}')` : (prod ? `openProductModalFromOp('edit-op-cart', '${jsCode}')` : '')}" title="${thumbSrc ? 'Ver foto ampliada' : (prod ? 'Editar / subir foto' : 'Producto')}">
+            ${thumbSrc
+              ? `<img src="${thumbSrc}" class="cart-item-thumb" alt="${escapeAttr(item.producto)}" />`
+              : `<span class="cart-item-thumb-empty">${isCombo ? '🎁' : '📦'}</span>`
+            }
+          </button>
+          <div class="cart-item-info">
+            <div class="cart-item-title">${escapeAttr(item.producto)}</div>
+            <div class="cart-item-meta">
+              <span>${safeCode || 'Manual'}</span>
+              ${stockLive !== null ? `<span>· Stock: <strong>${stockLive} u.</strong></span>` : ''}
+            </div>
+          </div>
+          <div class="cart-item-head-actions">
+            ${prod ? `<button type="button" class="cart-item-edit-btn" onclick="openProductModalFromOp('edit-op-cart', '${jsCode}')" title="Editar artículo en Stock">✏️</button>` : ''}
+            <button type="button" class="cart-item-del-btn" onclick="removeEditOpCartItem(${idx})" title="Quitar de la operación">✕</button>
+          </div>
+        </div>
+        <div class="cart-item-controls">
+          <div class="cart-qty-stepper">
+            <button type="button" class="cart-qty-btn" onclick="changeEditOpCartQty(${idx}, -1)" aria-label="Restar 1">−</button>
+            <input type="number" min="1" step="1" class="cart-qty-input" value="${qty}" oninput="setEditOpCartQty(${idx}, this.value, false)" onchange="setEditOpCartQty(${idx}, this.value, true)" aria-label="Cantidad" />
+            <button type="button" class="cart-qty-btn" onclick="changeEditOpCartQty(${idx}, 1)" aria-label="Sumar 1">+</button>
+          </div>
+          <label class="cart-price-field" title="Precio unitario">
+            <span>$</span>
+            <input type="number" min="0" step="any" class="cart-price-input" value="${precio}" oninput="setEditOpCartPrice(${idx}, this.value, false)" onchange="setEditOpCartPrice(${idx}, this.value, true)" aria-label="Precio unitario" />
+          </label>
+          <strong class="cart-item-sub" id="edit-op-cart-sub-${idx}">${fmtMoney(sub)}</strong>
+        </div>
       </div>
     `;
   }).join('');
 
-  if (recalculateFields) {
-    document.getElementById('edit-op-monto').value = total;
-    document.getElementById('edit-op-detalle').value = details.join(', ');
-  }
+  syncEditOpCartTotalsToModal(recalculateFields);
 }
 
 async function saveEditedOperation(e) {
@@ -3916,6 +4020,7 @@ function onMovClientInput() {
   hideMovLastFeedback();
   updateAbonoParcialVisibility();
   updateMovClientBalanceNotice();
+  updateMovClientEditBtn();
   renderMovClientSuggestions();
 }
 
@@ -4167,6 +4272,8 @@ function selectGenericClientChip(inputId, boxId, composite, mode = '') {
 
   if (mode === 'mov') {
     selectMovFormClient(composite);
+  } else if (mode === 'edit-op') {
+    updateEditOpClientEditBtn();
   } else if (mode === 'quick-preview') {
     selectQuickPreviewClient(composite);
   } else if (mode && mode.startsWith('batch:')) {
@@ -4220,6 +4327,7 @@ function selectMovFormClient(composite) {
   hideMovClientAlert();
   updateAbonoParcialVisibility();
   updateMovClientBalanceNotice();
+  updateMovClientEditBtn();
   hideSuggestionBox('mov-client-suggestions');
 }
 
@@ -4283,13 +4391,32 @@ function renderProductSuggestions(inputId, boxId, selectFnName, opts = {}) {
     return;
   }
 
+  const allowInlineEdit = selectFnName !== 'selectComboProductChip';
   const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   box.innerHTML = matches.map(({ product: p }) => {
     const st = getEffectiveInvStock(p);
     const isCombo = isInvCombo(p);
     const stockMeta = isCombo ? `🎁 Combo · ${st} disp.` : `Stock: ${st} u.`;
     const priceMeta = fmtMoney(p.venta);
-    return `<button type="button" class="cli-suggest-chip" data-prod-code="${escapeAttr(p.codigo)}" onclick="${selectFnName}('${escJs(p.codigo)}')">${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)} <span class="cli-suggest-chip-meta">· ${escapeAttr(stockMeta)} · ${escapeAttr(priceMeta)}</span></button>`;
+    const thumbSrc = getInvThumbSrc(p);
+    const jsCode = escJs(p.codigo);
+    const jsInputId = escJs(inputId);
+
+    return `
+      <div class="prod-suggest-row">
+        <button type="button" class="prod-suggest-main" data-prod-code="${escapeAttr(p.codigo)}" onclick="${selectFnName}('${jsCode}')">
+          ${thumbSrc
+            ? `<img src="${thumbSrc}" class="prod-suggest-thumb" alt="${escapeAttr(p.producto)}" />`
+            : `<span class="prod-suggest-placeholder">${isCombo ? '🎁' : '📦'}</span>`
+          }
+          <span class="prod-suggest-info">
+            <span class="prod-suggest-title">${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)}</span>
+            <span class="prod-suggest-meta">${escapeAttr(stockMeta)} · ${escapeAttr(priceMeta)}</span>
+          </span>
+        </button>
+        ${allowInlineEdit ? `<button type="button" class="prod-suggest-edit-btn" onclick="event.stopPropagation(); openProductModalFromOp('${jsInputId}', '${jsCode}')" title="Editar este producto en Stock">✏️</button>` : ''}
+      </div>
+    `;
   }).join('');
   box.style.display = 'flex';
 }
@@ -4560,7 +4687,105 @@ function updateMovClientBalanceNotice() {
   noticeEl.style.display = 'block';
 }
 
+function resolveMatchedClientForEdit(rawCli) {
+  const clean = String(rawCli || '').trim();
+  if (!clean || isAnonymousClientName(clean)) return null;
+  const exact = findClientByComposite(clean);
+  if (exact) return exact;
+  const info = findLiveClientMatchInfo(clean);
+  if (info.matched && (info.exact || info.matchCount === 1)) return info.matched;
+  return null;
+}
+
+function updateMovClientEditBtn() {
+  const btn = document.getElementById('mov-edit-client-btn');
+  const inp = document.getElementById('mov-cliente-search');
+  if (!btn || !inp) return;
+  const matched = resolveMatchedClientForEdit(inp.value);
+  if (matched) {
+    btn.style.display = 'inline-flex';
+    btn.title = `Editar datos de ${matched.barberia}${matched.barbero ? ' · ' + matched.barbero : ''} sin salir de Operaciones`;
+  } else {
+    btn.style.display = 'none';
+  }
+}
+
+function openEditClientFromOpInput(inputId) {
+  const inp = document.getElementById(inputId);
+  const matched = inp ? resolveMatchedClientForEdit(inp.value) : null;
+  if (!matched) {
+    showToast('Seleccioná un cliente registrado para editarlo');
+    return;
+  }
+  returnNewClientToSaleForm = false;
+  returnEditedClientContext = { targetInputId: inputId };
+  openClientModal(matched.id);
+}
+
+function stepPickerQty(inputId, delta) {
+  const inp = document.getElementById(inputId);
+  if (!inp) return;
+  const next = Math.max(1, Math.round((Number(inp.value) || 1) + delta));
+  inp.value = next;
+}
+
+function resolveProductFromInputText(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  const code = text.split('|')[0].trim().toUpperCase();
+  const byCode = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === code);
+  if (byCode) return byCode;
+  const matches = findProductSuggestions(text, 2);
+  if (matches.length === 1) return matches[0].product;
+  return null;
+}
+
+function updateOpProductEditBtn(inputId, btnId) {
+  const inp = document.getElementById(inputId);
+  const btn = document.getElementById(btnId);
+  if (!inp || !btn) return;
+  const prod = resolveProductFromInputText(inp.value);
+  if (prod) {
+    btn.style.display = 'inline-flex';
+    btn.title = `Editar ${prod.producto} (${prod.codigo}) en Stock`;
+  } else {
+    btn.style.display = 'none';
+  }
+}
+
+function onOpProductSearchInput(inputId, boxId, selectFnName, editBtnId) {
+  renderProductSuggestions(inputId, boxId, selectFnName);
+  if (editBtnId) updateOpProductEditBtn(inputId, editBtnId);
+}
+
+function openProductModalFromOp(sourceContext = 'prod-pick-search', codigo = null) {
+  returnProductModalContext = {
+    sourceContext,
+    autoAddCreated: !codigo && (sourceContext === 'prod-pick-search' || sourceContext === 'edit-op-prod-search')
+  };
+  openProductModal(codigo);
+  if (!codigo) {
+    const srcEl = document.getElementById(sourceContext);
+    const typed = (srcEl?.value || '').trim();
+    if (typed && !/^(?:ART|CMB)-\d+$/i.test(typed)) {
+      const nameEl = document.getElementById('prod-nombre');
+      if (nameEl) nameEl.value = typed.toUpperCase();
+    }
+  }
+}
+
+function openEditProductFromOpInput(inputId) {
+  const inp = document.getElementById(inputId);
+  const prod = inp ? resolveProductFromInputText(inp.value) : null;
+  if (!prod) {
+    showToast('Buscá o elegí un artículo válido para editar');
+    return;
+  }
+  openProductModalFromOp(inputId, prod.codigo);
+}
+
 function openClientModalFromSale() {
+  returnEditedClientContext = null;
   returnNewClientToSaleForm = true;
   openClientModal(null);
   const rawTyped = (document.getElementById('mov-cliente-search')?.value || '').trim();
@@ -4602,6 +4827,8 @@ function resetMovementForm() {
   toggleProductPicker();
   hideMovClientAlert();
   updateMovClientBalanceNotice();
+  updateMovClientEditBtn();
+  updateOpProductEditBtn('prod-pick-search', 'mov-edit-prod-btn');
   hideSuggestionBox('mov-client-suggestions');
   hideSuggestionBox('prod-pick-suggestions');
 }
@@ -4723,10 +4950,12 @@ function renderMovStockImpactPreview() {
     const currentStock = getEffectiveInvStock(prod);
     const nextStock = currentStock - (Number(item.qty) || 0);
     const cls = nextStock < 0 ? 'text-red' : (nextStock <= 3 ? 'text-amber' : 'text-green');
+    const thumbSrc = getInvThumbSrc(prod);
+    const imgHtml = thumbSrc ? `<img src="${thumbSrc}" class="mov-impact-thumb" alt="${escapeAttr(prod.producto)}" />` : `<span>📦</span>`;
     if (isPedido) {
-      return `<div>📦 <strong>${escapeAttr(prod.producto)}</strong>: stock actual <strong>${currentStock} u.</strong> → proyectado al entregar: <strong class="${cls}">${nextStock} u.</strong></div>`;
+      return `<div class="mov-impact-item-row">${imgHtml}<span><strong>${escapeAttr(prod.producto)}</strong>: stock actual <strong>${currentStock} u.</strong> → proyectado al entregar: <strong class="${cls}">${nextStock} u.</strong></span></div>`;
     }
-    return `<div>📦 <strong>${escapeAttr(prod.producto)}</strong>: stock actual <strong>${currentStock} u.</strong> → tras operación: <strong class="${cls}">${nextStock} u.</strong></div>`;
+    return `<div class="mov-impact-item-row">${imgHtml}<span><strong>${escapeAttr(prod.producto)}</strong>: stock actual <strong>${currentStock} u.</strong> → tras operación: <strong class="${cls}">${nextStock} u.</strong></span></div>`;
   }).join('');
 
   box.className = 'field-hint-box';
@@ -4795,6 +5024,7 @@ function fillConsumidorFinal() {
   hideSuggestionBox('mov-client-suggestions');
   updateAbonoParcialVisibility();
   updateMovClientBalanceNotice();
+  updateMovClientEditBtn();
   showToast('⚡ Listo: Venta Rápida / Consumidor Final');
 }
 
@@ -4819,6 +5049,7 @@ function addCartItem(forcedCode = null) {
 
   if (searchEl) searchEl.value = '';
   if (qtyEl) qtyEl.value = 1;
+  updateOpProductEditBtn('prod-pick-search', 'mov-edit-prod-btn');
   hideSuggestionBox('prod-pick-suggestions');
   renderCart();
   if (searchEl) searchEl.focus();
@@ -4826,34 +5057,127 @@ function addCartItem(forcedCode = null) {
 
 function removeCartItem(idx) {
   currentCart.splice(idx, 1);
+  if (!currentCart.length) {
+    const montoEl = document.getElementById('mov-monto');
+    const detEl = document.getElementById('mov-detalle');
+    if (montoEl) montoEl.value = '';
+    if (detEl) detEl.value = '';
+    updateMovClientBalanceNotice();
+  }
   renderCart();
+}
+
+function syncCartTotalsToMovForm() {
+  if (!currentCart.length) return;
+  let total = 0;
+  const details = [];
+  currentCart.forEach(item => {
+    const qty = Math.max(1, Number(item.qty) || 1);
+    const precio = Math.max(0, Number(item.precio) || 0);
+    total += qty * precio;
+    details.push(`${qty}x ${item.producto}`);
+  });
+  const montoEl = document.getElementById('mov-monto');
+  const detEl = document.getElementById('mov-detalle');
+  if (montoEl) montoEl.value = total;
+  if (detEl) detEl.value = details.join(', ');
+  updateMovClientBalanceNotice();
+  renderMovStockImpactPreview();
+}
+
+function changeCartItemQty(idx, delta) {
+  const item = currentCart[idx];
+  if (!item) return;
+  item.qty = Math.max(1, Math.round((Number(item.qty) || 1) + delta));
+  renderCart();
+}
+
+function setCartItemQty(idx, rawVal, commit = false) {
+  const item = currentCart[idx];
+  if (!item) return;
+  const parsed = Math.round(Number(rawVal));
+  if (!commit && (!Number.isFinite(parsed) || parsed < 1)) return;
+  item.qty = Math.max(1, Number.isFinite(parsed) ? parsed : 1);
+  const subEl = document.getElementById(`cart-item-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtMoney(item.qty * (Number(item.precio) || 0));
+  syncCartTotalsToMovForm();
+  if (commit) renderCart();
+}
+
+function setCartItemPrice(idx, rawVal, commit = false) {
+  const item = currentCart[idx];
+  if (!item) return;
+  const parsed = Number(rawVal);
+  if (!commit && (!Number.isFinite(parsed) || parsed < 0)) return;
+  item.precio = Math.max(0, Number.isFinite(parsed) ? parsed : 0);
+  const subEl = document.getElementById(`cart-item-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtMoney((Number(item.qty) || 1) * item.precio);
+  syncCartTotalsToMovForm();
+  if (commit) renderCart();
 }
 
 function renderCart() {
   const list = document.getElementById('cart-items-list');
   if (!currentCart.length) {
     if (list) list.innerHTML = '';
+    const montoEl = document.getElementById('mov-monto');
+    const detEl = document.getElementById('mov-detalle');
+    if (montoEl && !montoEl.value) montoEl.value = '';
+    if (detEl && /^\d+x\s/.test(detEl.value)) detEl.value = '';
     renderMovStockImpactPreview();
     return;
   }
-  let total = 0;
-  const details = [];
+
+  const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   list.innerHTML = currentCart.map((item, idx) => {
-    const sub = item.qty * item.precio;
-    total += sub;
-    details.push(`${item.qty}x ${item.producto}`);
+    const qty = Math.max(1, Number(item.qty) || 1);
+    const precio = Math.max(0, Number(item.precio) || 0);
+    const sub = qty * precio;
+    const prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(item.codigo || '').toUpperCase());
+    const safeCode = escapeAttr(item.codigo || '');
+    const jsCode = escJs(prod ? prod.codigo : item.codigo || '');
+    const thumbSrc = prod ? getInvThumbSrc(prod) : '';
+    const stockLive = prod ? getEffectiveInvStock(prod) : null;
+    const isCombo = prod ? isInvCombo(prod) : false;
+
     return `
-      <div class="cart-chip">
-        <span><strong>${item.qty}x</strong> ${item.producto} (${fmtMoney(sub)})</span>
-        <button type="button" class="btn-icon" onclick="removeCartItem(${idx})" style="font-size:14px;">✕</button>
+      <div class="cart-item-card">
+        <div class="cart-item-top">
+          <button type="button" class="cart-item-thumb-btn" onclick="${thumbSrc && prod ? `openProductLightbox('${jsCode}')` : (prod ? `openProductModalFromOp('cart', '${jsCode}')` : '')}" title="${thumbSrc ? 'Ver foto ampliada' : (prod ? 'Editar / subir foto' : 'Producto')}">
+            ${thumbSrc
+              ? `<img src="${thumbSrc}" class="cart-item-thumb" alt="${escapeAttr(item.producto)}" />`
+              : `<span class="cart-item-thumb-empty">${isCombo ? '🎁' : '📦'}</span>`
+            }
+          </button>
+          <div class="cart-item-info">
+            <div class="cart-item-title">${escapeAttr(item.producto)}</div>
+            <div class="cart-item-meta">
+              <span>${safeCode || 'Manual'}</span>
+              ${stockLive !== null ? `<span>· Stock: <strong>${stockLive} u.</strong></span>` : ''}
+            </div>
+          </div>
+          <div class="cart-item-head-actions">
+            ${prod ? `<button type="button" class="cart-item-edit-btn" onclick="openProductModalFromOp('cart', '${jsCode}')" title="Editar datos, stock, precio o foto en Inventario">✏️</button>` : ''}
+            <button type="button" class="cart-item-del-btn" onclick="removeCartItem(${idx})" title="Quitar de la operación">✕</button>
+          </div>
+        </div>
+        <div class="cart-item-controls">
+          <div class="cart-qty-stepper">
+            <button type="button" class="cart-qty-btn" onclick="changeCartItemQty(${idx}, -1)" aria-label="Restar 1">−</button>
+            <input type="number" min="1" step="1" class="cart-qty-input" value="${qty}" oninput="setCartItemQty(${idx}, this.value, false)" onchange="setCartItemQty(${idx}, this.value, true)" aria-label="Cantidad" />
+            <button type="button" class="cart-qty-btn" onclick="changeCartItemQty(${idx}, 1)" aria-label="Sumar 1">+</button>
+          </div>
+          <label class="cart-price-field" title="Precio unitario en esta operación">
+            <span>$</span>
+            <input type="number" min="0" step="any" class="cart-price-input" value="${precio}" oninput="setCartItemPrice(${idx}, this.value, false)" onchange="setCartItemPrice(${idx}, this.value, true)" aria-label="Precio unitario" />
+          </label>
+          <strong class="cart-item-sub" id="cart-item-sub-${idx}">${fmtMoney(sub)}</strong>
+        </div>
       </div>
     `;
   }).join('');
 
-  document.getElementById('mov-monto').value = total;
-  document.getElementById('mov-detalle').value = details.join(', ');
-  updateMovClientBalanceNotice();
-  renderMovStockImpactPreview();
+  syncCartTotalsToMovForm();
 }
 
 /* --- PROCESAMIENTO DE AUDIOS DE WHATSAPP Y TEXTO CON GEMINI + PARSER LOCAL --- */
@@ -5843,7 +6167,10 @@ function showQuickSinglePreview(op) {
       <div class="quick-preview-field quick-preview-field-full autocomplete-wrap">
         <label for="quick-preview-cliente">
           <span>Cliente</span>
-          <button type="button" class="btn-sm btn-pay" style="padding:2px 8px; font-size:10.5px;" onclick="fillQuickPreviewConsumidorFinal()">⚡ Mostrador</button>
+          <span style="display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap;">
+            <button type="button" id="quick-preview-edit-client-btn" class="btn-sm btn-edit-inline-chip" style="padding:2px 8px; font-size:10.5px; ${matched ? 'display:inline-flex;' : 'display:none;'}" onclick="openEditClientFromOpInput('quick-preview-cliente')" title="Editar datos de este cliente">✏️ Editar</button>
+            <button type="button" class="btn-sm btn-pay" style="padding:2px 8px; font-size:10.5px;" onclick="fillQuickPreviewConsumidorFinal()">⚡ Mostrador</button>
+          </span>
         </label>
         <input type="text" id="quick-preview-cliente" autocomplete="off" value="${escapeAttr(isAnon && normTipo === 'VENTA CONTADO' ? '' : cli)}" placeholder="Escribí nombre, barbería, apodo o elegí..." oninput="updateQuickSingleField('cliente', this.value)" onchange="updateQuickSingleField('cliente', this.value)" onkeydown="handleClientAutocompleteKeydown(event, 'quick-preview-cliente', 'quick-preview-client-suggestions', 'quick-preview')" />
         <div id="quick-preview-client-suggestions" class="cli-suggest-list" style="${suggestionsHtml ? 'display:flex;' : 'display:none;'}">${suggestionsHtml}</div>
@@ -5974,6 +6301,10 @@ function updateQuickSingleCardUI() {
   if (abonoLabel) abonoLabel.textContent = normTipo === 'VENTA CONTADO' ? 'Abono a deuda previa ($)' : 'Abono / Entrega simultánea ($)';
 
   const { matched } = isAnon ? { matched: null } : findLiveClientMatchInfo(cli);
+  const editCliBtn = document.getElementById('quick-preview-edit-client-btn');
+  if (editCliBtn) {
+    editCliBtn.style.display = matched ? 'inline-flex' : 'none';
+  }
   const deudaActual = matched ? getClientBalance(matched) : 0;
   if (fillDebtBtn) {
     if (deudaActual > 0 && showAbono) {
@@ -7665,6 +7996,15 @@ function renderMovements() {
 
     const delAction = m.isOrder ? `deleteOrder('${m.id}')` : `deleteMovement('${m.id}')`;
     const badgeText = m.isOrder ? '📦 ' + m.tipo : (normTipo === 'PAGO FACTURA' ? '🧾 PAGO A FACTURA' : getOpTypeLabel(m.tipo));
+    const itemThumbsHtml = (Array.isArray(m.items) && m.items.length)
+      ? m.items.slice(0, 4).map(it => {
+          const prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(it.codigo || '').toUpperCase());
+          const thumbSrc = prod ? getInvThumbSrc(prod) : '';
+          if (!thumbSrc) return '';
+          const escCode = String(prod.codigo || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+          return `<button type="button" class="mov-history-thumb-btn" onclick="openProductLightbox('${escCode}')" title="${escapeAttr(it.qty + 'x ' + (prod.producto || it.producto || ''))}"><img src="${thumbSrc}" alt="${escapeAttr(prod.producto || '')}" /></button>`;
+        }).filter(Boolean).join('')
+      : '';
 
     return `
       <tr>
@@ -7672,6 +8012,7 @@ function renderMovements() {
         <td>
           <div class="font-bold">${escapeAttr(m.barberia)}${m.barbero ? ' · ' + escapeAttr(m.barbero) : ''}</div>
           <div class="muted" style="font-size:11.5px;">${m.zona && m.zona !== 'MOSTRADOR / SIN ZONA' && m.zona !== 'SIN ZONA' ? escapeAttr(m.zona) + ' · ' : ''}${escapeAttr(m.detalle || '')}</div>
+          ${itemThumbsHtml ? `<div class="mov-history-items-thumbs">${itemThumbsHtml}</div>` : ''}
         </td>
         <td><span class="kpi-badge ${badgeClass}">${badgeText}</span></td>
         <td class="text-right font-bold">${fmtMoney(m.monto)}</td>
@@ -8311,6 +8652,8 @@ function renderClients() {
     const isNearCap = !isCapReached && pct >= 80;
     const barCls = isCapReached ? 'is-capped' : (isNearCap ? 'is-near' : '');
     const saldoTextCls = saldo > 0 ? (isCapReached ? 'text-red' : 'text-amber') : 'text-green';
+    const isDebtFlashing = Boolean(lastEditedClientFlash && lastEditedClientFlash.clientId === c.id && lastEditedClientFlash.until > Date.now());
+    const safeClientId = escapeAttr(c.id);
 
     return `
       <tr>
@@ -8324,10 +8667,15 @@ function renderClients() {
             <span class="muted" style="font-size:11px;">Tope ${fmtMoney(tier.limit)}</span>
           </div>
         </td>
-        <td class="text-right">
+        <td class="text-right ${isDebtFlashing ? 'inv-cell-flash' : ''}">
           <div class="cli-debt-progress-wrap">
             <div class="cli-debt-progress-head">
-              <strong class="${saldoTextCls}">${fmtMoney(saldo)}</strong>
+              <div class="cli-inline-debt-slot">
+                <button type="button" class="cli-inline-debt-btn ${saldoTextCls}" data-cli-debt-id="${safeClientId}" onclick="startInlineClientDebtEdit(this, '${safeClientId}')" title="Tocá para editar rápido la deuda (Tope ${fmtMoney(tier.limit)})">
+                  <span>${fmtMoney(saldo)}</span>
+                  <span class="inv-pencil-hint" aria-hidden="true">✎</span>
+                </button>
+              </div>
               ${isCapReached ? `<span class="badge-cap-reached">TOPE ALCANZADO</span>` : ''}
             </div>
             <div class="cli-debt-bar" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
@@ -8338,15 +8686,150 @@ function renderClients() {
         </td>
         <td class="text-right" style="white-space:nowrap;">
           <div class="action-icon-group">
-            <button class="btn-icon" onclick="openOperationWithClient('${c.id}')" title="Nueva operación para este cliente">📝</button>
-            <button class="btn-icon" onclick="openDeudaBaseModal('${c.id}')" title="Editar deuda base / saldo">💳</button>
-            <button class="btn-icon" onclick="openClientModal('${c.id}')" title="Editar cliente">✏️</button>
-            <button class="btn-icon btn-icon-del" onclick="deleteClient('${c.id}')" title="Eliminar cliente">🗑</button>
+            <button class="btn-icon" onclick="openOperationWithClient('${safeClientId}')" title="Nueva operación para este cliente">📝</button>
+            <button class="btn-icon" onclick="openClientModal('${safeClientId}')" title="Editar cliente">✏️</button>
+            <button class="btn-icon btn-icon-del" onclick="deleteClient('${safeClientId}')" title="Eliminar cliente">🗑</button>
           </div>
         </td>
       </tr>
     `;
   }).join('') : `<tr><td colspan="7" class="text-center muted" style="padding:24px;">No hay clientes que coincidan con los filtros seleccionados.</td></tr>`;
+}
+
+function applyClientDebtAdjustment(c, currentSaldo, targetSaldo) {
+  if (!c || targetSaldo === currentSaldo) return false;
+  const ts = Date.now();
+  const b1 = (c.barberia || '').trim().toUpperCase();
+  const b2 = (c.barbero || '').trim().toUpperCase();
+  const z = normalizeZoneName(c.zona || '');
+
+  if (targetSaldo > currentSaldo) {
+    const diff = targetSaldo - currentSaldo;
+    db.movs.push({
+      id: 'MOV-' + ts,
+      fecha: todayISO(),
+      createdAt: ts,
+      barberia: b1,
+      barbero: b2,
+      zona: z,
+      tipo: 'VENTA A CREDITO',
+      detalle: 'Ajuste rápido de deuda (Clientes)',
+      medio: 'CUENTA CORRIENTE',
+      monto: diff,
+      items: [],
+      obs: 'Editado en línea desde Clientes'
+    });
+  } else {
+    const diff = currentSaldo - targetSaldo;
+    db.movs.push({
+      id: 'MOV-' + ts,
+      fecha: todayISO(),
+      createdAt: ts,
+      barberia: b1,
+      barbero: b2,
+      zona: z,
+      tipo: 'ABONO / PAGO',
+      detalle: 'Ajuste / Abono rápido de deuda (Clientes)',
+      medio: 'EFECTIVO',
+      monto: diff,
+      items: [],
+      obs: 'Editado en línea desde Clientes'
+    });
+  }
+  return true;
+}
+
+function startInlineClientDebtEdit(triggerEl, clientId) {
+  const c = (db.clients || []).find(x => x.id === clientId);
+  if (!c || !triggerEl || !triggerEl.parentElement) return;
+
+  const slot = triggerEl.parentElement;
+  if (slot.querySelector('.cli-inline-debt-input')) return;
+
+  const currentSaldo = Math.max(0, getClientBalance(c));
+  const tier = getClientTierMeta(c);
+
+  const wrap = document.createElement('div');
+  wrap.className = 'cli-inline-debt-edit-wrap';
+
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.min = '0';
+  input.step = 'any';
+  input.inputMode = 'decimal';
+  input.className = 'cli-inline-debt-input';
+  input.value = String(currentSaldo);
+  input.setAttribute('aria-label', `Deuda de ${c.barberia}`);
+
+  const guide = document.createElement('div');
+  guide.className = 'cli-inline-debt-guide';
+  guide.textContent = `Enter guarda · Esc cancela · Tope ${fmtMoney(tier.limit)}`;
+
+  input.addEventListener('input', () => {
+    const candidate = Math.max(0, Math.round(Number(input.value) || 0));
+    if (candidate > currentSaldo && candidate > tier.limit) {
+      guide.classList.add('is-over');
+      guide.textContent = `⛔ Supera tope ${fmtMoney(tier.limit)} por ${fmtMoney(candidate - tier.limit)}`;
+    } else {
+      guide.classList.remove('is-over');
+      guide.textContent = `Enter guarda · Esc cancela · Tope ${fmtMoney(tier.limit)}`;
+    }
+  });
+
+  wrap.appendChild(input);
+  wrap.appendChild(guide);
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+
+    if (!save || input.value.trim() === '') {
+      renderClients();
+      return;
+    }
+
+    const targetSaldo = Math.max(0, Math.round(Number(input.value) || 0));
+    if (targetSaldo === currentSaldo) {
+      renderClients();
+      return;
+    }
+
+    if (targetSaldo > currentSaldo && targetSaldo > tier.limit) {
+      renderClients();
+      showCreditLimitBlockModal({
+        clientLabel: `${c.barberia} | ${c.barbero}`,
+        tier,
+        deudaActual: currentSaldo,
+        tope: tier.limit,
+        monto: targetSaldo - currentSaldo,
+        nuevoTotal: targetSaldo,
+        exceso: targetSaldo - tier.limit
+      }, 'client-inline-debt');
+      return;
+    }
+
+    applyClientDebtAdjustment(c, currentSaldo, targetSaldo);
+    lastEditedClientFlash = { clientId: c.id, until: Date.now() + 1800 };
+    await persistData();
+    showToast(`💳 Deuda de ${c.barberia} actualizada a ${fmtMoney(targetSaldo)}`);
+  };
+
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener('blur', () => finish(true));
+
+  slot.innerHTML = '';
+  slot.appendChild(wrap);
+  input.focus();
+  input.select();
 }
 
 function openOperationWithClient(clientId) {
@@ -8447,6 +8930,7 @@ function openClientModal(id = null) {
     document.getElementById('cli-notas').value = c.notas || '';
     updateClientModalDebtPreview();
   } else {
+    returnEditedClientContext = null;
     document.getElementById('client-modal-title').textContent = 'Nuevo Cliente';
     resetClientModalForm();
   }
@@ -8756,18 +9240,38 @@ function saveClient(e) {
   }
 
   const fromSale = returnNewClientToSaleForm;
+  const editCtx = returnEditedClientContext;
   returnNewClientToSaleForm = false;
+  returnEditedClientContext = null;
   resetClientModalForm();
   closeModal('client-modal');
   persistData();
 
-  if (fromSale) {
-    const cliInput = document.getElementById('mov-cliente-search');
-    if (cliInput) {
-      cliInput.value = `${payload.barberia} | ${payload.barbero}`;
+  const compositeVal = payload.barbero ? `${payload.barberia} | ${payload.barbero}` : payload.barberia;
+  if (editCtx && editCtx.targetInputId) {
+    const targetInput = document.getElementById(editCtx.targetInputId);
+    if (targetInput) targetInput.value = compositeVal;
+    if (editCtx.targetInputId === 'mov-cliente-search') {
       hideMovClientAlert();
       updateAbonoParcialVisibility();
       updateMovClientBalanceNotice();
+      updateMovClientEditBtn();
+    } else if (editCtx.targetInputId === 'edit-op-cliente') {
+      updateEditOpClientEditBtn();
+    } else if (editCtx.targetInputId === 'quick-preview-cliente' && quickSingleDraft) {
+      quickSingleDraft.cliente = compositeVal;
+      quickSingleDraft.zona = normalizeZoneName(payload.zona || '');
+      updateQuickSingleCardUI();
+    }
+    showToast('✅ Datos del cliente actualizados en la operación');
+  } else if (fromSale) {
+    const cliInput = document.getElementById('mov-cliente-search');
+    if (cliInput) {
+      cliInput.value = compositeVal;
+      hideMovClientAlert();
+      updateAbonoParcialVisibility();
+      updateMovClientBalanceNotice();
+      updateMovClientEditBtn();
     }
     showToast('✅ Cliente creado y seleccionado en la venta');
   } else {
@@ -11682,6 +12186,8 @@ async function saveProduct(e) {
   const customCode = document.getElementById('prod-codigo').value.trim().toUpperCase();
   const nombre = document.getElementById('prod-nombre').value.trim().toUpperCase();
   const venta = Math.max(0, Number(document.getElementById('prod-venta').value) || 0);
+  const opCtx = returnProductModalContext;
+  returnProductModalContext = null;
 
   if (!nombre) {
     showToast('Ingresá el nombre del artículo');
@@ -11689,6 +12195,7 @@ async function saveProduct(e) {
     return;
   }
 
+  let savedFinalCode = '';
   if (mode === 'COMBO') {
     if (!currentComboComponents.length) {
       showToast('Agregá al menos 1 producto existente al combo');
@@ -11712,6 +12219,7 @@ async function saveProduct(e) {
         prod.venta = venta;
         await applyProductModalPhotoToRecord(prod, nextCode, originalCode);
         propagateProductChangesToCartsAndCombos(originalCode, nextCode, nombre, venta);
+        savedFinalCode = nextCode;
       }
       syncComboDerivedFields();
       showInvStockFeedback(`✅ Combo actualizado (${nombre}) · Sincronizado en Operaciones`);
@@ -11730,6 +12238,7 @@ async function saveProduct(e) {
       await applyProductModalPhotoToRecord(newCombo, newCode);
       db.inv.unshift(newCombo);
       syncComboDerivedFields();
+      savedFinalCode = newCode;
       showInvStockFeedback(`✅ Combo creado (${nombre}: ${getComboAvailableStock(newCombo)} disponibles)`);
       showToast('✅ Combo creado en inventario');
     }
@@ -11750,6 +12259,7 @@ async function saveProduct(e) {
         prod.venta = venta;
         await applyProductModalPhotoToRecord(prod, nextCode, originalCode);
         propagateProductChangesToCartsAndCombos(originalCode, nextCode, nombre, venta);
+        savedFinalCode = nextCode;
       }
       syncComboDerivedFields();
       showInvStockFeedback(`✅ Stock actualizado (${nombre}: ${stock} u.) · Sincronizado en Operaciones`);
@@ -11765,6 +12275,7 @@ async function saveProduct(e) {
       };
       await applyProductModalPhotoToRecord(newProd, newCode);
       db.inv.unshift(newProd);
+      savedFinalCode = newCode;
       showInvStockFeedback(`✅ Producto agregado al stock (${nombre}: ${stock} u.)`);
       showToast('✅ Producto agregado al stock');
     }
@@ -11774,6 +12285,26 @@ async function saveProduct(e) {
   currentProductModalThumb = '';
   closeModal('product-modal');
   await persistData();
+
+  if (opCtx && savedFinalCode) {
+    if (opCtx.autoAddCreated && opCtx.sourceContext === 'prod-pick-search') {
+      addCartItem(savedFinalCode);
+    } else if (opCtx.autoAddCreated && opCtx.sourceContext === 'edit-op-prod-search') {
+      addEditOpCartItem(savedFinalCode);
+    } else {
+      if (currentCart.length && typeof renderCart === 'function') renderCart();
+      if (editOpCart.length && typeof renderEditOpCart === 'function') renderEditOpCart(false);
+    }
+    const movSugBox = document.getElementById('prod-pick-suggestions');
+    if (movSugBox && movSugBox.style.display !== 'none') {
+      renderProductSuggestions('prod-pick-search', 'prod-pick-suggestions', 'selectMovProductChip');
+    }
+    updateOpProductEditBtn('prod-pick-search', 'mov-edit-prod-btn');
+    updateOpProductEditBtn('edit-op-prod-search', 'edit-op-edit-prod-btn');
+  } else {
+    if (currentCart.length && typeof renderCart === 'function') renderCart();
+    if (editOpCart.length && typeof renderEditOpCart === 'function') renderEditOpCart(false);
+  }
 }
 
 function deleteProduct(codigo, onConfirmed = null) {
@@ -13236,10 +13767,12 @@ function closeModal(id) {
   hideAllSuggestionDropdowns();
   if (id === 'client-modal') {
     returnNewClientToSaleForm = false;
+    returnEditedClientContext = null;
     resetClientModalForm();
   } else if (id === 'deuda-base-modal') {
     resetDeudaBaseModalForm();
   } else if (id === 'product-modal') {
+    returnProductModalContext = null;
     resetProductModalForm();
     currentProductModalThumb = '';
   } else if (id === 'quick-add-stock-modal') {

@@ -416,6 +416,7 @@
               <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
                 <label id="mov-cliente-label" style="margin-bottom:0;">Cliente</label>
                 <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <button type="button" id="mov-edit-client-btn" class="btn-sm btn-edit-inline-chip" style="display:none;" onclick="openEditClientFromOpInput('mov-cliente-search')" title="Editar datos de este cliente sin salir de Operaciones">✏️ Editar</button>
                   <button type="button" class="btn-sm btn-create-cli" onclick="openClientModalFromSale()">+ Crear cliente</button>
                   <button type="button" class="btn-sm btn-pay" style="padding:3px 9px; font-size:11px;" onclick="fillConsumidorFinal()">⚡ Mostrador</button>
                 </div>
@@ -428,11 +429,21 @@
 
             <!-- SELECTOR DE PRODUCTOS -->
             <div id="product-picker-box" class="picker-box autocomplete-wrap">
-              <label style="font-size:12px; font-weight:600; color:#93c5fd; display:block; margin-bottom:6px;">📦 Stock</label>
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+                <label style="font-size:12px; font-weight:600; color:#93c5fd; margin-bottom:0;">📦 Stock</label>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <button type="button" id="mov-edit-prod-btn" class="btn-sm btn-edit-inline-chip" style="display:none;" onclick="openEditProductFromOpInput('prod-pick-search')" title="Editar este producto en Stock sin salir de Operaciones">✏️ Editar</button>
+                  <button type="button" class="btn-sm btn-create-cli" onclick="openProductModalFromOp('prod-pick-search')" title="Crear nuevo artículo en Stock sin salir de Operaciones">+ Nuevo</button>
+                </div>
+              </div>
               <div class="picker-row">
-                <input type="text" id="prod-pick-search" autocomplete="off" placeholder="Producto o código ART-..." oninput="renderProductSuggestions('prod-pick-search', 'prod-pick-suggestions', 'selectMovProductChip')" onkeydown="handleProductPickerKeydown(event, 'prod-pick-search', 'prod-pick-suggestions', addCartItem, 'mov')" />
-                <input type="number" id="prod-pick-qty" value="1" min="1" style="width:64px; text-align:center;" onkeydown="handleProductQtyKeydown(event, addCartItem)" />
-                <button type="button" class="btn-ghost" onclick="addCartItem()" title="Agregar producto">+</button>
+                <input type="text" id="prod-pick-search" autocomplete="off" placeholder="Producto o código ART-..." oninput="onOpProductSearchInput('prod-pick-search', 'prod-pick-suggestions', 'selectMovProductChip', 'mov-edit-prod-btn')" onchange="updateOpProductEditBtn('prod-pick-search', 'mov-edit-prod-btn')" onkeydown="handleProductPickerKeydown(event, 'prod-pick-search', 'prod-pick-suggestions', addCartItem, 'mov')" />
+                <div class="picker-qty-stepper">
+                  <button type="button" class="picker-step-btn" onclick="stepPickerQty('prod-pick-qty', -1)" aria-label="Restar cantidad">−</button>
+                  <input type="number" id="prod-pick-qty" value="1" min="1" style="width:50px; text-align:center;" onkeydown="handleProductQtyKeydown(event, addCartItem)" />
+                  <button type="button" class="picker-step-btn" onclick="stepPickerQty('prod-pick-qty', 1)" aria-label="Sumar cantidad">+</button>
+                </div>
+                <button type="button" class="btn-ghost picker-add-btn" onclick="addCartItem()" title="Agregar producto">+</button>
               </div>
               <div id="prod-pick-suggestions" class="cli-suggest-list" style="display:none;"></div>
               <div id="cart-items-list" class="cart-list"></div>
@@ -759,7 +770,6 @@
         <div class="panel-head">
           <h2>Clientes</h2>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button type="button" class="btn-ghost" onclick="openDeudaBaseModal()">💳 Deuda Base</button>
             <button type="button" class="btn-primary" onclick="openClientModal()">+ Nuevo Cliente</button>
           </div>
         </div>
@@ -1344,19 +1354,32 @@
         </div>
 
         <div class="form-group autocomplete-wrap">
-          <label id="edit-op-cliente-label">Cliente (Barbería | Barbero)</label>
-          <input type="text" id="edit-op-cliente" autocomplete="off" placeholder="Dejar vacío para Consumidor Final" oninput="onGenericClientSearchInput('edit-op-cliente', 'edit-op-client-suggestions')" onkeydown="handleClientAutocompleteKeydown(event, 'edit-op-cliente', 'edit-op-client-suggestions', 'edit-op')" />
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+            <label id="edit-op-cliente-label" style="margin-bottom:0;">Cliente (Barbería | Barbero)</label>
+            <button type="button" id="edit-op-edit-client-btn" class="btn-sm btn-edit-inline-chip" style="display:none;" onclick="openEditClientFromOpInput('edit-op-cliente')" title="Editar datos de este cliente">✏️ Editar cliente</button>
+          </div>
+          <input type="text" id="edit-op-cliente" autocomplete="off" placeholder="Dejar vacío para Consumidor Final" oninput="onEditOpClientSearchInput()" onchange="updateEditOpClientEditBtn()" onkeydown="handleClientAutocompleteKeydown(event, 'edit-op-cliente', 'edit-op-client-suggestions', 'edit-op')" />
           <div id="edit-op-client-suggestions" class="cli-suggest-list" style="display:none;"></div>
         </div>
 
         <!-- PRODUCTOS VINCULADOS A LA OPERACIÓN -->
         <div class="picker-box autocomplete-wrap" id="edit-op-picker-box">
-          <label style="font-size:12px; font-weight:600; color:#93c5fd; display:block; margin-bottom:8px;">
-            📦 Productos de esta operación (recalcula stock automáticamente)
-          </label>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+            <label style="font-size:12px; font-weight:600; color:#93c5fd; margin-bottom:0;">
+              📦 Productos de esta operación (recalcula stock automáticamente)
+            </label>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <button type="button" id="edit-op-edit-prod-btn" class="btn-sm btn-edit-inline-chip" style="display:none;" onclick="openEditProductFromOpInput('edit-op-prod-search')" title="Editar este producto en Stock">✏️ Editar</button>
+              <button type="button" class="btn-sm btn-create-cli" onclick="openProductModalFromOp('edit-op-prod-search')" title="Crear nuevo producto en Stock">+ Nuevo</button>
+            </div>
+          </div>
           <div class="picker-row">
-            <input type="text" id="edit-op-prod-search" autocomplete="off" placeholder="Agregar producto o código ART-..." oninput="renderProductSuggestions('edit-op-prod-search', 'edit-op-prod-suggestions', 'selectEditOpProductChip')" onkeydown="handleProductPickerKeydown(event, 'edit-op-prod-search', 'edit-op-prod-suggestions', addEditOpCartItem, 'edit-op')" />
-            <input type="number" id="edit-op-prod-qty" value="1" min="1" style="width:68px; text-align:center;" onkeydown="handleProductQtyKeydown(event, addEditOpCartItem)" />
+            <input type="text" id="edit-op-prod-search" autocomplete="off" placeholder="Agregar producto o código ART-..." oninput="onOpProductSearchInput('edit-op-prod-search', 'edit-op-prod-suggestions', 'selectEditOpProductChip', 'edit-op-edit-prod-btn')" onchange="updateOpProductEditBtn('edit-op-prod-search', 'edit-op-edit-prod-btn')" onkeydown="handleProductPickerKeydown(event, 'edit-op-prod-search', 'edit-op-prod-suggestions', addEditOpCartItem, 'edit-op')" />
+            <div class="picker-qty-stepper">
+              <button type="button" class="picker-step-btn" onclick="stepPickerQty('edit-op-prod-qty', -1)" aria-label="Restar cantidad">−</button>
+              <input type="number" id="edit-op-prod-qty" value="1" min="1" style="width:50px; text-align:center;" onkeydown="handleProductQtyKeydown(event, addEditOpCartItem)" />
+              <button type="button" class="picker-step-btn" onclick="stepPickerQty('edit-op-prod-qty', 1)" aria-label="Sumar cantidad">+</button>
+            </div>
             <button type="button" class="btn-ghost" onclick="addEditOpCartItem()">+ Añadir</button>
           </div>
           <div id="edit-op-prod-suggestions" class="cli-suggest-list" style="display:none;"></div>
