@@ -7893,7 +7893,8 @@ function renderMovements() {
     document.getElementById('report-pedido-monto').textContent = fmtMoney(rangePedido);
     document.getElementById('report-pedido-count').textContent = `${rangePedidoCount} ${rangePedidoCount === 1 ? 'pedido' : 'pedidos'}`;
 
-    document.getElementById('report-range-label').textContent = rangeHumanLabel;
+    const rangeLabelEl = document.getElementById('report-range-label');
+    if (rangeLabelEl) rangeLabelEl.textContent = rangeHumanLabel;
 
     const cardContado = document.getElementById('card-chk-contado');
     const cardCredito = document.getElementById('card-chk-credito');
@@ -13235,25 +13236,25 @@ function getInvoiceBadgeMetaHtml(inv) {
   const s = getInvoicePaymentSummary(inv);
   if (!s.isCredit) {
     return {
-      badgeHtml: `<span class="kpi-badge badge-green">✅ Contado · Pagada</span>`,
+      badgeHtml: `<span class="kpi-badge badge-green">Pagada</span>`,
       subHtml: ''
     };
   }
   if (s.isPaid) {
     return {
-      badgeHtml: `<span class="kpi-badge badge-green">💳 Crédito · Pagada</span>`,
-      subHtml: `<div class="muted" style="font-size:11px; margin-top:3px;">Abonado: ${fmtMoney(s.montoPagado)}</div>`
+      badgeHtml: `<span class="kpi-badge badge-green">Crédito · Pagada</span>`,
+      subHtml: ''
     };
   }
   if (s.isPartial) {
     return {
-      badgeHtml: `<span class="kpi-badge badge-amber">💳 Crédito · Parcial</span>`,
-      subHtml: `<div class="muted" style="font-size:11px; margin-top:3px;">Abonado: ${fmtMoney(s.montoPagado)} · <strong class="text-amber">Saldo: ${fmtMoney(s.saldoPendiente)}</strong></div>`
+      badgeHtml: `<span class="kpi-badge badge-amber">Parcial</span>`,
+      subHtml: `<div class="muted" style="font-size:11px; margin-top:3px;">Abonado ${fmtMoney(s.montoPagado)} · <strong class="text-amber">Saldo ${fmtMoney(s.saldoPendiente)}</strong></div>`
     };
   }
   return {
-    badgeHtml: `<span class="kpi-badge badge-amber">💳 Crédito · Pendiente</span>`,
-    subHtml: `<div class="muted" style="font-size:11px; margin-top:3px;"><strong class="text-amber">Saldo: ${fmtMoney(s.saldoPendiente)}</strong></div>`
+    badgeHtml: `<span class="kpi-badge badge-amber">Pendiente</span>`,
+    subHtml: `<div class="muted" style="font-size:11px; margin-top:3px;"><strong class="text-amber">Saldo ${fmtMoney(s.saldoPendiente)}</strong></div>`
   };
 }
 
@@ -13305,14 +13306,12 @@ function renderInvoices() {
       return cmp !== 0 ? cmp : (parseCreatedAtMs(b.createdAt) - parseCreatedAtMs(a.createdAt));
     });
 
-  const filteredSubtotal = filtered.reduce((acc, inv) => acc + Math.max(0, Number(inv.monto) || 0), 0);
   const filteredCreditPending = filtered.reduce((acc, inv) => acc + getInvoicePaymentSummary(inv).saldoPendiente, 0);
   const summaryEl = document.getElementById('invoices-filter-summary');
   if (summaryEl) {
-    const brandName = activeInvoiceBrandFilter === 'TODAS' ? 'Todas las empresas' : (getInvoiceBrandMeta(activeInvoiceBrandFilter)?.label || activeInvoiceBrandFilter);
     summaryEl.innerHTML = `
-      <span>Mostrando <strong>${filtered.length}</strong> de <strong>${all.length}</strong> facturas (${escapeAttr(brandName)})</span>
-      <span>Subtotal: <strong class="text-green">${fmtMoney(filteredSubtotal)}</strong>${filteredCreditPending > 0 ? ` · Crédito pendiente: <strong class="text-amber">${fmtMoney(filteredCreditPending)}</strong>` : ''}</span>
+      <span>Mostrando <strong>${filtered.length}</strong> de <strong>${all.length}</strong></span>
+      ${filteredCreditPending > 0 ? `<span>Saldo pendiente: <strong class="text-amber">${fmtMoney(filteredCreditPending)}</strong></span>` : ''}
     `;
   }
 
@@ -13324,43 +13323,34 @@ function renderInvoices() {
       const { badgeHtml, subHtml } = getInvoiceBadgeMetaHtml(inv);
       const safeId = escapeAttr(inv.id);
       const hasAttachment = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
-      const dirBadge = inv.direccion === 'COMPRA_PROVEEDOR'
-        ? `<span class="inv-dir-badge is-compra">📥 Compra</span>`
-        : (inv.direccion === 'VENTA_CLIENTE' ? `<span class="inv-dir-badge is-venta">📤 Venta</span>` : '');
+      const conceptoTitle = `${inv.numero ? `#${inv.numero} ` : ''}${inv.cliente || inv.detalle || '-'}`.trim();
 
       return `
         <tr>
           <td>
-            <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
-              <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
-              ${dirBadge}
-            </div>
+            <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
           </td>
+          <td class="font-bold">${escapeAttr(formatDateDMY(inv.fecha || ''))}</td>
           <td>
-            <div class="font-bold">${escapeAttr(inv.numero || '-')}</div>
-            <div class="muted" style="font-size:11.5px;">${escapeAttr(formatDateDMY(inv.fecha || ''))}</div>
-          </td>
-          <td class="font-bold">${escapeAttr(inv.cliente || '-')}</td>
-          <td>
-            <div>${escapeAttr(inv.detalle || '-')}</div>
-            ${inv.fileName ? `<div class="invoice-file-inline-tag">📎 ${escapeAttr(inv.fileName)}</div>` : ''}
+            <div class="font-bold">${escapeAttr(conceptoTitle)}</div>
+            ${inv.detalle && inv.detalle !== inv.cliente ? `<div class="muted" style="font-size:11.5px;">${escapeAttr(inv.detalle)}</div>` : ''}
             ${inv.notas ? `<div class="muted" style="font-size:11px;">${escapeAttr(inv.notas)}</div>` : ''}
           </td>
-          <td>${badgeHtml}${subHtml}</td>
           <td class="text-right font-bold">
             <div>${fmtMoney(inv.monto)}</div>
           </td>
+          <td>${badgeHtml}${subHtml}</td>
           <td class="text-right" style="white-space:nowrap;">
             <div class="action-icon-group">
-              <button type="button" class="btn-sm btn-view-file" onclick="openInvoicePrintPreview('${safeId}')" title="Ver detalle${hasAttachment ? ' y archivo adjunto' : ''}">👁️ Ver${hasAttachment ? ' 📎' : ''}</button>
-              ${pay.saldoPendiente > 0 ? `<button type="button" class="btn-sm btn-pay" onclick="payInvoiceInOperations('${safeId}')" title="Abonar esta factura en Operaciones">💵 Abonar</button>` : ''}
+              <button type="button" class="btn-sm btn-view-file" onclick="openInvoicePrintPreview('${safeId}')" title="Ver comprobante${hasAttachment ? ' y adjunto' : ''}">👁️ Ver${hasAttachment ? ' 📎' : ''}</button>
+              ${pay.saldoPendiente > 0 ? `<button type="button" class="btn-sm btn-pay" onclick="payInvoiceInOperations('${safeId}')" title="Abonar esta factura">💵 Abonar</button>` : ''}
               <button type="button" class="btn-icon" onclick="openInvoiceModal('${safeId}')" title="Editar factura">✏️</button>
               <button type="button" class="btn-icon btn-icon-del" onclick="deleteInvoice('${safeId}')" title="Eliminar factura">🗑</button>
             </div>
           </td>
         </tr>
       `;
-    }).join('') : `<tr><td colspan="7" class="text-center muted" style="padding:24px;">No hay facturas registradas para este filtro. Tocá "+ Nueva Factura" para cargar o analizar una.</td></tr>`;
+    }).join('') : `<tr><td colspan="6" class="text-center muted" style="padding:24px;">No hay facturas registradas para este filtro.</td></tr>`;
   }
 
   const cardsEl = document.getElementById('invoices-cards-list');
@@ -13371,30 +13361,24 @@ function renderInvoices() {
       const { badgeHtml, subHtml } = getInvoiceBadgeMetaHtml(inv);
       const safeId = escapeAttr(inv.id);
       const hasAttachment = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
-      const dirBadge = inv.direccion === 'COMPRA_PROVEEDOR'
-        ? `<span class="inv-dir-badge is-compra">📥 Compra</span>`
-        : (inv.direccion === 'VENTA_CLIENTE' ? `<span class="inv-dir-badge is-venta">📤 Venta</span>` : '');
+      const conceptoTitle = `${inv.numero ? `#${inv.numero} · ` : ''}${inv.cliente || inv.detalle || 'Comprobante'}`;
 
       return `
         <div class="inv-card invoice-mobile-card">
           <div class="invoice-mobile-card-head">
-            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-              <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
-              ${dirBadge}
-            </div>
+            <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
             <div>${badgeHtml}</div>
           </div>
           <div class="invoice-mobile-card-main">
-            <div>
-              <div class="font-bold" style="font-size:15px;">${escapeAttr(inv.cliente || '-')}</div>
-              <div class="muted" style="font-size:12px;">N° ${escapeAttr(inv.numero || '-')} · ${escapeAttr(formatDateDMY(inv.fecha || ''))}</div>
+            <div style="min-width:0;">
+              <div class="font-bold" style="font-size:15px;">${escapeAttr(conceptoTitle)}</div>
+              <div class="muted" style="font-size:12px;">${escapeAttr(formatDateDMY(inv.fecha || ''))}</div>
               ${subHtml}
             </div>
             <strong class="invoice-mobile-amount">${fmtMoney(inv.monto)}</strong>
           </div>
-          <div class="invoice-mobile-detail">${escapeAttr(inv.detalle || '-')}</div>
-          ${inv.fileName ? `<div class="invoice-file-inline-tag">📎 ${escapeAttr(inv.fileName)}</div>` : ''}
-          ${inv.notas ? `<div class="muted" style="font-size:11.5px;">Nota: ${escapeAttr(inv.notas)}</div>` : ''}
+          ${inv.detalle && inv.detalle !== inv.cliente ? `<div class="invoice-mobile-detail">${escapeAttr(inv.detalle)}</div>` : ''}
+          ${inv.notas ? `<div class="muted" style="font-size:11.5px;">${escapeAttr(inv.notas)}</div>` : ''}
           <div class="invoice-mobile-actions">
             <button type="button" class="btn-sm btn-view-file" onclick="openInvoicePrintPreview('${safeId}')">👁️ Ver${hasAttachment ? ' 📎' : ''}</button>
             ${pay.saldoPendiente > 0 ? `<button type="button" class="btn-sm btn-pay" onclick="payInvoiceInOperations('${safeId}')">💵 Abonar</button>` : ''}
@@ -13685,17 +13669,8 @@ function buildPrintableInvoiceHtml(inv) {
   const { badgeHtml } = getInvoiceBadgeMetaHtml(inv);
   const hasAtt = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
 
-  return `
-    <div class="inv-detail-card">
-      <div class="inv-detail-head">
-        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-          <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
-          <strong style="font-size:17px;">N° ${escapeAttr(inv.numero || '-')}</strong>
-          <span class="muted" style="font-size:12.5px;">${escapeAttr(formatDateDMY(inv.fecha || ''))}</span>
-        </div>
-        <div>${badgeHtml}</div>
-      </div>
-
+  const paymentStatsHtml = pay.isCredit
+    ? `
       <div class="inv-detail-meta-grid">
         <div class="inv-detail-stat">
           <span>Monto Total</span>
@@ -13709,18 +13684,42 @@ function buildPrintableInvoiceHtml(inv) {
           <span>Saldo Pendiente</span>
           <strong class="${pay.saldoPendiente > 0 ? 'text-amber' : 'text-green'}">${fmtMoney(pay.saldoPendiente)}</strong>
         </div>
+      </div>`
+    : `
+      <div class="inv-detail-meta-grid">
+        <div class="inv-detail-stat">
+          <span>Monto Pagado</span>
+          <strong>${fmtMoney(pay.monto)}</strong>
+        </div>
+        <div class="inv-detail-stat">
+          <span>Condición</span>
+          <strong class="text-green">Contado · Pagada</strong>
+        </div>
+      </div>`;
+
+  return `
+    <div class="inv-detail-card">
+      <div class="inv-detail-head">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <span class="invoice-brand-chip brand-chip-${meta.key.toLowerCase()}">${escapeAttr(meta.label)}</span>
+          <strong style="font-size:17px;">N° ${escapeAttr(inv.numero || '-')}</strong>
+          <span class="muted" style="font-size:12.5px;">${escapeAttr(formatDateDMY(inv.fecha || ''))}</span>
+        </div>
+        <div>${badgeHtml}</div>
       </div>
 
+      ${paymentStatsHtml}
+
       <div class="inv-detail-info-list">
-        <div><span class="muted">Proveedor / Destinatario:</span> <strong>${escapeAttr(inv.cliente || '-')}</strong></div>
-        <div><span class="muted">Detalle:</span> ${escapeAttr(inv.detalle || '-')}</div>
+        <div><span class="muted">Proveedor / Concepto:</span> <strong>${escapeAttr(inv.cliente || '-')}</strong></div>
+        ${inv.detalle ? `<div><span class="muted">Detalle:</span> ${escapeAttr(inv.detalle)}</div>` : ''}
         ${inv.notas ? `<div><span class="muted">Observaciones:</span> ${escapeAttr(inv.notas)}</div>` : ''}
       </div>
 
       <div id="invoice-detail-attachment-frame" class="inv-detail-attachment-frame">
         ${hasAtt
           ? `<div class="muted" style="font-size:12.5px; padding:12px;">Cargando archivo adjunto (${escapeAttr(inv.fileName || 'documento')})...</div>`
-          : `<div class="muted" style="font-size:12.5px; padding:12px;">Esta factura fue cargada sin archivo adjunto.</div>`}
+          : `<div class="muted" style="font-size:12.5px; padding:12px;">Sin archivo adjunto.</div>`}
       </div>
     </div>
   `;

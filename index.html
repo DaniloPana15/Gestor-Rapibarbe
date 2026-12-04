@@ -418,7 +418,7 @@
                 <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
                   <button type="button" id="mov-edit-client-btn" class="btn-sm btn-edit-inline-chip" style="display:none;" onclick="openEditClientFromOpInput('mov-cliente-search')" title="Editar datos de este cliente sin salir de Operaciones">✏️ Editar</button>
                   <button type="button" class="btn-sm btn-create-cli" onclick="openClientModalFromSale()">+ Crear cliente</button>
-                  <button type="button" class="btn-sm btn-pay" style="padding:3px 9px; font-size:11px;" onclick="fillConsumidorFinal()">⚡ Mostrador</button>
+                  <button type="button" class="btn-sm btn-pay" onclick="fillConsumidorFinal()">⚡ Mostrador</button>
                 </div>
               </div>
               <input type="text" id="mov-cliente-search" autocomplete="off" placeholder="Barbería | Barbero..." oninput="onMovClientInput()" onchange="onMovClientInput()" onkeydown="handleClientAutocompleteKeydown(event, 'mov-cliente-search', 'mov-client-suggestions', 'mov')" />
@@ -468,7 +468,7 @@
             <div class="form-group" id="abono-parcial-group">
               <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
                 <label id="mov-abono-parcial-label" for="mov-abono-parcial" style="margin-bottom:0;">Abono / Entrega simultánea ($ - opcional)</label>
-                <button type="button" id="btn-fill-deuda-previa" class="btn-sm btn-pay" style="display:none; padding:3px 9px; font-size:11px;" onclick="fillClientPendingDebtIntoAbono()">⚡ Saldar deuda</button>
+                <button type="button" id="btn-fill-deuda-previa" class="btn-sm btn-pay" style="display:none;" onclick="fillClientPendingDebtIntoAbono()">⚡ Saldar deuda</button>
               </div>
               <input type="number" id="mov-abono-parcial" min="0" step="any" placeholder="0" oninput="updateMovClientBalanceNotice()" />
             </div>
@@ -548,7 +548,6 @@
           <div class="glass-card panel-box daily-papa-card">
             <div class="panel-head" style="margin-bottom:10px;">
               <h3>📊 Resumen & Ventas por Zona</h3>
-              <span class="muted" style="font-size:11.5px;" id="report-range-label">Todo el historial</span>
             </div>
 
             <div class="papa-kpi-box papa-kpi-main" style="margin-bottom:10px;">
@@ -926,7 +925,6 @@
                 <input type="checkbox" id="inv-chk-sum-costo" checked onchange="renderInventorySummary()" />
               </div>
               <strong class="papa-kpi-value inv-sum-num" id="inv-sum-costo-val">$0</strong>
-              <span class="papa-kpi-sub">Capital invertido en mercadería</span>
               <span class="inv-sum-equiv" id="inv-sum-costo-equiv">1 unidad c/u: $0</span>
             </label>
 
@@ -936,7 +934,6 @@
                 <input type="checkbox" id="inv-chk-sum-venta" checked onchange="renderInventorySummary()" />
               </div>
               <strong class="papa-kpi-value inv-sum-num inv-sum-venta-color" id="inv-sum-venta-val">$0</strong>
-              <span class="papa-kpi-sub">Dinero total si vendés todo</span>
               <span class="inv-sum-equiv" id="inv-sum-venta-equiv">1 unidad c/u: $0</span>
             </label>
 
@@ -946,7 +943,6 @@
                 <input type="checkbox" id="inv-chk-sum-ganancia" checked onchange="renderInventorySummary()" />
               </div>
               <strong class="papa-kpi-value inv-sum-num text-green" id="inv-sum-ganancia-val">$0</strong>
-              <span class="papa-kpi-sub">Tu ganancia limpia estimada</span>
               <span class="inv-sum-equiv" id="inv-sum-ganancia-equiv">1 unidad c/u: $0</span>
             </label>
           </div>
@@ -954,7 +950,7 @@
 
         <div class="inv-list-section-head">
           <h3>📋 Listado de Productos</h3>
-          <span class="inv-list-section-hint">Tocá Costo o Venta para editar al instante</span>
+          <span class="inv-list-section-hint">Tocá un precio para editar</span>
         </div>
 
         <div class="inv-sticky-toolbar">
@@ -981,9 +977,9 @@
                 <th>Código</th>
                 <th>Producto</th>
                 <th class="text-center">Stock</th>
-                <th class="text-right" title="Lo que pagás (Costo)">Costo<span class="inv-th-sub">Lo que pagás</span></th>
-                <th class="text-right" title="A cuánto lo vendés (Venta)">Venta<span class="inv-th-sub">A cuánto vendés</span></th>
-                <th class="text-right" title="Lo que te queda limpio (Ganancia)">Ganancia<span class="inv-th-sub">Lo que te queda</span></th>
+                <th class="text-right" title="Costo de compra">Costo</th>
+                <th class="text-right" title="Precio de venta">Venta</th>
+                <th class="text-right" title="Ganancia por unidad">Ganancia</th>
                 <th class="text-right"></th>
               </tr>
             </thead>
@@ -1168,10 +1164,7 @@
     <main id="tab-facturas" class="tab-content">
       <div class="glass-card panel-box">
         <div class="panel-head inv-panel-head">
-          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <h2>🧾 Facturas</h2>
-            <span id="invoices-count-pill" class="trend-pill">0 facturas</span>
-          </div>
+          <h2>🧾 Facturas</h2>
           <div class="inv-head-actions">
             <button type="button" class="btn-primary" onclick="openInvoiceModal()">+ Nueva Factura</button>
           </div>
@@ -1185,7 +1178,6 @@
               <span class="muted" id="inv-brand-count-TODAS">0 fac.</span>
             </div>
             <strong class="invoice-brand-total" id="inv-brand-total-TODAS">$0</strong>
-            <span class="muted" style="font-size:11.5px;">Total acumulado</span>
           </div>
 
           <div class="invoice-brand-card brand-card-wmark" data-brand-card="WMARK" onclick="setInvoiceBrandFilter('WMARK')">
@@ -1194,7 +1186,6 @@
               <span class="muted" id="inv-brand-count-WMARK">0 fac.</span>
             </div>
             <strong class="invoice-brand-total" id="inv-brand-total-WMARK">$0</strong>
-            <span class="muted" style="font-size:11.5px;">Subtotal Wmark</span>
           </div>
 
           <div class="invoice-brand-card brand-card-vgr" data-brand-card="VGR" onclick="setInvoiceBrandFilter('VGR')">
@@ -1203,7 +1194,6 @@
               <span class="muted" id="inv-brand-count-VGR">0 fac.</span>
             </div>
             <strong class="invoice-brand-total" id="inv-brand-total-VGR">$0</strong>
-            <span class="muted" style="font-size:11.5px;">Subtotal VGR</span>
           </div>
 
           <div class="invoice-brand-card brand-card-mosku" data-brand-card="MOSKU" onclick="setInvoiceBrandFilter('MOSKU')">
@@ -1212,7 +1202,6 @@
               <span class="muted" id="inv-brand-count-MOSKU">0 fac.</span>
             </div>
             <strong class="invoice-brand-total" id="inv-brand-total-MOSKU">$0</strong>
-            <span class="muted" style="font-size:11.5px;">Subtotal Mosku</span>
           </div>
 
           <div class="invoice-brand-card brand-card-otra" data-brand-card="OTRA" onclick="setInvoiceBrandFilter('OTRA')">
@@ -1221,15 +1210,14 @@
               <span class="muted" id="inv-brand-count-OTRA">0 fac.</span>
             </div>
             <strong class="invoice-brand-total" id="inv-brand-total-OTRA">$0</strong>
-            <span class="muted" style="font-size:11.5px;">Otros proveedores</span>
           </div>
         </div>
 
         <!-- FILTROS Y BUSCADOR -->
         <div class="invoices-toolbar">
           <div class="invoices-filter-rows">
-            <div class="route-filters" id="invoice-brand-filters">
-              <button type="button" class="chip active" data-brand="TODAS" onclick="setInvoiceBrandFilter('TODAS', this)">Todas las marcas</button>
+            <div class="route-filters" id="invoice-brand-filters" style="display:none;">
+              <button type="button" class="chip active" data-brand="TODAS" onclick="setInvoiceBrandFilter('TODAS', this)">Todas</button>
               <button type="button" class="chip" data-brand="WMARK" onclick="setInvoiceBrandFilter('WMARK', this)">Wmark</button>
               <button type="button" class="chip" data-brand="VGR" onclick="setInvoiceBrandFilter('VGR', this)">VGR</button>
               <button type="button" class="chip" data-brand="MOSKU" onclick="setInvoiceBrandFilter('MOSKU', this)">Mosku</button>
@@ -1237,9 +1225,9 @@
             </div>
             <div class="route-filters" id="invoice-status-filters">
               <button type="button" class="chip active" data-inv-status="TODAS" onclick="setInvoiceStatusFilter('TODAS', this)">Todas</button>
-              <button type="button" class="chip" data-inv-status="PAGADAS" onclick="setInvoiceStatusFilter('PAGADAS', this)">✅ Pagadas</button>
-              <button type="button" class="chip" data-inv-status="CREDITO_PENDIENTE" onclick="setInvoiceStatusFilter('CREDITO_PENDIENTE', this)">💳 Crédito (Saldo pendiente)</button>
-              <button type="button" class="chip" data-inv-status="CREDITO" onclick="setInvoiceStatusFilter('CREDITO', this)">💳 Todas Crédito</button>
+              <button type="button" class="chip" data-inv-status="PAGADAS" onclick="setInvoiceStatusFilter('PAGADAS', this)">Pagadas</button>
+              <button type="button" class="chip" data-inv-status="CREDITO_PENDIENTE" onclick="setInvoiceStatusFilter('CREDITO_PENDIENTE', this)">Saldo pendiente</button>
+              <button type="button" class="chip" data-inv-status="CREDITO" onclick="setInvoiceStatusFilter('CREDITO', this)">Crédito</button>
             </div>
           </div>
           <div class="invoices-search-wrap search-input-box">
@@ -1255,11 +1243,10 @@
             <thead>
               <tr>
                 <th>Empresa</th>
-                <th>Fecha / N°</th>
-                <th>Cliente / Destinatario</th>
-                <th>Detalle</th>
-                <th>Estado</th>
+                <th>Fecha</th>
+                <th>N° / Concepto</th>
                 <th class="text-right">Monto</th>
+                <th>Estado</th>
                 <th class="text-right">Acciones</th>
               </tr>
             </thead>
@@ -1830,7 +1817,7 @@
               <span id="invoice-attached-badge" class="kpi-badge badge-blue">DOC</span>
               <div style="min-width:0;">
                 <div id="invoice-attached-name" class="font-bold" style="font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
-                <div id="invoice-attached-size" class="muted" style="font-size:11px;">Arrastrá otro archivo encima para reemplazarlo</div>
+                <div id="invoice-attached-size" class="muted" style="font-size:11px;"></div>
               </div>
             </div>
             <div class="invoice-attached-actions">
