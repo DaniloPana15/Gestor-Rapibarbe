@@ -1,0 +1,550 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // PILLAR 1 & GLOBAL SAFETY NET: Default-Deny Catch-All
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PILLAR 3 & PRIMITIVES: Identity, ID Hardening & Timestamp Helpers
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function parentWorkspaceExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isImmutableCoreFields() {
+      return existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().fsCreatedAt == existing().fsCreatedAt
+        && incoming().fsUpdatedAt == request.time;
+    }
+
+    // =========================================================================
+    // PILLAR 2 & 5: Validation Blueprints (No existing()/diff() inside helpers)
+    // =========================================================================
+    function isValidUserWorkspace(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'rev', 'deviceId', 'fsCreatedAt', 'fsUpdatedAt'])
+        && data.keys().hasOnly(['ownerId', 'email', 'displayName', 'rev', 'deviceId', 'fsCreatedAt', 'fsUpdatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.email is string && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() <= 160
+        && (data.rev is int || data.rev is float) && data.rev >= 0
+        && data.deviceId is string && data.deviceId.size() <= 128
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidSyncMeta(data, metaId) {
+      return data.keys().hasAll(['id', 'rev', 'deviceId', 'updatedAtIso', 'mediaItems', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'])
+        && data.keys().hasOnly(['id', 'rev', 'deviceId', 'updatedAtIso', 'mediaItems', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'])
+        && isValidId(data.id) && data.id == metaId
+        && (data.rev is int || data.rev is float) && data.rev >= 0
+        && data.deviceId is string && data.deviceId.size() <= 128
+        && data.updatedAtIso is string && data.updatedAtIso.size() <= 64
+        && data.mediaItems is map && data.mediaItems.keys().size() <= 2000
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidClient(data, clientId) {
+      return data.keys().hasAll([
+          'id', 'barberia', 'barbero', 'zona', 'ruta', 'telefono',
+          'categoria', 'direccion', 'deudaBase', 'notas',
+          'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'barberia', 'barbero', 'zona', 'ruta', 'telefono',
+          'categoria', 'direccion', 'deudaBase', 'notas',
+          'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == clientId
+        && data.barberia is string && data.barberia.size() >= 1 && data.barberia.size() <= 160
+        && data.barbero is string && data.barbero.size() <= 160
+        && data.zona is string && data.zona.size() <= 120
+        && data.ruta is string && data.ruta.size() <= 80
+        && data.telefono is string && data.telefono.size() <= 64
+        && data.categoria in ['DIAMOND', 'ORO', 'PLATA', 'COBRE']
+        && data.direccion is string && data.direccion.size() <= 240
+        && (data.deudaBase is int || data.deudaBase is float) && data.deudaBase >= 0
+        && data.notas is string && data.notas.size() <= 1000
+        && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidMovement(data, movId) {
+      return data.keys().hasAll([
+          'id', 'fecha', 'tipo', 'barberia', 'barbero', 'zona',
+          'monto', 'medio', 'detalle', 'obs', 'items',
+          'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'fecha', 'tipo', 'barberia', 'barbero', 'zona',
+          'monto', 'medio', 'detalle', 'obs', 'items',
+          'invoiceId', 'invoiceNumero', 'isBaseDebtAdjust',
+          'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == movId
+        && data.fecha is string && data.fecha.size() <= 32
+        && data.tipo in ['VENTA A CREDITO', 'VENTA CONTADO', 'ABONO / PAGO', 'PEDIDO', 'PAGO FACTURA']
+        && data.barberia is string && data.barberia.size() <= 180
+        && data.barbero is string && data.barbero.size() <= 160
+        && data.zona is string && data.zona.size() <= 120
+        && (data.monto is int || data.monto is float) && data.monto >= 0
+        && data.medio is string && data.medio.size() <= 64
+        && data.detalle is string && data.detalle.size() <= 2000
+        && data.obs is string && data.obs.size() <= 2000
+        && data.items is list && data.items.size() <= 200 && (data.items.size() == 0 || data.items[0] is map)
+        && (!('invoiceId' in data) || (data.invoiceId is string && data.invoiceId.size() <= 128))
+        && (!('invoiceNumero' in data) || (data.invoiceNumero is string && data.invoiceNumero.size() <= 120))
+        && (!('isBaseDebtAdjust' in data) || data.isBaseDebtAdjust is bool)
+        && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidInventoryItem(data, invId) {
+      return data.keys().hasAll([
+          'id', 'codigo', 'producto', 'stock', 'costo', 'venta',
+          'hasPhoto', 'thumb', 'isCombo', 'components',
+          'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'codigo', 'producto', 'stock', 'costo', 'venta',
+          'hasPhoto', 'thumb', 'isCombo', 'components',
+          'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == invId
+        && data.codigo is string && data.codigo.size() >= 1 && data.codigo.size() <= 128
+        && data.producto is string && data.producto.size() >= 1 && data.producto.size() <= 220
+        && (data.stock is int || data.stock is float) && data.stock >= -100000 && data.stock <= 10000000
+        && (data.costo is int || data.costo is float) && data.costo >= 0
+        && (data.venta is int || data.venta is float) && data.venta >= 0
+        && data.hasPhoto is bool
+        && data.thumb is string && data.thumb.size() <= 4500
+        && data.isCombo is bool
+        && data.components is list && data.components.size() <= 100 && (data.components.size() == 0 || data.components[0] is map)
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidOrder(data, orderId) {
+      return data.keys().hasAll([
+          'id', 'fecha', 'cliente', 'zona', 'ruta', 'marca', 'items',
+          'detalleManual', 'totalEstimado', 'sena', 'estado', 'stockDeducted',
+          'notas', 'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'fecha', 'cliente', 'zona', 'ruta', 'marca', 'items',
+          'detalleManual', 'totalEstimado', 'sena', 'estado', 'stockDeducted',
+          'notas', 'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == orderId
+        && data.fecha is string && data.fecha.size() <= 32
+        && data.cliente is string && data.cliente.size() <= 200
+        && data.zona is string && data.zona.size() <= 120
+        && data.ruta is string && data.ruta.size() <= 80
+        && data.marca is string && data.marca.size() <= 40
+        && data.items is list && data.items.size() <= 200 && (data.items.size() == 0 || data.items[0] is map)
+        && data.detalleManual is string && data.detalleManual.size() <= 2000
+        && (data.totalEstimado is int || data.totalEstimado is float) && data.totalEstimado >= 0
+        && (data.sena is int || data.sena is float) && data.sena >= 0
+        && data.estado in ['PENDIENTE', 'PREPARADO', 'ENTREGADO']
+        && data.stockDeducted is bool
+        && data.notas is string && data.notas.size() <= 2000
+        && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidTask(data, taskId) {
+      return data.keys().hasAll([
+          'id', 'fecha', 'categoria', 'tags', 'titulo', 'desc',
+          'hasImages', 'imageCount', 'done', 'createdAt', 'updatedAt',
+          'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'fecha', 'categoria', 'tags', 'titulo', 'desc',
+          'hasImages', 'imageCount', 'done', 'createdAt', 'updatedAt',
+          'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == taskId
+        && data.fecha is string && data.fecha.size() <= 32
+        && data.categoria in ['GENERAL', 'COMPRAS', 'LOGISTICA', 'STOCK', 'CONTENIDO', 'ADMIN']
+        && data.tags is list && data.tags.size() <= 20 && (data.tags.size() == 0 || data.tags[0] is string)
+        && data.titulo is string && data.titulo.size() >= 1 && data.titulo.size() <= 240
+        && data.desc is string && data.desc.size() <= 4000
+        && data.hasImages is bool
+        && (data.imageCount is int || data.imageCount is float) && data.imageCount >= 0 && data.imageCount <= 15
+        && data.done is bool
+        && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidInvoice(data, invoiceId) {
+      return data.keys().hasAll([
+          'id', 'empresa', 'fecha', 'numero', 'cliente', 'condicion',
+          'montoPagado', 'estado', 'detalle', 'monto', 'notas', 'direccion',
+          'hasFile', 'fileName', 'fileType', 'fileSize', 'createdAt', 'updatedAt',
+          'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'empresa', 'fecha', 'numero', 'cliente', 'condicion',
+          'montoPagado', 'estado', 'detalle', 'monto', 'notas', 'direccion',
+          'hasFile', 'fileName', 'fileType', 'fileSize', 'createdAt', 'updatedAt',
+          'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == invoiceId
+        && data.empresa in ['WMARK', 'VGR', 'MOSKU', 'OTRA']
+        && data.fecha is string && data.fecha.size() <= 32
+        && data.numero is string && data.numero.size() <= 120
+        && data.cliente is string && data.cliente.size() <= 200
+        && data.condicion in ['CONTADO', 'CREDITO']
+        && (data.montoPagado is int || data.montoPagado is float) && data.montoPagado >= 0
+        && data.estado in ['PAGADA', 'PENDIENTE']
+        && data.detalle is string && data.detalle.size() <= 2000
+        && (data.monto is int || data.monto is float) && data.monto >= 0
+        && data.notas is string && data.notas.size() <= 2000
+        && data.direccion is string && data.direccion.size() <= 240
+        && data.hasFile is bool
+        && data.fileName is string && data.fileName.size() <= 255
+        && data.fileType is string && data.fileType.size() <= 128
+        && (data.fileSize is int || data.fileSize is float) && data.fileSize >= 0
+        && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidTrashItem(data, trashId) {
+      return data.keys().hasAll([
+          'trashId', 'type', 'title', 'subtitle', 'deletedAt', 'expiresAt',
+          'data', 'meta', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'trashId', 'type', 'title', 'subtitle', 'deletedAt', 'expiresAt',
+          'data', 'meta', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.trashId) && data.trashId == trashId
+        && data.type in ['CLIENT', 'PRODUCT', 'TASK', 'MOVEMENT', 'ORDER', 'INVOICE']
+        && data.title is string && data.title.size() <= 240
+        && data.subtitle is string && data.subtitle.size() <= 300
+        && (data.deletedAt is int || data.deletedAt is float) && data.deletedAt >= 0
+        && (data.expiresAt is int || data.expiresAt is float) && data.expiresAt >= data.deletedAt
+        && data.data is map && data.data.keys().size() <= 60
+        && data.meta is map && data.meta.keys().size() <= 30
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidMediaItem(data, mediaId) {
+      return data.keys().hasAll([
+          'id', 'mediaKey', 'kindType', 'targetId', 'fullDataUrl', 'thumbDataUrl',
+          'images', 'fileName', 'fileType', 'fileSize', 'fileKind', 'dataUrl',
+          'previewText', 'previewTableHtml', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'mediaKey', 'kindType', 'targetId', 'fullDataUrl', 'thumbDataUrl',
+          'images', 'fileName', 'fileType', 'fileSize', 'fileKind', 'dataUrl',
+          'previewText', 'previewTableHtml', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == mediaId
+        && data.mediaKey is string && data.mediaKey.size() >= 1 && data.mediaKey.size() <= 160
+        && data.kindType in ['INV', 'TSK', 'FAC']
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && data.fullDataUrl is string && data.fullDataUrl.size() <= 750000
+        && data.thumbDataUrl is string && data.thumbDataUrl.size() <= 20000
+        && data.images is list && data.images.size() <= 15 && (data.images.size() == 0 || data.images[0] is string)
+        && data.fileName is string && data.fileName.size() <= 255
+        && data.fileType is string && data.fileType.size() <= 128
+        && (data.fileSize is int || data.fileSize is float) && data.fileSize >= 0
+        && data.fileKind is string && data.fileKind.size() <= 40
+        && data.dataUrl is string && data.dataUrl.size() <= 750000
+        && data.previewText is string && data.previewText.size() <= 20000
+        && data.previewTableHtml is string && data.previewTableHtml.size() <= 30000
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // STARTUP CONNECTION PROBE
+    // =========================================================================
+    match /test/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+      allow list, write: if false;
+    }
+
+    // =========================================================================
+    // PILLAR 6 & 8: User Workspace Root & Subcollections
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().fsCreatedAt == request.time
+        && incoming().fsUpdatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && isImmutableCoreFields()
+        && (
+          // Action: Update workspace metadata & sync revision
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'rev', 'deviceId', 'fsUpdatedAt'])
+        );
+      allow delete: if false;
+
+      match /meta/{metaId} {
+        allow get: if isOwner(userId) && isValidId(metaId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(metaId)
+          && parentWorkspaceExists(userId)
+          && isValidSyncMeta(incoming(), metaId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(metaId)
+          && parentWorkspaceExists(userId)
+          && isValidSyncMeta(incoming(), metaId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Update sync revision & media index
+            incoming().diff(existing()).affectedKeys().hasOnly(['rev', 'deviceId', 'updatedAtIso', 'mediaItems', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(metaId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /clients/{clientId} {
+        allow get: if isOwner(userId) && isValidId(clientId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(clientId)
+          && parentWorkspaceExists(userId)
+          && isValidClient(incoming(), clientId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(clientId)
+          && parentWorkspaceExists(userId)
+          && isValidClient(incoming(), clientId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Edit client profile details
+            incoming().diff(existing()).affectedKeys().hasOnly(['barberia', 'barbero', 'zona', 'ruta', 'telefono', 'categoria', 'direccion', 'notas', 'updatedAt', 'fsUpdatedAt'])
+            ||
+            // Action: Adjust base debt
+            incoming().diff(existing()).affectedKeys().hasOnly(['deudaBase', 'updatedAt', 'fsUpdatedAt'])
+            ||
+            // Action: Full client modal update
+            incoming().diff(existing()).affectedKeys().hasOnly(['barberia', 'barbero', 'zona', 'ruta', 'telefono', 'categoria', 'direccion', 'deudaBase', 'notas', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(clientId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /movs/{movId} {
+        allow get: if isOwner(userId) && isValidId(movId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(movId)
+          && parentWorkspaceExists(userId)
+          && isValidMovement(incoming(), movId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(movId)
+          && parentWorkspaceExists(userId)
+          && isValidMovement(incoming(), movId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Propagate client rename across history
+            incoming().diff(existing()).affectedKeys().hasOnly(['barberia', 'barbero', 'zona', 'updatedAt', 'fsUpdatedAt'])
+            ||
+            // Action: Edit operation details
+            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'tipo', 'barberia', 'barbero', 'zona', 'monto', 'medio', 'detalle', 'obs', 'items', 'invoiceId', 'invoiceNumero', 'isBaseDebtAdjust', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(movId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /inv/{invId} {
+        allow get: if isOwner(userId) && isValidId(invId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(invId)
+          && parentWorkspaceExists(userId)
+          && isValidInventoryItem(incoming(), invId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(invId)
+          && parentWorkspaceExists(userId)
+          && isValidInventoryItem(incoming(), invId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Inline stock or price update
+            incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'costo', 'venta', 'updatedAt', 'fsUpdatedAt'])
+            ||
+            // Action: Update product photo metadata
+            incoming().diff(existing()).affectedKeys().hasOnly(['hasPhoto', 'thumb', 'updatedAt', 'fsUpdatedAt'])
+            ||
+            // Action: Full product or combo edit
+            incoming().diff(existing()).affectedKeys().hasOnly(['codigo', 'producto', 'stock', 'costo', 'venta', 'hasPhoto', 'thumb', 'isCombo', 'components', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(invId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /orders/{orderId} {
+        allow get: if isOwner(userId) && isValidId(orderId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(orderId)
+          && parentWorkspaceExists(userId)
+          && isValidOrder(incoming(), orderId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(orderId)
+          && parentWorkspaceExists(userId)
+          && isValidOrder(incoming(), orderId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Progress order status prior to delivery
+            (existing().estado != 'ENTREGADO' && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'stockDeducted', 'updatedAt', 'fsUpdatedAt']))
+            ||
+            // Action: Owner correction or edit (including status reversal)
+            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'cliente', 'zona', 'ruta', 'marca', 'items', 'detalleManual', 'totalEstimado', 'sena', 'estado', 'stockDeducted', 'notas', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(orderId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(taskId)
+          && parentWorkspaceExists(userId)
+          && isValidTask(incoming(), taskId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(taskId)
+          && parentWorkspaceExists(userId)
+          && isValidTask(incoming(), taskId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Toggle completion state
+            incoming().diff(existing()).affectedKeys().hasOnly(['done', 'updatedAt', 'fsUpdatedAt'])
+            ||
+            // Action: Edit task details or attachments
+            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'categoria', 'tags', 'titulo', 'desc', 'hasImages', 'imageCount', 'done', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(taskId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /invoices/{invoiceId} {
+        allow get: if isOwner(userId) && isValidId(invoiceId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(invoiceId)
+          && parentWorkspaceExists(userId)
+          && isValidInvoice(incoming(), invoiceId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(invoiceId)
+          && parentWorkspaceExists(userId)
+          && isValidInvoice(incoming(), invoiceId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Record payment on pending invoice
+            (existing().estado != 'PAGADA' && incoming().diff(existing()).affectedKeys().hasOnly(['montoPagado', 'estado', 'updatedAt', 'fsUpdatedAt']))
+            ||
+            // Action: Owner invoice correction or attachment edit
+            incoming().diff(existing()).affectedKeys().hasOnly(['empresa', 'fecha', 'numero', 'cliente', 'condicion', 'montoPagado', 'estado', 'detalle', 'monto', 'notas', 'direccion', 'hasFile', 'fileName', 'fileType', 'fileSize', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(invoiceId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /trash/{trashId} {
+        allow get: if isOwner(userId) && isValidId(trashId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(trashId)
+          && parentWorkspaceExists(userId)
+          && isValidTrashItem(incoming(), trashId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(trashId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /media/{mediaId} {
+        allow get: if isOwner(userId) && isValidId(mediaId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(mediaId)
+          && parentWorkspaceExists(userId)
+          && isValidMediaItem(incoming(), mediaId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(mediaId)
+          && parentWorkspaceExists(userId)
+          && isValidMediaItem(incoming(), mediaId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Replace compressed media payload
+            incoming().diff(existing()).affectedKeys().hasOnly(['mediaKey', 'kindType', 'targetId', 'fullDataUrl', 'thumbDataUrl', 'images', 'fileName', 'fileType', 'fileSize', 'fileKind', 'dataUrl', 'previewText', 'previewTableHtml', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(mediaId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

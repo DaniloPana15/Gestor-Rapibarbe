@@ -1,0 +1,1295 @@
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  onAuthStateChanged,
+  setPersistence,
+  browserLocalPersistence
+} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js';
+import {
+  initializeFirestore,
+  getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  memoryLocalCache,
+  collection,
+  doc,
+  getDoc,
+  getDocFromServer,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  writeBatch,
+  onSnapshot,
+  query,
+  where,
+  serverTimestamp
+} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js';
+
+export const OperationType = Object.freeze({
+  CREATE: 'create',
+  UPDATE: 'update',
+  DELETE: 'delete',
+  LIST: 'list',
+  GET: 'get',
+  WRITE: 'write'
+});
+
+const COLLECTION_NAMES = ['clients', 'movs', 'inv', 'orders', 'tasks', 'invoices', 'trash'];
+const FIREBASE_UID_KEY = 'rapibarbe_fb_uid_v1';
+const FIREBASE_BOOTSTRAP_KEY = 'rapibarbe_fb_bootstrapped_v1';
+const MAX_BATCH_OPS = 380;
+
+let firebaseConfig = null;
+let app = null;
+let auth = null;
+let firestoreDb = null;
+let initPromise = null;
+let currentUser = null;
+let workspaceReady = false;
+let unsubscribers = [];
+let hasReconciledSession = false;
+let isPushingBatch = false;
+let queuedPushAfterFinish = false;
+let pushDebounceTimer = null;
+let retryPushTimer = null;
+let retryDelayMs = 4000;
+let suppressSnapshotApply = false;
+let lastQuotaErrorLink = '';
+
+const initialLoaded = {
+  meta: false,
+  clients: false,
+  movs: false,
+  inv: false,
+  orders: false,
+  tasks: false,
+  invoices: false,
+  trash: false
+};
+
+const remoteDocs = {
+  meta: null,
+  clients: new Map(),
+  movs: new Map(),
+  inv: new Map(),
+  orders: new Map(),
+  tasks: new Map(),
+  invoices: new Map(),
+  trash: new Map()
+};
+
+const lastSyncedIds = {
+  clients: new Set(),
+  movs: new Set(),
+  inv: new Set(),
+  orders: new Set(),
+  tasks: new Set(),
+  invoices: new Set(),
+  trash: new Set()
+};
+
+function snapshotKnownIdsFromDb(targetDb) {
+  if (!targetDb) return;
+  for (const col of COLLECTION_NAMES) {
+    lastSyncedIds[col].clear();
+    const arr = Array.isArray(targetDb[col]) ? targetDb[col] : [];
+    for (const item of arr) {
+      const id = getLocalItemDocId(col, item);
+      if (id) lastSyncedIds[col].add(id);
+    }
+  }
+}
+
+function notifyAppUi() {
+  if (typeof window.onFirebaseSyncStateChange === 'function') {
+    window.onFirebaseSyncStateChange(getPublicStatus());
+  }
+}
+
+export function handleFirestoreError(error, operationType, path) {
+  const errMsg = error instanceof Error ? error.message : String(error || 'Unknown Firestore error');
+  const user = auth ? auth.currentUser : null;
+  const errInfo = {
+    error: errMsg,
+    authInfo: {
+      userId: user ? user.uid : null,
+      email: user ? user.email : null,
+      emailVerified: user ? user.emailVerified : null,
+      isAnonymous: user ? user.isAnonymous : null,
+      tenantId: user ? user.tenantId : null,
+      providerInfo: (user && Array.isArray(user.providerData))
+        ? user.providerData.map(provider => ({
+          providerId: provider.providerId || null,
+          email: provider.email || null
+        }))
+        : []
+    },
+    operationType,
+    path: path || null
+  };
+
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+
+  if (errMsg.includes('Quota exceeded') && firebaseConfig) {
+    if (errMsg.includes('Free daily read units per project')) {
+      lastQuotaErrorLink = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+    }
+    if (typeof window.onFirebaseRuntimeError === 'function') {
+      window.onFirebaseRuntimeError({
+        kind: 'quota',
+        message: 'Se alcanzó el límite diario gratuito de Firebase Firestore. Se reinicia mañana.',
+        upgradeLink: lastQuotaErrorLink
+      });
+    }
+  } else if (typeof window.onFirebaseRuntimeError === 'function') {
+    window.onFirebaseRuntimeError({
+      kind: /permission/i.test(errMsg) ? 'permission' : 'network',
+      message: errMsg,
+      upgradeLink: ''
+    });
+  }
+
+  throw new Error(JSON.stringify(errInfo));
+}
+
+async function testConnection() {
+  if (!firestoreDb) return;
+  try {
+    await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+      if (typeof window.onFirebaseRuntimeError === 'function') {
+        window.onFirebaseRuntimeError({
+          kind: 'offline',
+          message: 'El cliente de Firebase está sin conexión o la configuración es incorrecta.',
+          upgradeLink: ''
+        });
+      }
+    }
+  }
+}
+
+function toSafeDocId(rawId, fallbackPrefix = 'DOC') {
+  const raw = String(rawId || '').trim();
+  let cleaned = raw.replace(/[^a-zA-Z0-9_\-]/g, '_');
+  if (!cleaned) {
+    cleaned = `${fallbackPrefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  }
+  if (cleaned.length > 120) {
+    let hash = 0;
+    for (let i = 0; i < raw.length; i++) {
+      hash = ((hash << 5) - hash + raw.charCodeAt(i)) | 0;
+    }
+    cleaned = `${cleaned.slice(0, 108)}_${Math.abs(hash).toString(36)}`;
+  }
+  return cleaned;
+}
+
+export function mediaKeyToDocId(mediaKey) {
+  const key = String(mediaKey || '').trim();
+  if (key.startsWith('INV::')) return 'INV__' + toSafeDocId(key.slice(5).toUpperCase(), 'PROD');
+  if (key.startsWith('TSK::')) return 'TSK__' + toSafeDocId(key.slice(5), 'TSK');
+  if (key.startsWith('FAC::')) return 'FAC__' + toSafeDocId(key.slice(5), 'FAC');
+  return toSafeDocId(key, 'MED');
+}
+
+function strClamp(val, maxLen, fallback = '') {
+  const s = val === undefined || val === null ? fallback : String(val);
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function numNonNeg(val, fallback = 0) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return n;
+}
+
+function extractIdTimestamp(idStr, fallback = 0) {
+  const m = String(idStr || '').match(/(\d{12,14})/);
+  if (m) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return fallback;
+}
+
+function sanitizeJsonValue(val, depth = 0) {
+  if (depth > 5) return null;
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return strClamp(val, 4000);
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val === 'boolean') return val;
+  if (Array.isArray(val)) {
+    return val.slice(0, 200).map(item => sanitizeJsonValue(item, depth + 1));
+  }
+  if (typeof val === 'object') {
+    const out = {};
+    const keys = Object.keys(val).slice(0, 60);
+    for (const k of keys) {
+      if (val[k] === undefined || typeof val[k] === 'function') continue;
+      out[k] = sanitizeJsonValue(val[k], depth + 1);
+    }
+    return out;
+  }
+  return String(val);
+}
+
+function sanitizeLineItems(items, maxItems = 200) {
+  if (!Array.isArray(items)) return [];
+  return items.slice(0, maxItems).map(it => {
+    if (!it || typeof it !== 'object') return { producto: strClamp(it, 200), qty: 1, precio: 0 };
+    const clean = {
+      codigo: strClamp(it.codigo || '', 128),
+      producto: strClamp(it.producto || it.name || 'Producto', 220),
+      qty: Math.max(1, Number(it.qty) || 1),
+      precio: numNonNeg(it.precio, 0)
+    };
+    if (it.promoTag) clean.promoTag = strClamp(it.promoTag, 80);
+    return clean;
+  });
+}
+
+function sanitizeComboComponents(components) {
+  if (!Array.isArray(components)) return [];
+  return components.slice(0, 100).map(c => ({
+    codigo: strClamp(c && c.codigo ? c.codigo : '', 128).toUpperCase(),
+    producto: strClamp(c && c.producto ? c.producto : '', 220).toUpperCase(),
+    qty: Math.max(1, Math.round(Number(c && c.qty) || 1))
+  }));
+}
+
+function stripTsFieldsForComparison(obj) {
+  const copy = { ...obj };
+  delete copy.fsCreatedAt;
+  delete copy.fsUpdatedAt;
+  delete copy.ownerId;
+  return copy;
+}
+
+function stableEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!stableEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    if (keysA[i] !== keysB[i]) return false;
+    if (!stableEqual(a[keysA[i]], b[keysB[i]])) return false;
+  }
+  return true;
+}
+
+function normalizeClientTierSafe(rawCat) {
+  const clean = String(rawCat || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toUpperCase();
+  if (clean === 'DIAMOND' || clean === 'DIAMANTE') return 'DIAMOND';
+  if (clean === 'ORO' || clean === 'GOLD') return 'ORO';
+  if (clean === 'PLATA' || clean === 'SILVER') return 'PLATA';
+  return 'COBRE';
+}
+
+function normalizeOpTypeSafe(tipo) {
+  const t = String(tipo || '').trim().toUpperCase();
+  if (t === 'VENTA FIADA' || t === 'VENTA A CREDITO' || t === 'VENTA A CRÉDITO') return 'VENTA A CREDITO';
+  if (t === 'VENTA CONTADO') return 'VENTA CONTADO';
+  if (t === 'ABONO / PAGO' || t === 'ABONO' || t === 'PAGO') return 'ABONO / PAGO';
+  if (t === 'PEDIDO') return 'PEDIDO';
+  if (t === 'PAGO FACTURA') return 'PAGO FACTURA';
+  return 'VENTA CONTADO';
+}
+
+function normalizeTaskCategorySafe(cat) {
+  const clean = String(cat || '').trim().toUpperCase();
+  if (['GENERAL', 'COMPRAS', 'LOGISTICA', 'STOCK', 'CONTENIDO', 'ADMIN'].includes(clean)) return clean;
+  return 'GENERAL';
+}
+
+function normalizeOrderStatusSafe(estado) {
+  const clean = String(estado || '').trim().toUpperCase();
+  if (['PENDIENTE', 'PREPARADO', 'ENTREGADO'].includes(clean)) return clean;
+  return 'PENDIENTE';
+}
+
+function normalizeInvoiceBrandSafe(emp) {
+  const clean = String(emp || '').trim().toUpperCase();
+  if (['WMARK', 'VGR', 'MOSKU', 'OTRA'].includes(clean)) return clean;
+  return 'OTRA';
+}
+
+function serializeEntity(colName, item, uid, docId) {
+  if (colName === 'clients') {
+    const cleanId = toSafeDocId(docId || item.id, 'CLI');
+    const cAt = numNonNeg(item.createdAt, extractIdTimestamp(cleanId, 0));
+    return {
+      id: cleanId,
+      barberia: strClamp(String(item.barberia || 'SIN NOMBRE').trim() || 'SIN NOMBRE', 160),
+      barbero: strClamp(item.barbero || '', 160),
+      zona: strClamp(item.zona || '', 120),
+      ruta: strClamp(item.ruta || 'A DEFINIR', 80),
+      telefono: strClamp(item.telefono || item.tel || '', 64),
+      categoria: normalizeClientTierSafe(item.categoria),
+      direccion: strClamp(item.direccion || '', 240),
+      deudaBase: numNonNeg(item.deudaBase, 0),
+      notas: strClamp(item.notas || '', 1000),
+      createdAt: cAt,
+      updatedAt: numNonNeg(item.updatedAt, cAt),
+      ownerId: uid
+    };
+  }
+  if (colName === 'movs') {
+    const cleanId = toSafeDocId(docId || item.id, 'MOV');
+    const cAt = numNonNeg(item.createdAt, extractIdTimestamp(cleanId, 0));
+    const out = {
+      id: cleanId,
+      fecha: strClamp(item.fecha || '', 32),
+      tipo: normalizeOpTypeSafe(item.tipo),
+      barberia: strClamp(item.barberia || '', 180),
+      barbero: strClamp(item.barbero || '', 160),
+      zona: strClamp(item.zona || '', 120),
+      monto: numNonNeg(item.monto, 0),
+      medio: strClamp(item.medio || 'EFECTIVO', 64),
+      detalle: strClamp(item.detalle || '', 2000),
+      obs: strClamp(item.obs !== undefined ? item.obs : (item.nota || ''), 2000),
+      items: sanitizeLineItems(item.items, 200),
+      createdAt: cAt,
+      updatedAt: numNonNeg(item.updatedAt, cAt),
+      ownerId: uid
+    };
+    if (item.invoiceId) out.invoiceId = strClamp(item.invoiceId, 128);
+    if (item.invoiceNumero) out.invoiceNumero = strClamp(item.invoiceNumero, 120);
+    if (item.isBaseDebtAdjust !== undefined) out.isBaseDebtAdjust = Boolean(item.isBaseDebtAdjust);
+    return out;
+  }
+  if (colName === 'inv') {
+    const codigo = strClamp(String(item.codigo || docId || 'ART').trim() || 'ART', 128);
+    const cleanId = toSafeDocId(docId || codigo, 'ART');
+    let stockNum = Math.round(Number(item.stock) || 0);
+    if (stockNum < -100000) stockNum = -100000;
+    if (stockNum > 10000000) stockNum = 10000000;
+    const thumbRaw = typeof item.thumb === 'string' && item.thumb.length <= 4500 ? item.thumb : '';
+    return {
+      id: cleanId,
+      codigo,
+      producto: strClamp(String(item.producto || codigo).trim() || codigo, 220),
+      stock: stockNum,
+      costo: numNonNeg(item.costo, 0),
+      venta: numNonNeg(item.venta, 0),
+      hasPhoto: Boolean(item.hasPhoto),
+      thumb: thumbRaw,
+      isCombo: Boolean(item.isCombo || (Array.isArray(item.components) && item.components.length > 0)),
+      components: sanitizeComboComponents(item.components),
+      updatedAt: numNonNeg(item.updatedAt, 0),
+      ownerId: uid
+    };
+  }
+  if (colName === 'orders') {
+    const cleanId = toSafeDocId(docId || item.id, 'ORD');
+    const cAt = numNonNeg(item.createdAt, extractIdTimestamp(cleanId, 0));
+    return {
+      id: cleanId,
+      fecha: strClamp(item.fecha || '', 32),
+      cliente: strClamp(item.cliente || '', 200),
+      zona: strClamp(item.zona || '', 120),
+      ruta: strClamp(item.ruta || 'A DEFINIR', 80),
+      marca: strClamp(item.marca || 'AUTO', 40),
+      items: sanitizeLineItems(item.items, 200),
+      detalleManual: strClamp(item.detalleManual || '', 2000),
+      totalEstimado: numNonNeg(item.totalEstimado, 0),
+      sena: numNonNeg(item.sena, 0),
+      estado: normalizeOrderStatusSafe(item.estado),
+      stockDeducted: Boolean(item.stockDeducted),
+      notas: strClamp(item.notas || '', 2000),
+      createdAt: cAt,
+      updatedAt: numNonNeg(item.updatedAt, cAt),
+      ownerId: uid
+    };
+  }
+  if (colName === 'tasks') {
+    const cleanId = toSafeDocId(docId || item.id, 'TSK');
+    const cAt = numNonNeg(item.createdAt, extractIdTimestamp(cleanId, 0));
+    const tags = Array.isArray(item.tags)
+      ? item.tags.slice(0, 20).map(t => strClamp(t, 60)).filter(Boolean)
+      : [];
+    const imgCount = Math.min(15, Math.max(0, Math.round(Number(item.imageCount) || 0)));
+    return {
+      id: cleanId,
+      fecha: strClamp(item.fecha || '', 32),
+      categoria: normalizeTaskCategorySafe(item.categoria),
+      tags,
+      titulo: strClamp(String(item.titulo || 'Sin título').trim() || 'Sin título', 240),
+      desc: strClamp(item.desc || '', 4000),
+      hasImages: Boolean(item.hasImages),
+      imageCount: imgCount,
+      done: Boolean(item.done),
+      createdAt: cAt,
+      updatedAt: numNonNeg(item.updatedAt, cAt),
+      ownerId: uid
+    };
+  }
+  if (colName === 'invoices') {
+    const cleanId = toSafeDocId(docId || item.id, 'FAC');
+    const cAt = numNonNeg(item.createdAt, extractIdTimestamp(cleanId, 0));
+    const monto = numNonNeg(item.monto, 0);
+    const condicion = String(item.condicion || '').toUpperCase() === 'CREDITO' ? 'CREDITO' : 'CONTADO';
+    const montoPagado = condicion === 'CONTADO' ? monto : Math.min(monto, numNonNeg(item.montoPagado, 0));
+    const estado = (condicion === 'CONTADO' || (monto > 0 && montoPagado >= monto)) ? 'PAGADA' : 'PENDIENTE';
+    return {
+      id: cleanId,
+      empresa: normalizeInvoiceBrandSafe(item.empresa),
+      fecha: strClamp(item.fecha || '', 32),
+      numero: strClamp(item.numero || '', 120),
+      cliente: strClamp(item.cliente || '', 200),
+      condicion,
+      montoPagado,
+      estado,
+      detalle: strClamp(item.detalle || '', 2000),
+      monto,
+      notas: strClamp(item.notas || '', 2000),
+      direccion: strClamp(item.direccion || '', 240),
+      hasFile: Boolean(item.hasFile),
+      fileName: strClamp(item.fileName || '', 255),
+      fileType: strClamp(item.fileType || '', 128),
+      fileSize: numNonNeg(item.fileSize, 0),
+      createdAt: cAt,
+      updatedAt: numNonNeg(item.updatedAt, cAt),
+      ownerId: uid
+    };
+  }
+  if (colName === 'trash') {
+    const cleanId = toSafeDocId(docId || item.trashId, 'TRASH');
+    const delAt = numNonNeg(item.deletedAt, extractIdTimestamp(cleanId, 0));
+    const expAt = Math.max(delAt, numNonNeg(item.expiresAt, delAt + 86400000));
+    const allowedTypes = ['CLIENT', 'PRODUCT', 'TASK', 'MOVEMENT', 'ORDER', 'INVOICE'];
+    const rawType = String(item.type || '').toUpperCase();
+    const cleanType = allowedTypes.includes(rawType) ? rawType : 'CLIENT';
+    const rawData = item.data && typeof item.data === 'object' ? sanitizeJsonValue(item.data, 1) : {};
+    const rawMeta = item.meta && typeof item.meta === 'object' ? sanitizeJsonValue(item.meta, 1) : {};
+    return {
+      trashId: cleanId,
+      type: cleanType,
+      title: strClamp(item.title || 'Elemento borrado', 240),
+      subtitle: strClamp(item.subtitle || '', 300),
+      deletedAt: delAt,
+      expiresAt: expAt,
+      data: (rawData && typeof rawData === 'object' && !Array.isArray(rawData)) ? rawData : {},
+      meta: (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) ? rawMeta : {},
+      ownerId: uid
+    };
+  }
+  return null;
+}
+
+function getLocalItemDocId(colName, item) {
+  if (!item || typeof item !== 'object') return '';
+  if (colName === 'inv') return toSafeDocId(item.codigo, 'ART');
+  if (colName === 'trash') return toSafeDocId(item.trashId, 'TRASH');
+  return toSafeDocId(item.id, colName.slice(0, 3).toUpperCase());
+}
+
+function serializeMediaDoc(mediaKey, payload, uid) {
+  const mediaId = mediaKeyToDocId(mediaKey);
+  const kindType = mediaKey.startsWith('INV::') ? 'INV' : (mediaKey.startsWith('TSK::') ? 'TSK' : 'FAC');
+  const targetId = mediaKey.includes('::') ? mediaKey.split('::').slice(1).join('::') : mediaKey;
+  return {
+    id: mediaId,
+    mediaKey: strClamp(mediaKey, 160),
+    kindType,
+    targetId: strClamp(targetId, 128),
+    fullDataUrl: strClamp(payload.fullDataUrl || '', 750000),
+    thumbDataUrl: strClamp(payload.thumbDataUrl || '', 20000),
+    images: Array.isArray(payload.images) ? payload.images.slice(0, 15).map(s => strClamp(s, 120000)) : [],
+    fileName: strClamp(payload.fileName || '', 255),
+    fileType: strClamp(payload.fileType || '', 128),
+    fileSize: numNonNeg(payload.fileSize, 0),
+    fileKind: strClamp(payload.kind || payload.fileKind || '', 40),
+    dataUrl: strClamp(payload.dataUrl || '', 750000),
+    previewText: strClamp(payload.previewText || '', 20000),
+    previewTableHtml: strClamp(payload.previewTableHtml || '', 30000),
+    updatedAt: numNonNeg(payload.updatedAt, Date.now()),
+    ownerId: uid
+  };
+}
+
+async function ensureWorkspaceDoc(user, rev = 0) {
+  if (!firestoreDb || !user || !user.uid) return false;
+  const uid = user.uid;
+  const userPath = `users/${uid}`;
+  const userRef = doc(firestoreDb, 'users', uid);
+  const deviceId = typeof window.getDeviceId === 'function' ? window.getDeviceId() : 'WEB';
+  try {
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) {
+      await setDoc(userRef, {
+        ownerId: uid,
+        email: strClamp(user.email || '', 254),
+        displayName: strClamp(user.displayName || 'Rapibarbe', 160),
+        rev: numNonNeg(rev, Date.now()),
+        deviceId: strClamp(deviceId, 128),
+        fsCreatedAt: serverTimestamp(),
+        fsUpdatedAt: serverTimestamp()
+      });
+    } else if (rev > 0) {
+      await updateDoc(userRef, {
+        email: strClamp(user.email || '', 254),
+        displayName: strClamp(user.displayName || 'Rapibarbe', 160),
+        rev: numNonNeg(rev, Date.now()),
+        deviceId: strClamp(deviceId, 128),
+        fsUpdatedAt: serverTimestamp()
+      });
+    }
+    workspaceReady = true;
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, userPath);
+    return false;
+  }
+}
+
+function getLocalDbSnapshot() {
+  if (typeof window.getRapibarbeDbSnapshot === 'function') {
+    return window.getRapibarbeDbSnapshot();
+  }
+  return null;
+}
+
+function hasAnyRecordsInDb(targetDb) {
+  if (!targetDb) return false;
+  return COLLECTION_NAMES.some(col => Array.isArray(targetDb[col]) && targetDb[col].length > 0);
+}
+
+function hasAnyRecordsInRemote() {
+  return COLLECTION_NAMES.some(col => remoteDocs[col].size > 0);
+}
+
+function sortCollectionDocsForApp(colName, arr) {
+  if (colName === 'movs') {
+    return arr.sort((a, b) => {
+      const diff = (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0);
+      if (diff !== 0) return diff;
+      return String(a.fecha || '').localeCompare(String(b.fecha || ''));
+    });
+  }
+  if (colName === 'trash') {
+    return arr.sort((a, b) => (Number(b.deletedAt) || 0) - (Number(a.deletedAt) || 0));
+  }
+  return arr.sort((a, b) => {
+    const tA = Number(a.createdAt) || Number(a.updatedAt) || 0;
+    const tB = Number(b.createdAt) || Number(b.updatedAt) || 0;
+    return tB - tA;
+  });
+}
+
+function buildRemoteDbObject() {
+  const out = {};
+  for (const col of COLLECTION_NAMES) {
+    const list = [];
+    remoteDocs[col].forEach((docData) => {
+      list.push(stripTsFieldsForComparison(docData));
+    });
+    out[col] = sortCollectionDocsForApp(col, list);
+  }
+  const meta = remoteDocs.meta || {};
+  out._sync = {
+    rev: Number(meta.rev) || 0,
+    deviceId: meta.deviceId || '',
+    updatedAt: meta.updatedAtIso || ''
+  };
+  out._media = {
+    version: 1,
+    shards: [],
+    items: (meta.mediaItems && typeof meta.mediaItems === 'object') ? { ...meta.mediaItems } : {}
+  };
+  return out;
+}
+
+function clearSubscriptions() {
+  unsubscribers.forEach(unsub => {
+    try { unsub(); } catch (e) {}
+  });
+  unsubscribers = [];
+  hasReconciledSession = false;
+  workspaceReady = false;
+  for (const k of Object.keys(initialLoaded)) initialLoaded[k] = false;
+  remoteDocs.meta = null;
+  for (const col of COLLECTION_NAMES) {
+    remoteDocs[col].clear();
+    lastSyncedIds[col].clear();
+  }
+}
+
+function allInitialSnapshotsReady() {
+  return Object.values(initialLoaded).every(Boolean);
+}
+
+async function onInitialSnapshotsComplete() {
+  if (hasReconciledSession || !currentUser || !currentUser.emailVerified) return;
+  hasReconciledSession = true;
+
+  const uid = currentUser.uid;
+  const localDb = getLocalDbSnapshot();
+  const localHasData = hasAnyRecordsInDb(localDb);
+  const remoteHasData = hasAnyRecordsInRemote();
+  const prevFbUid = localStorage.getItem(FIREBASE_UID_KEY) || '';
+  const alreadyBootstrapped = prevFbUid === uid && localStorage.getItem(FIREBASE_BOOTSTRAP_KEY) === '1';
+  const hasPendingLocal = typeof window.hasPendingFirebaseOrMediaSync === 'function'
+    ? window.hasPendingFirebaseOrMediaSync()
+    : false;
+
+  if (!remoteHasData && localHasData) {
+    // First-time migration from JSONBin/localStorage into Firestore
+    if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
+      await window.autoEnqueueUnsyncedLocalMedia();
+    }
+    await pushLocalDbToFirestore(false);
+    localStorage.setItem(FIREBASE_UID_KEY, uid);
+    localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+    if (typeof window.showToast === 'function') {
+      window.showToast('☁️ ¡Tus datos y fotos se migraron a Firebase en tiempo real!');
+    }
+    return;
+  }
+
+  if (remoteHasData && (!localHasData || (!hasPendingLocal && alreadyBootstrapped))) {
+    // Remote is authoritative
+    await applyRemoteToLocalApp();
+    localStorage.setItem(FIREBASE_UID_KEY, uid);
+    localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+    return;
+  }
+
+  if (remoteHasData && localHasData) {
+    // Both have data and this device has unsynced local changes or just switched from JSONBin
+    if (!alreadyBootstrapped || hasPendingLocal) {
+      mergeLocalAndRemoteIntoLocalDb(localDb);
+      snapshotKnownIdsFromDb(localDb);
+      if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
+        await window.autoEnqueueUnsyncedLocalMedia();
+      }
+      await pushLocalDbToFirestore(false);
+      localStorage.setItem(FIREBASE_UID_KEY, uid);
+      localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+      if (!alreadyBootstrapped && typeof window.showToast === 'function') {
+        window.showToast('☁️ Datos combinados y sincronizados con Firebase ✓');
+      }
+      return;
+    }
+    await applyRemoteToLocalApp();
+    localStorage.setItem(FIREBASE_UID_KEY, uid);
+    localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+    return;
+  }
+
+  // Both empty
+  localStorage.setItem(FIREBASE_UID_KEY, uid);
+  localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+  if (typeof window.onFirebaseSyncComplete === 'function') {
+    window.onFirebaseSyncComplete(0);
+  }
+  notifyAppUi();
+}
+
+function mergeLocalAndRemoteIntoLocalDb(localDb) {
+  if (!localDb) return;
+  for (const col of COLLECTION_NAMES) {
+    const localArr = Array.isArray(localDb[col]) ? localDb[col] : [];
+    const byId = new Map();
+    remoteDocs[col].forEach((docData, docId) => {
+      byId.set(docId, stripTsFieldsForComparison(docData));
+    });
+    for (const item of localArr) {
+      const docId = getLocalItemDocId(col, item);
+      if (!docId) continue;
+      const existingRemote = byId.get(docId);
+      if (!existingRemote) {
+        byId.set(docId, item);
+      } else {
+        const localTs = Number(item.updatedAt) || Number(item.deletedAt) || Number(item.createdAt) || 0;
+        const remoteTs = Number(existingRemote.updatedAt) || Number(existingRemote.deletedAt) || Number(existingRemote.createdAt) || 0;
+        if (localTs >= remoteTs) {
+          byId.set(docId, item);
+        }
+      }
+    }
+    localDb[col] = sortCollectionDocsForApp(col, Array.from(byId.values()));
+  }
+}
+
+async function applyRemoteToLocalApp() {
+  const mergedRemote = buildRemoteDbObject();
+  if (typeof window.applyRemoteDbFromFirebase === 'function') {
+    await window.applyRemoteDbFromFirebase(mergedRemote);
+  }
+  snapshotKnownIdsFromDb(mergedRemote);
+  notifyAppUi();
+}
+
+function attachRealtimeListeners(user) {
+  clearSubscriptions();
+  if (!firestoreDb || !user || !user.uid || !user.emailVerified) {
+    notifyAppUi();
+    return;
+  }
+
+  const uid = user.uid;
+
+  // Listen to meta/syncState document
+  const metaPath = `users/${uid}/meta/syncState`;
+  const metaUnsub = onSnapshot(
+    doc(firestoreDb, 'users', uid, 'meta', 'syncState'),
+    (snap) => {
+      remoteDocs.meta = snap.exists() ? snap.data() : null;
+      const wasReady = allInitialSnapshotsReady();
+      initialLoaded.meta = true;
+      if (!wasReady && allInitialSnapshotsReady()) {
+        onInitialSnapshotsComplete();
+      } else if (hasReconciledSession && !suppressSnapshotApply && !isPushingBatch && !snap.metadata.hasPendingWrites) {
+        const hasPendingLocal = typeof window.hasPendingFirebaseOrMediaSync === 'function'
+          ? window.hasPendingFirebaseOrMediaSync()
+          : false;
+        if (!hasPendingLocal) {
+          applyRemoteToLocalApp();
+        }
+      }
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, metaPath);
+    }
+  );
+  unsubscribers.push(metaUnsub);
+
+  // Listen to each data collection with owner-scoped where clause (Pillar 8)
+  for (const colName of COLLECTION_NAMES) {
+    const colPath = `users/${uid}/${colName}`;
+    const q = query(collection(firestoreDb, 'users', uid, colName), where('ownerId', '==', uid));
+    const unsub = onSnapshot(
+      q,
+      (snapshot) => {
+        const map = remoteDocs[colName];
+        map.clear();
+        snapshot.forEach(d => {
+          map.set(d.id, d.data());
+        });
+        const wasReady = allInitialSnapshotsReady();
+        initialLoaded[colName] = true;
+        if (!wasReady && allInitialSnapshotsReady()) {
+          onInitialSnapshotsComplete();
+        } else if (hasReconciledSession && !suppressSnapshotApply && !isPushingBatch && !snapshot.metadata.hasPendingWrites) {
+          const hasPendingLocal = typeof window.hasPendingFirebaseOrMediaSync === 'function'
+            ? window.hasPendingFirebaseOrMediaSync()
+            : false;
+          if (!hasPendingLocal) {
+            applyRemoteToLocalApp();
+          }
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, colPath);
+      }
+    );
+    unsubscribers.push(unsub);
+  }
+}
+
+async function commitOperationsInBatches(ops) {
+  if (!ops.length) return;
+  for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
+    const slice = ops.slice(i, i + MAX_BATCH_OPS);
+    const batch = writeBatch(firestoreDb);
+    for (const op of slice) {
+      if (op.type === 'set') {
+        batch.set(op.ref, op.data);
+      } else if (op.type === 'update') {
+        batch.update(op.ref, op.data);
+      } else if (op.type === 'delete') {
+        batch.delete(op.ref);
+      }
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      const samplePath = slice[0] ? slice[0].path : 'batch';
+      handleFirestoreError(error, OperationType.WRITE, samplePath);
+    }
+  }
+}
+
+export async function pushLocalDbToFirestore(isAuto = true) {
+  if (!firestoreDb || !currentUser || !currentUser.emailVerified) {
+    notifyAppUi();
+    return false;
+  }
+
+  if (isPushingBatch) {
+    queuedPushAfterFinish = true;
+    return false;
+  }
+
+  if (pushDebounceTimer) {
+    clearTimeout(pushDebounceTimer);
+    pushDebounceTimer = null;
+  }
+
+  const localDb = getLocalDbSnapshot();
+  if (!localDb) return false;
+
+  isPushingBatch = true;
+  suppressSnapshotApply = true;
+  if (typeof window.onFirebasePushStart === 'function') {
+    window.onFirebasePushStart();
+  }
+
+  const uid = currentUser.uid;
+  let success = false;
+
+  try {
+    const revBeforeSend = Number(localDb._sync && localDb._sync.rev) || Date.now();
+    await ensureWorkspaceDoc(currentUser, revBeforeSend);
+
+    // 1. Flush any dirty media documents first and track updated mediaItems map
+    const currentMediaItems = {
+      ...(remoteDocs.meta && remoteDocs.meta.mediaItems ? remoteDocs.meta.mediaItems : {}),
+      ...(localDb._media && localDb._media.items ? localDb._media.items : {})
+    };
+
+    if (typeof window.getDirtyMediaEntriesForFirebase === 'function') {
+      const mediaEntries = window.getDirtyMediaEntriesForFirebase();
+      for (const [mediaKey, op] of mediaEntries) {
+        const mediaId = mediaKeyToDocId(mediaKey);
+        const mediaPath = `users/${uid}/media/${mediaId}`;
+        const mediaRef = doc(firestoreDb, 'users', uid, 'media', mediaId);
+
+        if (op === 'DELETE') {
+          const delRev = Date.now();
+          try {
+            await deleteDoc(mediaRef);
+          } catch (error) {
+            if (!String(error && error.message || '').includes('not-found')) {
+              handleFirestoreError(error, OperationType.DELETE, mediaPath);
+            }
+          }
+          currentMediaItems[mediaKey] = { r: delRev, d: 1 };
+          if (typeof window.markMediaKeySyncedInFirebase === 'function') {
+            window.markMediaKeySyncedInFirebase(mediaKey, delRev, true);
+          }
+        } else if (typeof window.buildCloudMediaItemPayload === 'function') {
+          const payload = await window.buildCloudMediaItemPayload(mediaKey);
+          if (!payload) {
+            if (typeof window.markMediaKeySyncedInFirebase === 'function') {
+              window.markMediaKeySyncedInFirebase(mediaKey, 0, false, true);
+            }
+            continue;
+          }
+          const docData = serializeMediaDoc(mediaKey, payload, uid);
+          const approxBytes = JSON.stringify(docData).length;
+          if (approxBytes > 900000) {
+            if (typeof window.showToast === 'function') {
+              window.showToast('⚠️ Un archivo adjunto supera ~900 KB y queda guardado solo localmente');
+            }
+            if (typeof window.markMediaKeySyncedInFirebase === 'function') {
+              window.markMediaKeySyncedInFirebase(mediaKey, 0, false, true);
+            }
+            continue;
+          }
+          let existingMediaSnap = null;
+          try {
+            existingMediaSnap = await getDoc(mediaRef);
+          } catch (error) {
+            handleFirestoreError(error, OperationType.GET, mediaPath);
+          }
+          try {
+            if (existingMediaSnap && existingMediaSnap.exists()) {
+              const updateFields = { ...docData };
+              delete updateFields.id;
+              delete updateFields.ownerId;
+              delete updateFields.fsCreatedAt;
+              updateFields.fsUpdatedAt = serverTimestamp();
+              await updateDoc(mediaRef, updateFields);
+            } else {
+              await setDoc(mediaRef, {
+                ...docData,
+                fsCreatedAt: serverTimestamp(),
+                fsUpdatedAt: serverTimestamp()
+              });
+            }
+          } catch (error) {
+            handleFirestoreError(error, OperationType.WRITE, mediaPath);
+          }
+          const mediaRev = Number(docData.updatedAt) || Date.now();
+          currentMediaItems[mediaKey] = { r: mediaRev };
+          if (typeof window.markMediaKeySyncedInFirebase === 'function') {
+            window.markMediaKeySyncedInFirebase(mediaKey, mediaRev, false);
+          }
+        }
+      }
+    }
+
+    if (localDb._media) {
+      localDb._media.items = currentMediaItems;
+    }
+
+    // 2. Differential batch ops across all 7 collections
+    const batchOps = [];
+    for (const colName of COLLECTION_NAMES) {
+      const localArr = Array.isArray(localDb[colName]) ? localDb[colName] : [];
+      const localById = new Map();
+      for (const item of localArr) {
+        const docId = getLocalItemDocId(colName, item);
+        if (!docId) continue;
+        const serialized = serializeEntity(colName, item, uid, docId);
+        if (serialized) localById.set(docId, serialized);
+      }
+
+      const remoteMap = remoteDocs[colName];
+
+      // Creates & Updates
+      for (const [docId, serialized] of localById.entries()) {
+        const existingRemote = remoteMap.get(docId);
+        const docPath = `users/${uid}/${colName}/${docId}`;
+        const ref = doc(firestoreDb, 'users', uid, colName, docId);
+
+        if (!existingRemote) {
+          batchOps.push({
+            type: 'set',
+            path: docPath,
+            ref,
+            data: {
+              ...serialized,
+              fsCreatedAt: serverTimestamp(),
+              fsUpdatedAt: serverTimestamp()
+            },
+            colName,
+            docId,
+            serialized
+          });
+        } else if (colName !== 'trash') {
+          // Trash is write-once immutable; only diff non-trash docs
+          const cleanRemote = stripTsFieldsForComparison(existingRemote);
+          if (!stableEqual(serialized, cleanRemote)) {
+            const updateFields = { ...serialized };
+            delete updateFields.id;
+            delete updateFields.ownerId;
+            delete updateFields.fsCreatedAt;
+            updateFields.fsUpdatedAt = serverTimestamp();
+            batchOps.push({
+              type: 'update',
+              path: docPath,
+              ref,
+              data: updateFields,
+              colName,
+              docId,
+              serialized
+            });
+          }
+        }
+      }
+
+      // Deletes (only delete remote docs that this device previously synced/knew about)
+      for (const docId of remoteMap.keys()) {
+        if (!localById.has(docId) && lastSyncedIds[colName].has(docId)) {
+          const docPath = `users/${uid}/${colName}/${docId}`;
+          batchOps.push({
+            type: 'delete',
+            path: docPath,
+            ref: doc(firestoreDb, 'users', uid, colName, docId),
+            colName,
+            docId
+          });
+        }
+      }
+    }
+
+    const hasRemoteAdditionsToPull = COLLECTION_NAMES.some(colName => {
+      const localArr = Array.isArray(localDb[colName]) ? localDb[colName] : [];
+      const localIds = new Set(localArr.map(it => getLocalItemDocId(colName, it)).filter(Boolean));
+      for (const remoteId of remoteDocs[colName].keys()) {
+        if (!localIds.has(remoteId) && !lastSyncedIds[colName].has(remoteId)) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    // 3. Update meta/syncState when changes occurred or meta doesn't exist yet
+    if (batchOps.length > 0 || !remoteDocs.meta) {
+      const deviceId = typeof window.getDeviceId === 'function' ? window.getDeviceId() : 'WEB';
+      const metaPayload = {
+        id: 'syncState',
+        rev: revBeforeSend,
+        deviceId: strClamp(deviceId, 128),
+        updatedAtIso: new Date().toISOString(),
+        mediaItems: currentMediaItems,
+        ownerId: uid
+      };
+      const metaPath = `users/${uid}/meta/syncState`;
+      const metaRef = doc(firestoreDb, 'users', uid, 'meta', 'syncState');
+      if (remoteDocs.meta) {
+        const metaUpdate = { ...metaPayload };
+        delete metaUpdate.id;
+        delete metaUpdate.ownerId;
+        delete metaUpdate.fsCreatedAt;
+        metaUpdate.fsUpdatedAt = serverTimestamp();
+        batchOps.push({ type: 'update', path: metaPath, ref: metaRef, data: metaUpdate });
+      } else {
+        batchOps.push({
+          type: 'set',
+          path: metaPath,
+          ref: metaRef,
+          data: {
+            ...metaPayload,
+            fsCreatedAt: serverTimestamp(),
+            fsUpdatedAt: serverTimestamp()
+          }
+        });
+      }
+
+      await commitOperationsInBatches(batchOps);
+
+      // Update local mirror of remoteDocs immediately
+      for (const op of batchOps) {
+        if (op.colName && op.docId) {
+          if (op.type === 'delete') remoteDocs[op.colName].delete(op.docId);
+          else if (op.serialized) remoteDocs[op.colName].set(op.docId, { ...op.serialized, fsCreatedAt: new Date(), fsUpdatedAt: new Date() });
+        }
+      }
+      remoteDocs.meta = { ...metaPayload };
+    }
+
+    snapshotKnownIdsFromDb(localDb);
+
+    if (hasRemoteAdditionsToPull) {
+      await applyRemoteToLocalApp();
+    }
+
+    retryDelayMs = 4000;
+    if (retryPushTimer) {
+      clearTimeout(retryPushTimer);
+      retryPushTimer = null;
+    }
+
+    if (typeof window.onFirebaseSyncComplete === 'function') {
+      window.onFirebaseSyncComplete(revBeforeSend);
+    }
+    success = true;
+  } catch (err) {
+    console.warn('Firebase push paused/failed:', err);
+    if (typeof window.onFirebasePushError === 'function') {
+      window.onFirebasePushError(err);
+    }
+    if (!isAuto && typeof window.showToast === 'function') {
+      window.showToast('⚠️ Error al sincronizar con Firebase. Reintentando automáticamente...');
+    }
+    scheduleRetryPush();
+  } finally {
+    isPushingBatch = false;
+    suppressSnapshotApply = false;
+    notifyAppUi();
+    if (queuedPushAfterFinish) {
+      queuedPushAfterFinish = false;
+      setTimeout(() => { pushLocalDbToFirestore(true); }, 80);
+    }
+  }
+
+  return success;
+}
+
+function scheduleRetryPush() {
+  if (!currentUser || !currentUser.emailVerified || retryPushTimer) return;
+  const delay = retryDelayMs;
+  retryDelayMs = Math.min(60000, Math.round(retryDelayMs * 1.5));
+  retryPushTimer = setTimeout(() => {
+    retryPushTimer = null;
+    pushLocalDbToFirestore(true);
+  }, delay);
+}
+
+export function schedulePush(delayMs = 350) {
+  if (!currentUser || !currentUser.emailVerified) {
+    notifyAppUi();
+    return false;
+  }
+  if (pushDebounceTimer) clearTimeout(pushDebounceTimer);
+  pushDebounceTimer = setTimeout(() => {
+    pushDebounceTimer = null;
+    pushLocalDbToFirestore(true);
+  }, delayMs);
+  return true;
+}
+
+export async function fetchMediaDocFromFirestore(mediaKey) {
+  if (!firestoreDb || !currentUser || !currentUser.emailVerified) return null;
+  const uid = currentUser.uid;
+  const mediaId = mediaKeyToDocId(mediaKey);
+  const mediaPath = `users/${uid}/media/${mediaId}`;
+  try {
+    const snap = await getDoc(doc(firestoreDb, 'users', uid, 'media', mediaId));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      t: d.kindType,
+      codigo: d.kindType === 'INV' ? d.targetId : undefined,
+      taskId: d.kindType === 'TSK' ? d.targetId : undefined,
+      invoiceId: d.kindType === 'FAC' ? d.targetId : undefined,
+      fullDataUrl: d.fullDataUrl || '',
+      thumbDataUrl: d.thumbDataUrl || '',
+      images: Array.isArray(d.images) ? d.images : [],
+      fileName: d.fileName || '',
+      fileType: d.fileType || '',
+      fileSize: Number(d.fileSize) || 0,
+      kind: d.fileKind || 'OTHER',
+      dataUrl: d.dataUrl || '',
+      previewText: d.previewText || '',
+      previewTableHtml: d.previewTableHtml || '',
+      updatedAt: Number(d.updatedAt) || Date.now()
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, mediaPath);
+    return null;
+  }
+}
+
+export async function signInWithGoogle() {
+  await init();
+  if (!auth) throw new Error('Firebase Auth no disponible');
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    const cred = await signInWithPopup(auth, provider);
+    if (cred && cred.user && !cred.user.emailVerified) {
+      if (typeof window.showToast === 'function') {
+        window.showToast('⚠️ Tu cuenta Google requiere correo verificado para sincronizar.');
+      }
+    }
+    return cred.user;
+  } catch (err) {
+    const code = err && err.code ? String(err.code) : '';
+    if (code === 'auth/unauthorized-domain') {
+      const host = window.location.hostname || 'este dominio';
+      if (typeof window.showToast === 'function') {
+        window.showToast(`⚠️ Agregá "${host}" a Dominios Autorizados en Firebase Auth.`);
+      }
+    } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+      if (typeof window.showToast === 'function') {
+        window.showToast('⚠️ No se pudo iniciar sesión con Google: ' + (err.message || code));
+      }
+    }
+    throw err;
+  }
+}
+
+export async function signOutGoogle() {
+  if (!auth) return;
+  clearSubscriptions();
+  await signOut(auth);
+  currentUser = null;
+  notifyAppUi();
+}
+
+export async function forceSyncNow() {
+  await init();
+  if (!currentUser || !currentUser.emailVerified) {
+    return false;
+  }
+  const hasPendingLocal = typeof window.hasPendingFirebaseOrMediaSync === 'function'
+    ? window.hasPendingFirebaseOrMediaSync()
+    : false;
+  if (hasPendingLocal || !hasAnyRecordsInRemote()) {
+    return await pushLocalDbToFirestore(false);
+  }
+  await applyRemoteToLocalApp();
+  return true;
+}
+
+export function getPublicStatus() {
+  return {
+    initialized: Boolean(firestoreDb),
+    signedIn: Boolean(currentUser && currentUser.emailVerified),
+    uid: currentUser ? currentUser.uid : '',
+    email: currentUser ? (currentUser.email || '') : '',
+    displayName: currentUser ? (currentUser.displayName || '') : '',
+    projectId: firebaseConfig ? firebaseConfig.projectId : '',
+    databaseId: firebaseConfig ? firebaseConfig.firestoreDatabaseId : '',
+    isPushing: isPushingBatch,
+    reconciled: hasReconciledSession
+  };
+}
+
+export function init() {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    const res = await fetch('./firebase-applet-config.json', { cache: 'no-store' });
+    if (!res.ok) throw new Error('No se pudo cargar firebase-applet-config.json');
+    firebaseConfig = await res.json();
+
+    app = initializeApp(firebaseConfig);
+    try {
+      firestoreDb = initializeFirestore(
+        app,
+        { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch (e) {
+      try {
+        firestoreDb = initializeFirestore(
+          app,
+          { localCache: memoryLocalCache() },
+          firebaseConfig.firestoreDatabaseId
+        );
+      } catch (e2) {
+        firestoreDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+      }
+    }
+
+    auth = getAuth(app);
+    try {
+      await setPersistence(auth, browserLocalPersistence);
+    } catch (e) {}
+
+    testConnection();
+
+    onAuthStateChanged(auth, async (user) => {
+      currentUser = user || null;
+      if (currentUser && currentUser.emailVerified) {
+        try {
+          await ensureWorkspaceDoc(currentUser, 0);
+          attachRealtimeListeners(currentUser);
+        } catch (err) {
+          console.error('Error initializing workspace:', err);
+        }
+      } else {
+        clearSubscriptions();
+      }
+      notifyAppUi();
+    });
+
+    return true;
+  })();
+  return initPromise;
+}
+
+window.RapibarbeFirebase = {
+  OperationType,
+  init,
+  signInWithGoogle,
+  signOutGoogle,
+  schedulePush,
+  pushNow: pushLocalDbToFirestore,
+  forceSyncNow,
+  fetchMediaDocFromFirestore,
+  mediaKeyToDocId,
+  getStatus: getPublicStatus
+};
+
+init().catch((err) => {
+  console.error('Firebase init failed:', err);
+});

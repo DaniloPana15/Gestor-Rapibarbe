@@ -6879,6 +6879,57 @@ input:focus, select:focus, textarea:focus {
   }
 }
 
+/* FIREBASE REAL-TIME SYNC & GOOGLE AUTH */
+.fb-auth-box {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fb-auth-actions {
+  display: flex;
+  flex-direction: column;
+}
+
+.btn-google-signin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 11px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: #ffffff;
+  color: #0f172a;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.35);
+  transition: transform 0.12s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.btn-google-signin:hover {
+  background: #f1f5f9;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.45);
+}
+
+.btn-google-signin:active {
+  transform: scale(0.98);
+}
+
+.cloud-account-row {
+  margin-top: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #bfdbfe;
+  word-break: break-word;
+}
+
+
 
 
 

@@ -992,51 +992,48 @@
       </div>
     </main>
 
-    <!-- TAB 6: NUBE GRATUITA & IA -->
+    <!-- TAB 6: NUBE EN TIEMPO REAL & IA -->
     <main id="tab-nube" class="tab-content">
       <div class="two-col-form">
         <div class="glass-card panel-box">
-          <h2>☁️ Sincronización Nube & IA</h2>
-          <p class="muted">Conectá JSONBin para sincronizar tus datos automáticamente en la nube y Gemini API para transcribir audios de WhatsApp.</p>
+          <h2>☁️ Nube en Tiempo Real & IA</h2>
+          <p class="muted">Conectá tu cuenta de Google para sincronizar clientes, ventas, stock, pedidos, facturas y fotos al instante entre celular y PC con Firebase.</p>
 
           <!-- INDICADOR DE ESTADO DE CONEXIÓN Y ÚLTIMA SINCRONIZACIÓN -->
           <div id="cloud-status-panel" class="cloud-status-card is-disconnected">
             <div class="cloud-status-top">
               <div class="cloud-status-badge-wrap">
                 <span class="cloud-status-dot" id="cloud-conn-dot"></span>
-                <span class="cloud-status-title" id="cloud-conn-label">Desconectado</span>
+                <span class="cloud-status-title" id="cloud-conn-label">Sin cuenta conectada</span>
               </div>
-              <span class="cloud-autosave-pill" id="cloud-autosave-pill">Auto-guardado: Inactivo</span>
+              <span class="cloud-autosave-pill" id="cloud-autosave-pill">Tiempo real: Inactivo</span>
             </div>
+            <div class="cloud-account-row" id="cloud-account-email" style="display:none;"></div>
             <div class="cloud-last-sync" id="cloud-last-sync-text">Última sincronización: Sin sincronizaciones aún</div>
-            <div class="cloud-media-sync" id="cloud-media-sync-text">Multimedia en nube: 0 fotos/adjuntos sincronizados</div>
+            <div class="cloud-media-sync" id="cloud-media-sync-text">Multimedia en nube: conectá tu cuenta Google para sincronizar fotos entre dispositivos</div>
           </div>
-          
-          <form onsubmit="saveCloudConfig(event)" class="styled-form">
-            <div class="form-group">
-              <label for="cloud-key">X-Master-Key (JSONBin.io)</label>
-              <div class="secret-input-row">
-                <input type="password" id="cloud-key" placeholder="$2a$10$..." autocomplete="off" />
-                <button type="button" class="input-action-btn" onclick="toggleSecretVisibility('cloud-key', this)" title="Mostrar u ocultar X-Master-Key" aria-label="Mostrar u ocultar X-Master-Key">
-                  <svg class="icon-eye" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-                </button>
-                <button type="button" class="input-action-btn input-copy-btn" onclick="copyConfigField('cloud-key', 'X-Master-Key')" title="Copiar X-Master-Key">Copiar</button>
-              </div>
+
+          <!-- CONEXIÓN CON GOOGLE / FIREBASE FIRESTORE -->
+          <div class="fb-auth-box" id="fb-auth-box">
+            <div id="fb-signed-out-actions" class="fb-auth-actions">
+              <button type="button" class="btn-google-signin btn-full" onclick="firebaseSignInClick()">
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="#EA4335" d="M12 10.2v3.9h5.4c-.2 1.2-1.4 3.6-5.4 3.6-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.8 3.2 14.6 2.2 12 2.2 6.6 2.2 2.2 6.6 2.2 12s4.4 9.8 9.8 9.8c5.7 0 9.4-4 9.4-9.6 0-.6-.1-1.1-.2-1.6H12z"/></svg>
+                Conectar con Google (Sincronización Tiempo Real)
+              </button>
+              <p class="muted" style="font-size:12px; margin-top:8px; line-height:1.45;">
+                Al iniciar sesión con el mismo correo en tu celular y PC, tus datos actuales se migran y actualizan automáticamente sin límite de 100 KB ni claves JSONBin.
+              </p>
             </div>
 
-            <div class="form-group">
-              <label for="cloud-bin">Bin ID</label>
-              <div class="secret-input-row">
-                <input type="password" id="cloud-bin" placeholder="Ej: 6736a9b1ad19ca34f8c..." autocomplete="off" />
-                <button type="button" class="input-action-btn" onclick="toggleSecretVisibility('cloud-bin', this)" title="Mostrar u ocultar Bin ID" aria-label="Mostrar u ocultar Bin ID">
-                  <svg class="icon-eye" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-                </button>
-                <button type="button" class="input-action-btn input-copy-btn" onclick="copyConfigField('cloud-bin', 'Bin ID')" title="Copiar Bin ID">Copiar</button>
-              </div>
+            <div id="fb-signed-in-actions" class="form-row" style="display:none;">
+              <button type="button" class="btn-primary" onclick="syncFromCloud(false)">🔄 Sincronizar ahora</button>
+              <button type="button" class="btn-ghost" onclick="firebaseSignOutClick()">🚪 Desconectar cuenta</button>
             </div>
+          </div>
 
+          <form onsubmit="saveCloudConfig(event)" class="styled-form" style="margin-top:16px;">
             <div class="form-group">
-              <label for="gemini-key">Gemini API Key (Necesaria para leer audios de WhatsApp)</label>
+              <label for="gemini-key">Gemini API Key (Para leer audios de WhatsApp y escanear facturas)</label>
               <div class="secret-input-row">
                 <input type="password" id="gemini-key" placeholder="AIzaSy..." autocomplete="off" />
                 <button type="button" class="input-action-btn" onclick="toggleSecretVisibility('gemini-key', this)" title="Mostrar u ocultar Gemini API Key" aria-label="Mostrar u ocultar Gemini API Key">
@@ -1046,22 +1043,38 @@
               </div>
             </div>
 
-            <!-- ÚNICOS BOTONES PRINCIPALES VISIBLES -->
-            <div class="form-row">
-              <button type="submit" class="btn-primary">💾 Guardar y Sincronizar</button>
-              <button type="button" class="btn-ghost" onclick="syncFromCloud(false)">☁️ Descargar desde la Nube</button>
-            </div>
+            <button type="submit" class="btn-primary btn-full">💾 Guardar Gemini Key</button>
 
-            <!-- DESPLEGABLE DE OPCIONES AVANZADAS -->
-            <details class="advanced-options-box">
-              <summary class="advanced-options-summary">⚙️ Opciones avanzadas</summary>
+            <!-- DESPLEGABLE LEGACY / RESPALDO JSONBIN -->
+            <details class="advanced-options-box" style="margin-top:10px;">
+              <summary class="advanced-options-summary">⚙️ Opciones avanzadas / Respaldo JSONBin anterior</summary>
               <div class="advanced-options-body">
                 <p class="muted" style="font-size:12px; line-height:1.45;">
-                  Creá un nuevo repositorio privado en JSONBin solo si configurás la nube por primera vez. Se te pedirá confirmación antes de reemplazar el Bin ID actual.
+                  Opcional: si todavía tenés un Bin anterior en JSONBin.io, podés importar esos datos una única vez hacia tu cuenta Firebase.
                 </p>
-                <button type="button" class="btn-danger-outline btn-full" onclick="createCloudBin()">✨ Crear nueva nube</button>
+                <div class="form-group">
+                  <label for="cloud-key">X-Master-Key anterior (JSONBin.io)</label>
+                  <div class="secret-input-row">
+                    <input type="password" id="cloud-key" placeholder="$2a$10$..." autocomplete="off" />
+                    <button type="button" class="input-action-btn" onclick="toggleSecretVisibility('cloud-key', this)" title="Mostrar u ocultar X-Master-Key" aria-label="Mostrar u ocultar X-Master-Key">
+                      <svg class="icon-eye" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                    <button type="button" class="input-action-btn input-copy-btn" onclick="copyConfigField('cloud-key', 'X-Master-Key')" title="Copiar X-Master-Key">Copiar</button>
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label for="cloud-bin">Bin ID anterior</label>
+                  <div class="secret-input-row">
+                    <input type="password" id="cloud-bin" placeholder="Ej: 6736a9b1ad19ca34f8c..." autocomplete="off" />
+                    <button type="button" class="input-action-btn" onclick="toggleSecretVisibility('cloud-bin', this)" title="Mostrar u ocultar Bin ID" aria-label="Mostrar u ocultar Bin ID">
+                      <svg class="icon-eye" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                    <button type="button" class="input-action-btn input-copy-btn" onclick="copyConfigField('cloud-bin', 'Bin ID')" title="Copiar Bin ID">Copiar</button>
+                  </div>
+                </div>
+                <button type="button" class="btn-ghost btn-full" onclick="importFromLegacyJsonBin()">📥 Importar datos desde JSONBin anterior</button>
                 <button type="button" class="btn-ghost btn-full" style="border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7;" onclick="copyMagicAccessLink()">
-                  📲 Copiar Link de Acceso para Celular
+                  📲 Copiar Link de Gemini/PIN para otro dispositivo
                 </button>
               </div>
             </details>
@@ -2021,6 +2034,7 @@
   </div>
 
   <div id="toast" class="toast"></div>
+  <script type="module" src="./firebase-sync.js"></script>
   <script src="script.js"></script>
 </body>
 </html>

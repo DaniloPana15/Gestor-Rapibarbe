@@ -1,0 +1,771 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Root workspace document for an authenticated Rapibarbe user, anchoring access control and workspace ownership.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email of the owner.",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name of the workspace owner.",
+          "maxLength": 160
+        },
+        "rev": {
+          "type": "number",
+          "description": "Latest monotonic sync revision timestamp."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Identifier of the last device that wrote to this workspace.",
+          "maxLength": 128
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "rev", "deviceId", "fsCreatedAt", "fsUpdatedAt"]
+    },
+    "SyncMeta": {
+      "title": "SyncMeta",
+      "description": "Synchronization state and media revision index for lazy IndexedDB hydration.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rev": {
+          "type": "number",
+          "description": "Monotonic sync revision number."
+        },
+        "deviceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "mediaItems": {
+          "type": "object",
+          "description": "Map of mediaKey to revision/deleted metadata ({ r: number, d?: boolean })."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "rev", "deviceId", "updatedAtIso", "mediaItems", "ownerId", "fsCreatedAt", "fsUpdatedAt"]
+    },
+    "Client": {
+      "title": "Client",
+      "description": "Barbershop customer record with route, credit tier, base debt, and contact info.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "barberia": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "barbero": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "zona": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ruta": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "telefono": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "categoria": {
+          "type": "string",
+          "enum": ["DIAMOND", "ORO", "PLATA", "COBRE"]
+        },
+        "direccion": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "deudaBase": {
+          "type": "number"
+        },
+        "notas": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "barberia", "barbero", "zona", "ruta", "telefono",
+        "categoria", "direccion", "deudaBase", "notas",
+        "createdAt", "updatedAt", "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
+    "Movement": {
+      "title": "Movement",
+      "description": "Financial/inventory operation: credit sale, cash sale, payment, or invoice payment.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fecha": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "tipo": {
+          "type": "string",
+          "enum": ["VENTA A CREDITO", "VENTA CONTADO", "ABONO / PAGO", "PEDIDO", "PAGO FACTURA"]
+        },
+        "barberia": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "barbero": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "zona": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "monto": {
+          "type": "number"
+        },
+        "medio": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "detalle": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "obs": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "items": {
+          "type": "array",
+          "description": "Line items attached to the operation (max 200)."
+        },
+        "invoiceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "invoiceNumero": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "isBaseDebtAdjust": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "fecha", "tipo", "barberia", "barbero", "zona",
+        "monto", "medio", "detalle", "obs", "items",
+        "createdAt", "updatedAt", "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Inventory product or combo pack with stock, cost, sale price, and optional thumbnail.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "codigo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "producto": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 220
+        },
+        "stock": {
+          "type": "number"
+        },
+        "costo": {
+          "type": "number"
+        },
+        "venta": {
+          "type": "number"
+        },
+        "hasPhoto": {
+          "type": "boolean"
+        },
+        "thumb": {
+          "type": "string",
+          "maxLength": 4500
+        },
+        "isCombo": {
+          "type": "boolean"
+        },
+        "components": {
+          "type": "array",
+          "description": "Combo component products (max 100)."
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "codigo", "producto", "stock", "costo", "venta",
+        "hasPhoto", "thumb", "isCombo", "components",
+        "updatedAt", "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order with route, brand, items, status, and stock deduction tracking.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fecha": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "cliente": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "zona": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ruta": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "marca": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "items": {
+          "type": "array",
+          "description": "Order product items (max 200)."
+        },
+        "detalleManual": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "totalEstimado": {
+          "type": "number"
+        },
+        "sena": {
+          "type": "number"
+        },
+        "estado": {
+          "type": "string",
+          "enum": ["PENDIENTE", "PREPARADO", "ENTREGADO"]
+        },
+        "stockDeducted": {
+          "type": "boolean"
+        },
+        "notas": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "fecha", "cliente", "zona", "ruta", "marca", "items",
+        "detalleManual", "totalEstimado", "sena", "estado", "stockDeducted",
+        "notas", "createdAt", "updatedAt", "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Scheduled agenda reminder or operational task with category, tags, and image counts.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fecha": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "categoria": {
+          "type": "string",
+          "enum": ["GENERAL", "COMPRAS", "LOGISTICA", "STOCK", "CONTENIDO", "ADMIN"]
+        },
+        "tags": {
+          "type": "array",
+          "description": "Task label tags (max 20)."
+        },
+        "titulo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "desc": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "hasImages": {
+          "type": "boolean"
+        },
+        "imageCount": {
+          "type": "number"
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "fecha", "categoria", "tags", "titulo", "desc",
+        "hasImages", "imageCount", "done", "createdAt", "updatedAt",
+        "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Supplier/brand purchase invoice with payment condition, paid amount, and attachment metadata.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "empresa": {
+          "type": "string",
+          "enum": ["WMARK", "VGR", "MOSKU", "OTRA"]
+        },
+        "fecha": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "numero": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "cliente": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "condicion": {
+          "type": "string",
+          "enum": ["CONTADO", "CREDITO"]
+        },
+        "montoPagado": {
+          "type": "number"
+        },
+        "estado": {
+          "type": "string",
+          "enum": ["PAGADA", "PENDIENTE"]
+        },
+        "detalle": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "monto": {
+          "type": "number"
+        },
+        "notas": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "direccion": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "hasFile": {
+          "type": "boolean"
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "fileType": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "fileSize": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "empresa", "fecha", "numero", "cliente", "condicion",
+        "montoPagado", "estado", "detalle", "monto", "notas", "direccion",
+        "hasFile", "fileName", "fileType", "fileSize", "createdAt", "updatedAt",
+        "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
+    "TrashItem": {
+      "title": "TrashItem",
+      "description": "Soft-deleted entity stored in 24-hour recycle bin for restore or automatic purge.",
+      "type": "object",
+      "properties": {
+        "trashId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["CLIENT", "PRODUCT", "TASK", "MOVEMENT", "ORDER", "INVOICE"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "deletedAt": {
+          "type": "number"
+        },
+        "expiresAt": {
+          "type": "number"
+        },
+        "data": {
+          "type": "object",
+          "description": "Snapshot of the deleted record."
+        },
+        "meta": {
+          "type": "object",
+          "description": "Restoration metadata."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "trashId", "type", "title", "subtitle", "deletedAt", "expiresAt",
+        "data", "meta", "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
+    "MediaItem": {
+      "title": "MediaItem",
+      "description": "Compressed image or invoice attachment document fetched lazily and cached in IndexedDB.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mediaKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "kindType": {
+          "type": "string",
+          "enum": ["INV", "TSK", "FAC"]
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "fullDataUrl": {
+          "type": "string",
+          "maxLength": 750000
+        },
+        "thumbDataUrl": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "images": {
+          "type": "array",
+          "description": "Compressed data URLs for task attachments (max 15)."
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "fileType": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "fileSize": {
+          "type": "number"
+        },
+        "fileKind": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "dataUrl": {
+          "type": "string",
+          "maxLength": 750000
+        },
+        "previewText": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "previewTableHtml": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "mediaKey", "kindType", "targetId", "fullDataUrl", "thumbDataUrl",
+        "images", "fileName", "fileType", "fileSize", "fileKind", "dataUrl",
+        "previewText", "previewTableHtml", "updatedAt", "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
+    "ConnectionTest": {
+      "title": "ConnectionTest",
+      "description": "Read-only connection validation document checked on app startup.",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Authenticated user workspace root document."
+    },
+    "/users/{userId}/meta/{metaId}": {
+      "schema": { "$ref": "#/entities/SyncMeta" },
+      "description": "Sync state metadata and media revision index."
+    },
+    "/users/{userId}/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "Customer barbershop directory and credit balances."
+    },
+    "/users/{userId}/movs/{movId}": {
+      "schema": { "$ref": "#/entities/Movement" },
+      "description": "Sales, payments, and invoice payment ledger."
+    },
+    "/users/{userId}/inv/{invId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Stock items and combo packs."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Pending, prepared, and delivered customer orders."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Scheduled tasks and reminders."
+    },
+    "/users/{userId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "Supplier purchase invoices."
+    },
+    "/users/{userId}/trash/{trashId}": {
+      "schema": { "$ref": "#/entities/TrashItem" },
+      "description": "24-hour recycle bin snapshots."
+    },
+    "/users/{userId}/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaItem" },
+      "description": "Compressed media payloads cached locally in IndexedDB."
+    },
+    "/test/{docId}": {
+      "schema": { "$ref": "#/entities/ConnectionTest" },
+      "description": "Startup Firestore connection probe path."
+    }
+  }
+}
