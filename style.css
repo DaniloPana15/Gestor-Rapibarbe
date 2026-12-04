@@ -231,6 +231,8 @@ body {
 
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 .dot-local { background: var(--amber); }
+.dot-pending { background: var(--amber); box-shadow: 0 0 8px rgba(245, 158, 11, 0.75); animation: pulse 1.2s infinite; }
+.dot-error { background: var(--red); box-shadow: 0 0 8px rgba(239, 68, 68, 0.65); }
 .dot-cloud { background: var(--green); box-shadow: 0 0 8px var(--green); }
 
 /* NAVEGACIÓN PILLS ESCRITORIO */
@@ -1543,6 +1545,16 @@ input:focus, select:focus, textarea:focus {
   background: rgba(245, 158, 11, 0.09);
 }
 
+.cloud-status-card.is-pending {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.11);
+}
+
+.cloud-status-card.is-error {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.1);
+}
+
 .cloud-status-top {
   display: flex;
   align-items: center;
@@ -1570,12 +1582,14 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 0 10px var(--green);
 }
 
-.cloud-status-card.is-disconnected .cloud-status-dot {
+.cloud-status-card.is-disconnected .cloud-status-dot,
+.cloud-status-card.is-error .cloud-status-dot {
   background: var(--red);
   box-shadow: 0 0 8px rgba(239, 68, 68, 0.5);
 }
 
-.cloud-status-card.is-syncing .cloud-status-dot {
+.cloud-status-card.is-syncing .cloud-status-dot,
+.cloud-status-card.is-pending .cloud-status-dot {
   background: var(--amber);
   box-shadow: 0 0 10px var(--amber);
   animation: pulse 1s infinite;
@@ -1588,8 +1602,10 @@ input:focus, select:focus, textarea:focus {
 }
 
 .cloud-status-card.is-connected .cloud-status-title { color: #6ee7b7; }
-.cloud-status-card.is-disconnected .cloud-status-title { color: #fca5a5; }
-.cloud-status-card.is-syncing .cloud-status-title { color: #fcd34d; }
+.cloud-status-card.is-disconnected .cloud-status-title,
+.cloud-status-card.is-error .cloud-status-title { color: #fca5a5; }
+.cloud-status-card.is-syncing .cloud-status-title,
+.cloud-status-card.is-pending .cloud-status-title { color: #fcd34d; }
 
 .cloud-autosave-pill {
   font-size: 11px;
@@ -1605,6 +1621,13 @@ input:focus, select:focus, textarea:focus {
   background: rgba(16, 185, 129, 0.16);
   color: #6ee7b7;
   border-color: rgba(16, 185, 129, 0.35);
+}
+
+.cloud-status-card.is-pending .cloud-autosave-pill,
+.cloud-status-card.is-syncing .cloud-autosave-pill {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.35);
 }
 
 .cloud-last-sync {
