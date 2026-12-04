@@ -124,12 +124,16 @@ let hasPendingCloudSave = false;
 let cloudConnectionState = 'disconnected';
 let lastSyncAt = '';
 let lastSyncErrorMsg = '';
+let lastSyncErrorKind = '';
+let lastSyncErrorDetail = '';
 let mediaMigrationPromise = null;
 let cachedGeminiModel = '';
 const CLOUD_FETCH_TIMEOUT_MS = 15000;
 const CLOUD_SHARD_TIMEOUT_MS = 18000;
 const CLOUD_AUTOSAVE_DEBOUNCE_MS = 500;
 const CLOUD_SYNC_LOCK_MAX_MS = 35000;
+const CLOUD_POLL_INTERVAL_MS = 60000;
+const CLOUD_FOCUS_PULL_COOLDOWN_MS = 15000;
 
 const fmtMoney = (n) => '$' + Math.max(0, Math.round(Number(n) || 0)).toLocaleString('es-AR');
 const fmtInvProfit = (n) => {
@@ -309,10 +313,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   setInterval(() => {
     clearStaleSyncLockIfNeeded();
-    if (config.cloudKey && config.cloudBin && document.visibilityState === 'visible' && !isSyncingNow) {
+    if (config.cloudKey && config.cloudBin && document.visibilityState === 'visible' && !isSyncingNow && !['quota', 'auth', 'size'].includes(lastSyncErrorKind)) {
       smartCloudSyncTick(false);
     }
-  }, 12000);
+  }, CLOUD_POLL_INTERVAL_MS);
 
   setInterval(() => {
     purgeExpiredTrashItems({ silent: true });
@@ -378,6 +382,9 @@ function loadConfig() {
   if (saved) {
     try { config = { ...config, ...JSON.parse(saved) }; } catch (e) {}
   }
+  config.cloudKey = String(config.cloudKey || '').trim();
+  config.cloudBin = String(config.cloudBin || '').trim();
+  config.geminiKey = String(config.geminiKey || '').trim();
   lastSyncAt = localStorage.getItem(LAST_SYNC_KEY) || '';
   hasPendingCloudSave = localStorage.getItem(RAPIBARBE_DIRTY_KEY) === '1';
   loadDirtyMediaState();
@@ -771,6 +778,79 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = CLOUD_FETCH_TIMEO
   }
 }
 
+function classifyJsonBinError(status, message = '') {
+  const msg = String(message || '').trim();
+  const lower = msg.toLowerCase();
+  if (status === 413 || /100\s*kb|bin size|too large|exceed|size limit|payload/i.test(lower)) {
+    return 'size';
+  }
+  if (status === 429 || /request|exhaust|quota|monthly|upgrade|credit|rate limit|limit reached/i.test(lower)) {
+    return 'quota';
+  }
+  if (status === 401 || /master[- ]?key|access[- ]?key|invalid key|unauthorized|forbidden|permission|not found|does not belong|owner/i.test(lower)) {
+    return 'auth';
+  }
+  if (status === 403) {
+    return 'quota';
+  }
+  return 'http';
+}
+
+async function readJsonBinErrorDetail(res) {
+  const status = Number(res && res.status) || 0;
+  let message = '';
+  try {
+    const raw = await res.text();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        message = String(parsed?.message || parsed?.error || raw).trim();
+      } catch (e) {
+        message = raw.slice(0, 180).trim();
+      }
+    }
+  } catch (e) {}
+  const kind = classifyJsonBinError(status, message);
+  return { status, message, kind };
+}
+
+function formatSyncErrorUi(info) {
+  const status = info.status || 0;
+  const rawMsg = info.message || '';
+  if (info.kind === 'quota') {
+    return {
+      shortLabel: `Límite JSONBin (HTTP ${status || 403})`,
+      topbar: 'Límite JSONBin alcanzado (HTTP ' + (status || 403) + ')',
+      detail: rawMsg
+        ? `JSONBin respondió: "${rawMsg}". Se agotaron las peticiones gratis o superaste el límite del plan.`
+        : 'Se agotó el límite mensual de peticiones gratis de JSONBin (10.000/mes).'
+    };
+  }
+  if (info.kind === 'size') {
+    return {
+      shortLabel: `Datos > 100 KB (HTTP ${status || 403})`,
+      topbar: 'Datos superan 100 KB (vaciá papelera)',
+      detail: rawMsg
+        ? `JSONBin rechazó por tamaño: "${rawMsg}". Vaciá la papelera o exportá un respaldo.`
+        : 'Los datos superan el límite gratuito de 100 KB de JSONBin.'
+    };
+  }
+  if (info.kind === 'auth') {
+    return {
+      shortLabel: `Clave/Bin inválido (HTTP ${status || 403})`,
+      topbar: `Clave o Bin rechazado (HTTP ${status || 403})`,
+      detail: rawMsg
+        ? `JSONBin respondió: "${rawMsg}". Revisá tu X-Master-Key y Bin ID.`
+        : 'X-Master-Key o Bin ID inválido o sin permiso de escritura.'
+    };
+  }
+  return {
+    shortLabel: `HTTP ${status || 'Error'}`,
+    topbar: `Pendiente de subir (HTTP ${status || 'Error'})`,
+    detail: rawMsg ? `JSONBin respondió: "${rawMsg}"` : ''
+  };
+}
+
 function saveLocalDbSnapshot() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
@@ -1039,7 +1119,8 @@ function buildCloudSafePayload(sourceDb = db) {
   };
   stripHeavyMediaFromDb(clone);
   try {
-    if (JSON.stringify(clone).length > CLOUD_MAIN_SAFE_BYTES && Array.isArray(clone.inv)) {
+    let serializedLen = JSON.stringify(clone).length;
+    if (serializedLen > CLOUD_MAIN_SAFE_BYTES && Array.isArray(clone.inv)) {
       clone.inv = clone.inv.map(p => {
         const slim = { ...p };
         if (slim.thumb) {
@@ -1056,6 +1137,35 @@ function buildCloudSafePayload(sourceDb = db) {
           return tr;
         });
       }
+      serializedLen = JSON.stringify(clone).length;
+    }
+
+    if (serializedLen > 96000) {
+      const nowMs = Date.now();
+      if (Array.isArray(clone.trash)) {
+        clone.trash = clone.trash.filter(tr => {
+          const delAt = Number(tr?.deletedAt) || 0;
+          const expAt = Number(tr?.expiresAt) || (delAt + TRASH_RETENTION_MS);
+          return nowMs < expAt;
+        });
+      }
+      const compactArrayObjects = (arr) => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach(obj => {
+          if (!obj || typeof obj !== 'object') return;
+          Object.keys(obj).forEach(k => {
+            if (obj[k] === '' || obj[k] === null || obj[k] === undefined) {
+              delete obj[k];
+            }
+          });
+        });
+      };
+      compactArrayObjects(clone.clients);
+      compactArrayObjects(clone.movs);
+      compactArrayObjects(clone.inv);
+      compactArrayObjects(clone.orders);
+      compactArrayObjects(clone.tasks);
+      compactArrayObjects(clone.invoices);
     }
   } catch (e) {}
   return clone;
@@ -1474,7 +1584,12 @@ async function createCloudShardBin(initialPayload, shardIndex = 1) {
     },
     body: JSON.stringify(initialPayload)
   }, CLOUD_SHARD_TIMEOUT_MS);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    const info = await readJsonBinErrorDetail(res);
+    const err = new Error(`HTTP ${info.status}${info.message ? ': ' + info.message : ''}`);
+    err.jsonbinInfo = info;
+    throw err;
+  }
   const data = await res.json();
   const binId = data && data.metadata && data.metadata.id;
   if (!binId) throw new Error('Sin metadata.id al crear shard');
@@ -1491,7 +1606,12 @@ async function updateCloudShardBin(binId, payload) {
     },
     body: JSON.stringify(payload)
   }, CLOUD_SHARD_TIMEOUT_MS);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    const info = await readJsonBinErrorDetail(res);
+    const err = new Error(`HTTP ${info.status}${info.message ? ': ' + info.message : ''}`);
+    err.jsonbinInfo = info;
+    throw err;
+  }
   cloudShardCache.set(binId, payload);
   return true;
 }
@@ -1946,10 +2066,12 @@ function renderCloudStatusPanel() {
   } else if (hasCreds && (cloudConnectionState === 'pending' || hasPending)) {
     panel.classList.add('is-pending');
     label.textContent = lastSyncErrorMsg ? `Pendiente de subir (${lastSyncErrorMsg})` : 'Cambios pendientes de subir';
-    autosavePill.textContent = 'Auto-guardado: Reintentando';
+    autosavePill.textContent = ['quota', 'auth', 'size'].includes(lastSyncErrorKind)
+      ? 'Auto-guardado: Pausado por error'
+      : 'Auto-guardado: Reintentando';
   } else if (hasCreds && cloudConnectionState === 'error') {
     panel.classList.add('is-error');
-    label.textContent = lastSyncErrorMsg ? `Sin conexión (${lastSyncErrorMsg})` : 'Error de conexión';
+    label.textContent = lastSyncErrorMsg ? `Error de nube (${lastSyncErrorMsg})` : 'Error de conexión';
     autosavePill.textContent = 'Guardado local seguro';
   } else if (hasCreds && cloudConnectionState === 'connected') {
     panel.classList.add('is-connected');
@@ -1961,16 +2083,24 @@ function renderCloudStatusPanel() {
     autosavePill.textContent = hasCreds ? 'Auto-guardado: En espera' : 'Auto-guardado: Inactivo';
   }
 
-  lastSyncEl.textContent = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
+  let baseLastSync = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
+  if (lastSyncErrorDetail) {
+    baseLastSync += ` · ⚠️ ${lastSyncErrorDetail}`;
+  }
+  lastSyncEl.textContent = baseLastSync;
+
   if (mediaSyncEl) {
     const cloudItems = Object.values(db?._media?.items || {}).filter(it => it && !it.d).length;
     const pendingMedia = dirtyMediaMap.size;
+    let approxKb = 0;
+    try { approxKb = Math.round(JSON.stringify(buildCloudSafePayload(db)).length / 1024); } catch (e) {}
+    const sizeTxt = approxKb > 0 ? ` · Datos: ${approxKb}/100 KB` : '';
     if (!hasCreds) {
       mediaSyncEl.textContent = 'Multimedia en nube: conectá JSONBin para sincronizar fotos entre dispositivos';
     } else if (pendingMedia > 0) {
-      mediaSyncEl.textContent = `Multimedia en nube: ${cloudItems} sincronizados · ${pendingMedia} pendiente(s) de subir`;
+      mediaSyncEl.textContent = `Multimedia en nube: ${cloudItems} sincronizados · ${pendingMedia} pendiente(s) de subir${sizeTxt}`;
     } else {
-      mediaSyncEl.textContent = `Multimedia en nube: ${cloudItems} fotos/adjuntos sincronizados entre dispositivos`;
+      mediaSyncEl.textContent = `Multimedia en nube: ${cloudItems} fotos/adjuntos sincronizados entre dispositivos${sizeTxt}`;
     }
   }
   if (typeof renderPreImportRestoreBar === 'function') {
@@ -1981,6 +2111,8 @@ function renderCloudStatusPanel() {
 function markSyncSuccess(statusMsg = 'Sincronizado en la nube ✓') {
   lastSyncAt = new Date().toISOString();
   lastSyncErrorMsg = '';
+  lastSyncErrorKind = '';
+  lastSyncErrorDetail = '';
   localStorage.setItem(LAST_SYNC_KEY, lastSyncAt);
   cloudConnectionState = 'connected';
   setSyncStatus(statusMsg, 'cloud');
@@ -2036,9 +2168,13 @@ function fallbackCopyText(value, label) {
 
 function scheduleCloudRetry() {
   if (!config.cloudKey || !config.cloudBin) return;
+  if (['quota', 'auth', 'size'].includes(lastSyncErrorKind)) {
+    // No saturar JSONBin cada pocos segundos si el bloqueo es por cuota, clave o límite de 100 KB
+    return;
+  }
   if (cloudRetryTimer) return;
   const delay = cloudRetryDelayMs;
-  cloudRetryDelayMs = Math.min(30000, Math.round(cloudRetryDelayMs * 1.5));
+  cloudRetryDelayMs = Math.min(60000, Math.round(cloudRetryDelayMs * 1.5));
   cloudRetryTimer = setTimeout(() => {
     cloudRetryTimer = null;
     if (hasPendingMainOrMediaSync()) {
@@ -2050,6 +2186,7 @@ function scheduleCloudRetry() {
 function flushPendingOnPageExit() {
   if (!config.cloudKey || !config.cloudBin) return;
   if (!hasPendingMainOrMediaSync()) return;
+  if (['quota', 'auth', 'size'].includes(lastSyncErrorKind)) return;
   if (cloudAutoSaveTimer) {
     clearTimeout(cloudAutoSaveTimer);
     cloudAutoSaveTimer = null;
@@ -2067,12 +2204,15 @@ function smartCloudSyncTick(fromFocus = false) {
     return;
   }
   if (hasPendingMainOrMediaSync()) {
+    if (fromFocus && ['quota', 'auth', 'size'].includes(lastSyncErrorKind)) {
+      return;
+    }
     pushToCloud(true);
     return;
   }
   if (fromFocus) {
     const now = Date.now();
-    if (now - lastFocusSyncAt < 3000) return;
+    if (now - lastFocusSyncAt < CLOUD_FOCUS_PULL_COOLDOWN_MS) return;
     lastFocusSyncAt = now;
   }
   syncFromCloud(true);
@@ -2166,6 +2306,8 @@ async function pushToCloud(isAuto = true, options = {}) {
       setLastConfirmedCloudRev(revBeforeSend);
       setPendingCloudSyncFlag(morePendingEdits);
       lastSyncErrorMsg = '';
+      lastSyncErrorKind = '';
+      lastSyncErrorDetail = '';
       cloudRetryDelayMs = 4000;
       if (cloudRetryTimer) {
         clearTimeout(cloudRetryTimer);
@@ -2183,25 +2325,41 @@ async function pushToCloud(isAuto = true, options = {}) {
       }
       pushSucceeded = true;
     } else {
-      lastSyncErrorMsg = `HTTP ${res.status}`;
+      const errInfo = await readJsonBinErrorDetail(res);
+      const uiErr = formatSyncErrorUi(errInfo);
+      lastSyncErrorMsg = uiErr.shortLabel;
+      lastSyncErrorKind = errInfo.kind;
+      lastSyncErrorDetail = uiErr.detail;
       setPendingCloudSyncFlag(true);
       cloudConnectionState = 'pending';
-      setSyncStatus('Pendiente de subir (guardado local OK)', 'pending');
+      setSyncStatus(uiErr.topbar, 'pending');
       renderCloudStatusPanel();
+      if (!isAuto && uiErr.detail) showToast('⚠️ ' + uiErr.detail);
       scheduleCloudRetry();
     }
   } catch (err) {
-    lastSyncErrorMsg = err && err.name === 'AbortError'
-      ? 'Tiempo agotado'
-      : (typeof navigator !== 'undefined' && navigator.onLine === false ? 'Sin internet' : 'Error de red');
+    if (err && err.jsonbinInfo) {
+      const uiErr = formatSyncErrorUi(err.jsonbinInfo);
+      lastSyncErrorMsg = uiErr.shortLabel;
+      lastSyncErrorKind = err.jsonbinInfo.kind;
+      lastSyncErrorDetail = uiErr.detail;
+      setSyncStatus(uiErr.topbar, 'pending');
+      if (!isAuto && uiErr.detail) showToast('⚠️ ' + uiErr.detail);
+    } else {
+      lastSyncErrorKind = 'network';
+      lastSyncErrorDetail = '';
+      lastSyncErrorMsg = err && err.name === 'AbortError'
+        ? 'Tiempo agotado'
+        : (typeof navigator !== 'undefined' && navigator.onLine === false ? 'Sin internet' : 'Error de red');
+      setSyncStatus(
+        (typeof navigator !== 'undefined' && navigator.onLine === false)
+          ? 'Sin internet (pendiente de subir)'
+          : 'Error de red · Reintentando subida...',
+        'pending'
+      );
+    }
     setPendingCloudSyncFlag(true);
     cloudConnectionState = 'pending';
-    setSyncStatus(
-      (typeof navigator !== 'undefined' && navigator.onLine === false)
-        ? 'Sin internet (pendiente de subir)'
-        : 'Error de red · Reintentando subida...',
-      'pending'
-    );
     renderCloudStatusPanel();
     scheduleCloudRetry();
   } finally {
@@ -2292,7 +2450,12 @@ async function syncFromCloud(silent = false) {
       headers: { 'X-Master-Key': config.cloudKey },
       cache: 'no-store'
     }, CLOUD_FETCH_TIMEOUT_MS);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
+    if (!res.ok) {
+      const errInfo = await readJsonBinErrorDetail(res);
+      const err = new Error(`HTTP ${errInfo.status}`);
+      err.jsonbinInfo = errInfo;
+      throw err;
+    }
     const json = await res.json();
 
     // Si mientras descargábamos hubo una edición/guardado local en el celular o PC, NO sobrescribir
@@ -2356,20 +2519,37 @@ async function syncFromCloud(silent = false) {
       throw new Error('Formato inválido');
     }
   } catch (e) {
-    lastSyncErrorMsg = e && e.name === 'AbortError'
-      ? 'Tiempo agotado'
-      : (typeof navigator !== 'undefined' && navigator.onLine === false ? 'Sin internet' : 'Error de red');
-    if (hasPendingMainOrMediaSync()) {
-      cloudConnectionState = 'pending';
-      setSyncStatus('Pendiente de subir (guardado local OK)', 'pending');
-      scheduleCloudRetry();
-    } else {
-      cloudConnectionState = 'error';
-      if (!silent) {
-        setSyncStatus('No se pudo conectar a la nube', 'error');
-        showToast('❌ Error al descargar desde la nube. Revisá tus claves o conexión.');
+    if (e && e.jsonbinInfo) {
+      const uiErr = formatSyncErrorUi(e.jsonbinInfo);
+      lastSyncErrorMsg = uiErr.shortLabel;
+      lastSyncErrorKind = e.jsonbinInfo.kind;
+      lastSyncErrorDetail = uiErr.detail;
+      if (hasPendingMainOrMediaSync()) {
+        cloudConnectionState = 'pending';
+        setSyncStatus(uiErr.topbar, 'pending');
       } else {
-        setSyncStatus('Sin conexión con la nube', 'error');
+        cloudConnectionState = 'error';
+        setSyncStatus(uiErr.topbar, 'error');
+      }
+      if (!silent) showToast('❌ ' + (uiErr.detail || uiErr.topbar));
+    } else {
+      lastSyncErrorKind = 'network';
+      lastSyncErrorDetail = '';
+      lastSyncErrorMsg = e && e.name === 'AbortError'
+        ? 'Tiempo agotado'
+        : (typeof navigator !== 'undefined' && navigator.onLine === false ? 'Sin internet' : 'Error de red');
+      if (hasPendingMainOrMediaSync()) {
+        cloudConnectionState = 'pending';
+        setSyncStatus('Pendiente de subir (guardado local OK)', 'pending');
+        scheduleCloudRetry();
+      } else {
+        cloudConnectionState = 'error';
+        if (!silent) {
+          setSyncStatus('No se pudo conectar a la nube', 'error');
+          showToast('❌ Error al descargar desde la nube. Revisá tus claves o conexión.');
+        } else {
+          setSyncStatus('Sin conexión con la nube', 'error');
+        }
       }
     }
     renderCloudStatusPanel();
@@ -2401,12 +2581,24 @@ async function createCloudBin() {
 
   if (!confirm(confirmMsg)) return;
 
+  const previousKey = String(config.cloudKey || '').trim();
+  const switchedAccount = Boolean(previousKey && previousKey !== key);
   config.cloudKey = key;
+  lastSyncErrorMsg = '';
+  lastSyncErrorKind = '';
+  lastSyncErrorDetail = '';
   cloudConnectionState = 'syncing';
   renderCloudStatusPanel();
   showToast('Creando base de datos privada en la nube...');
   try {
     ensureDbMeta(db);
+    if (switchedAccount) {
+      // Si se cambió de cuenta JSONBin, reiniciar índices de shards para subir fotos al nuevo repositorio privado
+      db._media = { version: 1, shards: [], items: {} };
+      syncedMediaRevs = {};
+      saveSyncedMediaRevs();
+      cloudShardCache.clear();
+    }
     const createdRev = stampLocalRevision();
     const res = await fetchWithTimeout('https://api.jsonbin.io/v3/b', {
       method: 'POST',
@@ -2418,6 +2610,17 @@ async function createCloudBin() {
       },
       body: JSON.stringify(buildCloudSafePayload(db))
     }, CLOUD_FETCH_TIMEOUT_MS);
+    if (!res.ok) {
+      const errInfo = await readJsonBinErrorDetail(res);
+      const uiErr = formatSyncErrorUi(errInfo);
+      lastSyncErrorMsg = uiErr.shortLabel;
+      lastSyncErrorKind = errInfo.kind;
+      lastSyncErrorDetail = uiErr.detail;
+      cloudConnectionState = 'error';
+      renderCloudStatusPanel();
+      showToast('❌ ' + (uiErr.detail || `Error HTTP ${errInfo.status} al crear nube`));
+      return;
+    }
     const data = await res.json();
     if (data.metadata && data.metadata.id) {
       config.cloudBin = data.metadata.id;
@@ -2450,6 +2653,10 @@ async function saveCloudConfig(e) {
   config.cloudBin = document.getElementById('cloud-bin').value.trim();
   config.geminiKey = document.getElementById('gemini-key').value.trim();
   cachedGeminiModel = '';
+  lastSyncErrorMsg = '';
+  lastSyncErrorKind = '';
+  lastSyncErrorDetail = '';
+  cloudRetryDelayMs = 4000;
   saveConfigLocal();
 
   if (cloudAutoSaveTimer) {
@@ -2465,7 +2672,7 @@ async function saveCloudConfig(e) {
     } else {
       setPendingCloudSyncFlag(true);
       const ok = await pushToCloud(false);
-      showToast(ok ? '✅ Configuración guardada y nube sincronizada (datos y fotos)' : '⚠️ Config guardada, pero falló la conexión con la nube');
+      showToast(ok ? '✅ Configuración guardada y nube sincronizada (datos y fotos)' : '⚠️ ' + (lastSyncErrorDetail || 'Config guardada, pero falló la conexión con la nube'));
     }
   } else {
     cloudConnectionState = 'disconnected';
@@ -2507,10 +2714,10 @@ function applyMagicLinkFromUrl() {
   try {
     const encoded = hash.replace('#setup=', '');
     const decoded = JSON.parse(decodeURIComponent(atob(encoded)));
-    if (decoded.cloudKey) config.cloudKey = decoded.cloudKey;
-    if (decoded.cloudBin) config.cloudBin = decoded.cloudBin;
-    if (decoded.geminiKey) config.geminiKey = decoded.geminiKey;
-    if (decoded.pin) config.pin = decoded.pin;
+    if (decoded.cloudKey) config.cloudKey = String(decoded.cloudKey).trim();
+    if (decoded.cloudBin) config.cloudBin = String(decoded.cloudBin).trim();
+    if (decoded.geminiKey) config.geminiKey = String(decoded.geminiKey).trim();
+    if (decoded.pin) config.pin = String(decoded.pin).trim();
 
     saveConfigLocal();
     loadConfig();
