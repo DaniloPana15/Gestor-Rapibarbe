@@ -225,6 +225,15 @@
         "isBaseDebtAdjust": {
           "type": "boolean"
         },
+        "costoTotal": {
+          "type": "number"
+        },
+        "gananciaEstimada": {
+          "type": "number"
+        },
+        "porcentajeGanancia": {
+          "type": "number"
+        },
         "createdAt": {
           "type": "number"
         },
@@ -375,6 +384,15 @@
         "notas": {
           "type": "string",
           "maxLength": 2000
+        },
+        "costoTotal": {
+          "type": "number"
+        },
+        "gananciaEstimada": {
+          "type": "number"
+        },
+        "porcentajeGanancia": {
+          "type": "number"
         },
         "createdAt": {
           "type": "number"

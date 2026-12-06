@@ -95,6 +95,8 @@ let invVoiceCollapsed = false;
 let returnNewClientToSaleForm = false;
 let returnEditedClientContext = null;
 let returnProductModalContext = null;
+let allowDuplicateClientConfirm = false;
+let allowDuplicateProductConfirm = false;
 let lastEditedClientFlash = null;
 let currentCart = [];
 let editOpCart = [];
@@ -146,6 +148,182 @@ function calcInvMarginPct(costo, venta) {
   const v = Number(venta) || 0;
   if (c <= 0) return null;
   return Math.round(((v - c) / c) * 100);
+}
+function computeSalePriceFromMarginPct(costo, marginPct) {
+  const c = Number(costo) || 0;
+  const pct = Number(marginPct);
+  if (c <= 0 || !Number.isFinite(pct)) return null;
+  return Math.max(0, Math.round(c * (1 + (pct / 100))));
+}
+function isOperationProfitEligible(tipo) {
+  const norm = normalizeOpType(tipo);
+  return norm === 'VENTA CONTADO' || norm === 'VENTA A CREDITO' || norm === 'PEDIDO' || norm.startsWith('PEDIDO (');
+}
+function resolveOperationItemUnitCost(item, invList = db.inv) {
+  if (!item) return 0;
+  const code = String(item.codigo || '').trim().toUpperCase();
+  let prod = code
+    ? (invList || []).find(p => String(p.codigo || '').trim().toUpperCase() === code)
+    : null;
+  if (!prod && item.producto) {
+    const targetName = normalizeComparisonText(item.producto);
+    if (targetName) {
+      prod = (invList || []).find(p => normalizeComparisonText(p.producto) === targetName) || null;
+    }
+  }
+  if (!prod) return 0;
+  return isInvCombo(prod) ? computeComboCost(prod, invList) : Math.max(0, Number(prod.costo) || 0);
+}
+function computeOperationProfitMetrics({ tipo, items = [], monto = null, storedCostoTotal = null, storedGanancia = null, storedPorcentaje = null } = {}) {
+  if (!isOperationProfitEligible(tipo)) {
+    return {
+      applicable: false,
+      hasCost: false,
+      costoTotal: 0,
+      ventaEfectiva: 0,
+      gananciaEstimada: 0,
+      porcentajeGanancia: null,
+      costedCount: 0,
+      totalItemsCount: 0,
+      partialCost: false,
+      uncostedCount: 0,
+      fromStored: false
+    };
+  }
+
+  const list = Array.isArray(items) ? items : [];
+  let sumItems = 0;
+  let sumCost = 0;
+  let costedCount = 0;
+
+  list.forEach(it => {
+    const qty = Math.max(1, Number(it?.qty) || 1);
+    const precio = Math.max(0, Number(it?.precio) || 0);
+    sumItems += qty * precio;
+    const unitCost = resolveOperationItemUnitCost(it);
+    if (unitCost > 0) {
+      costedCount++;
+      sumCost += unitCost * qty;
+    }
+  });
+
+  const hasExplicitMonto = monto !== null && monto !== undefined && String(monto).trim() !== '' && Number.isFinite(Number(monto));
+  const ventaEfectiva = Math.round(hasExplicitMonto ? Math.max(0, Number(monto)) : Math.max(0, sumItems));
+
+  if (costedCount > 0) {
+    const costoTotal = Math.round(sumCost);
+    const gananciaEstimada = Math.round(ventaEfectiva - costoTotal);
+    const porcentajeGanancia = costoTotal > 0 ? Math.round((gananciaEstimada / costoTotal) * 100) : null;
+    return {
+      applicable: true,
+      hasCost: true,
+      costoTotal,
+      ventaEfectiva,
+      gananciaEstimada,
+      porcentajeGanancia,
+      costedCount,
+      totalItemsCount: list.length,
+      partialCost: costedCount < list.length,
+      uncostedCount: Math.max(0, list.length - costedCount),
+      fromStored: false
+    };
+  }
+
+  const storedCostNum = Number(storedCostoTotal);
+  const storedGanNum = Number(storedGanancia);
+  if (Number.isFinite(storedCostNum) && storedCostNum > 0 && Number.isFinite(storedGanNum)) {
+    const costoTotal = Math.round(storedCostNum);
+    const gananciaEstimada = Math.round(storedGanNum);
+    const pctNum = Number(storedPorcentaje);
+    const porcentajeGanancia = Number.isFinite(pctNum)
+      ? Math.round(pctNum)
+      : (costoTotal > 0 ? Math.round((gananciaEstimada / costoTotal) * 100) : null);
+    return {
+      applicable: true,
+      hasCost: true,
+      costoTotal,
+      ventaEfectiva,
+      gananciaEstimada,
+      porcentajeGanancia,
+      costedCount: Math.max(1, list.length),
+      totalItemsCount: Math.max(1, list.length),
+      partialCost: false,
+      uncostedCount: 0,
+      fromStored: true
+    };
+  }
+
+  return {
+    applicable: true,
+    hasCost: false,
+    costoTotal: 0,
+    ventaEfectiva,
+    gananciaEstimada: 0,
+    porcentajeGanancia: null,
+    costedCount: 0,
+    totalItemsCount: list.length,
+    partialCost: false,
+    uncostedCount: list.length,
+    fromStored: false
+  };
+}
+function attachProfitFieldsToRecord(record, items, monto, tipo) {
+  if (!record || typeof record !== 'object') return record;
+  const metrics = computeOperationProfitMetrics({ tipo, items, monto });
+  if (metrics.applicable && metrics.hasCost) {
+    record.costoTotal = metrics.costoTotal;
+    record.gananciaEstimada = metrics.gananciaEstimada;
+    if (metrics.porcentajeGanancia !== null && Number.isFinite(metrics.porcentajeGanancia)) {
+      record.porcentajeGanancia = metrics.porcentajeGanancia;
+    } else {
+      delete record.porcentajeGanancia;
+    }
+  } else {
+    delete record.costoTotal;
+    delete record.gananciaEstimada;
+    delete record.porcentajeGanancia;
+  }
+  return record;
+}
+function renderOperationProfitSummaryHtml(metrics, extraClass = '') {
+  if (!metrics || !metrics.applicable) return '';
+  if (!metrics.hasCost) {
+    if (!metrics.totalItemsCount) return '';
+    return `<div class="op-profit-summary ${extraClass}"><span class="op-profit-chip is-neutral">Ganancia: sin costos cargados en stock</span></div>`;
+  }
+  const gan = metrics.gananciaEstimada;
+  const pctStr = metrics.porcentajeGanancia !== null
+    ? ` (${metrics.porcentajeGanancia > 0 ? '+' : ''}${metrics.porcentajeGanancia}%)`
+    : '';
+  const ganTxt = gan > 0 ? `+${fmtMoney(gan)}` : fmtInvProfit(gan);
+  const chipCls = gan > 0 ? '' : (gan < 0 ? 'is-negative' : 'is-neutral');
+  const partialTxt = metrics.partialCost ? ` · ${metrics.uncostedCount} sin costo` : '';
+  return `
+    <div class="op-profit-summary ${extraClass}">
+      <span class="op-profit-chip ${chipCls}">Ganancia: ${ganTxt}${pctStr}</span>
+      <span class="op-profit-meta">Costo: <strong>${fmtMoney(metrics.costoTotal)}</strong> · Venta: <strong>${fmtMoney(metrics.ventaEfectiva)}</strong>${partialTxt}</span>
+    </div>
+  `;
+}
+function renderHistoryProfitBadgeHtml(opRecord) {
+  if (!opRecord) return '';
+  const metrics = computeOperationProfitMetrics({
+    tipo: opRecord.tipo,
+    items: opRecord.items || [],
+    monto: opRecord.monto ?? opRecord.totalEstimado,
+    storedCostoTotal: opRecord.costoTotal,
+    storedGanancia: opRecord.gananciaEstimada,
+    storedPorcentaje: opRecord.porcentajeGanancia
+  });
+  if (!metrics.applicable || !metrics.hasCost) return '';
+  const gan = metrics.gananciaEstimada;
+  const pctStr = metrics.porcentajeGanancia !== null
+    ? ` (${metrics.porcentajeGanancia > 0 ? '+' : ''}${metrics.porcentajeGanancia}%)`
+    : '';
+  const ganTxt = gan > 0 ? `+${fmtMoney(gan)}` : fmtInvProfit(gan);
+  const cls = gan > 0 ? 'is-positive' : (gan < 0 ? 'is-negative' : 'is-neutral');
+  const partialTag = metrics.partialCost ? ' <span class="history-profit-partial">(parcial)</span>' : '';
+  return `<div class="history-profit-line ${cls}" title="Costo: ${fmtMoney(metrics.costoTotal)} · Venta: ${fmtMoney(metrics.ventaEfectiva)}">${ganTxt}${pctStr}${partialTag}</div>`;
 }
 const fmtSignedMoney = (n) => fmtMoney(n);
 const todayISO = () => new Date().toISOString().split('T')[0];
@@ -253,6 +431,31 @@ function isAnonymousClientName(raw) {
     'VENTAS VARIAS',
     'NO ESPECIFICA'
   ].includes(clean);
+}
+
+function normalizeComparisonText(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[.,:;!?/\\\-_()[\]{}"'´`]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizePhoneDigits(str) {
+  return String(str || '').replace(/\D+/g, '');
+}
+
+function phonesEquivalent(a, b) {
+  const dA = normalizePhoneDigits(a);
+  const dB = normalizePhoneDigits(b);
+  if (dA.length < 6 || dB.length < 6) return false;
+  if (dA === dB) return true;
+  if (dA.length >= 8 && dB.length >= 8) {
+    return dA.slice(-8) === dB.slice(-8);
+  }
+  return false;
 }
 
 /* Normaliza tipos antiguos ("VENTA FIADA") al nuevo estándar ("VENTA A CREDITO") */
@@ -3060,6 +3263,10 @@ function getUnifiedOperationsList() {
       detalle: desc + senaTag + (o.notas ? ` (${o.notas})` : ''),
       medio: 'ENCARGO',
       monto: totalNum,
+      items: Array.isArray(o.items) ? o.items : [],
+      costoTotal: o.costoTotal,
+      gananciaEstimada: o.gananciaEstimada,
+      porcentajeGanancia: o.porcentajeGanancia,
       isOrder: true,
       orderEstado: est,
       sortIndex: 100000 + (ordersLen - idx)
@@ -3176,6 +3383,7 @@ function openEditOperationModal(id, isOrder) {
 
   toggleEditOpOrderStatus();
   renderEditOpCart(false);
+  updateEditOpProfitPreview();
   updateEditOpClientEditBtn();
   updateOpProductEditBtn('edit-op-prod-search', 'edit-op-edit-prod-btn');
   document.getElementById('edit-op-modal').style.display = 'flex';
@@ -3199,6 +3407,32 @@ function updateEditOpClientEditBtn() {
   }
 }
 
+function updateEditOpProfitPreview() {
+  const box = document.getElementById('edit-op-profit-preview');
+  if (!box) return;
+  const tipo = normalizeOpType(document.getElementById('edit-op-tipo')?.value || '');
+  const rawMonto = document.getElementById('edit-op-monto')?.value;
+  if (!editOpCart.length || !isOperationProfitEligible(tipo)) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  const metrics = computeOperationProfitMetrics({
+    tipo,
+    items: editOpCart,
+    monto: rawMonto !== undefined && rawMonto !== '' ? Number(rawMonto) : null
+  });
+  const html = renderOperationProfitSummaryHtml(metrics);
+  if (!html) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.className = 'field-hint-box';
+  box.style.display = 'block';
+  box.innerHTML = html;
+}
+
 function toggleEditOpOrderStatus() {
   const tipo = normalizeOpType(document.getElementById('edit-op-tipo').value);
   const statusGroup = document.getElementById('edit-op-order-status-group');
@@ -3219,6 +3453,7 @@ function toggleEditOpOrderStatus() {
       cliLabel.textContent = 'Cliente (Barbería | Barbero) *';
     }
   }
+  updateEditOpProfitPreview();
 }
 
 function addEditOpCartItem(forcedCode = null) {
@@ -3267,6 +3502,7 @@ function syncEditOpCartTotalsToModal(recalculateFields = true) {
     if (montoEl) montoEl.value = total;
     if (detEl) detEl.value = details.join(', ');
   }
+  updateEditOpProfitPreview();
 }
 
 function changeEditOpCartQty(idx, delta) {
@@ -3306,6 +3542,7 @@ function renderEditOpCart(recalculateFields = true) {
   if (!list) return;
   if (!editOpCart.length) {
     list.innerHTML = '<div class="muted" style="font-size:11.5px; margin-top:4px;">Sin productos vinculados (monto manual).</div>';
+    updateEditOpProfitPreview();
     return;
   }
 
@@ -3459,13 +3696,13 @@ async function saveEditedOperation(e) {
           applyInventoryStockDelta(it.codigo, -Number(it.qty));
         });
       }
-      db.orders.unshift({
+      db.orders.unshift(attachProfitFieldsToRecord({
         id: 'ORD-' + editTs,
         fecha: newFecha,
         createdAt: preservedCreatedAt,
         updatedAt: editTs,
         cliente: compositeCli,
-        zona: matchedCli ? (matchedCli.zona || '') : '',
+        zona: matchedCli ? normalizeZoneName(matchedCli.zona || '') : '',
         ruta: matchedCli ? (matchedCli.ruta || 'A DEFINIR') : 'A DEFINIR',
         marca: resolvedMarca,
         items: [...editOpCart],
@@ -3475,7 +3712,7 @@ async function saveEditedOperation(e) {
         estado: newOrderEstado,
         stockDeducted: willDeduct,
         notas: newObs
-      });
+      }, editOpCart, newMonto, 'PEDIDO'));
     } else {
       const ord = db.orders.find(o => o.id === id);
       if (ord) {
@@ -3494,7 +3731,7 @@ async function saveEditedOperation(e) {
         ord.fecha = newFecha;
         ord.updatedAt = editTs;
         ord.cliente = compositeCli;
-        if (matchedCli && matchedCli.zona) ord.zona = matchedCli.zona;
+        if (matchedCli && matchedCli.zona) ord.zona = normalizeZoneName(matchedCli.zona);
         ord.ruta = matchedCli ? (matchedCli.ruta || 'A DEFINIR') : (ord.ruta || 'A DEFINIR');
         ord.marca = resolvedMarca;
         ord.items = [...editOpCart];
@@ -3503,6 +3740,7 @@ async function saveEditedOperation(e) {
         ord.estado = newOrderEstado;
         ord.stockDeducted = shouldDeduct;
         ord.notas = newObs;
+        attachProfitFieldsToRecord(ord, ord.items, newMonto, 'PEDIDO');
       }
     }
   } else {
@@ -3526,7 +3764,8 @@ async function saveEditedOperation(e) {
 
     if (wasOrder) {
       db.orders = db.orders.filter(o => o.id !== id);
-      db.movs.push({
+      const nextItems = deductStock ? [...editOpCart] : [];
+      db.movs.push(attachProfitFieldsToRecord({
         id: 'MOV-' + editTs,
         fecha: newFecha,
         createdAt: preservedCreatedAt,
@@ -3538,9 +3777,9 @@ async function saveEditedOperation(e) {
         detalle: finalDetalle,
         medio: newMedio === 'ENCARGO' ? 'EFECTIVO' : newMedio,
         monto: newMonto,
-        items: deductStock ? [...editOpCart] : [],
+        items: nextItems,
         obs: newObs
-      });
+      }, nextItems, newMonto, newTipo));
     } else {
       const mov = db.movs.find(m => m.id === id);
       if (mov) {
@@ -3556,6 +3795,7 @@ async function saveEditedOperation(e) {
         mov.monto = newMonto;
         mov.items = deductStock ? [...editOpCart] : [];
         mov.obs = newObs;
+        attachProfitFieldsToRecord(mov, mov.items, newMonto, newTipo);
       }
     }
   }
@@ -3583,6 +3823,8 @@ function resetEditOpModalForm() {
   if (document.getElementById('edit-op-medio')) document.getElementById('edit-op-medio').value = 'EFECTIVO';
   if (document.getElementById('edit-op-detalle')) document.getElementById('edit-op-detalle').value = '';
   if (document.getElementById('edit-op-obs')) document.getElementById('edit-op-obs').value = '';
+  const profitEl = document.getElementById('edit-op-profit-preview');
+  if (profitEl) { profitEl.style.display = 'none'; profitEl.innerHTML = ''; }
   hideSuggestionBox('edit-op-client-suggestions');
   hideSuggestionBox('edit-op-prod-suggestions');
   renderEditOpCart(false);
@@ -5217,6 +5459,11 @@ function payInvoiceInOperations(invoiceId) {
   showToast(`🧾 Listo para abonar factura ${inv.numero || ''}`);
 }
 
+function onMovMontoManualInput() {
+  updateMovClientBalanceNotice();
+  renderMovStockImpactPreview();
+}
+
 function renderMovStockImpactPreview() {
   const box = document.getElementById('mov-stock-impact-preview');
   if (!box) return;
@@ -5244,11 +5491,20 @@ function renderMovStockImpactPreview() {
     return `<div class="mov-impact-item-row">${imgHtml}<span><strong>${escapeAttr(prod.producto)}</strong>: stock actual <strong>${currentStock} u.</strong> → tras operación: <strong class="${cls}">${nextStock} u.</strong></span></div>`;
   }).join('');
 
+  const rawMonto = document.getElementById('mov-monto')?.value;
+  const profitMetrics = computeOperationProfitMetrics({
+    tipo,
+    items: currentCart,
+    monto: rawMonto !== undefined && rawMonto !== '' ? Number(rawMonto) : null
+  });
+  const profitHtml = renderOperationProfitSummaryHtml(profitMetrics);
+
   box.className = 'field-hint-box';
   box.style.display = 'block';
   box.innerHTML = `
     <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.04em; color:#93c5fd; font-weight:700; margin-bottom:4px;">Impacto inmediato en Stock</div>
     ${rowsHtml}
+    ${profitHtml}
   `;
 }
 
@@ -5710,16 +5966,136 @@ function matchInventoryItemsFromLine(descLine) {
   return Array.from(foundMap.values());
 }
 
-function normalizeZoneName(raw) {
-  const z = stripAccents((raw || '').trim()).toUpperCase();
+function getRawNormalizedZoneValue(raw) {
+  const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+  const z = stripAccents(cleaned).toUpperCase();
   if (!z) return '';
   if (z.includes('CELINA')) return 'VILLA CELINA';
-  if (z.includes('LINIERS')) return 'LINIERS';
+  if (z === 'LINIER' || z.includes('LINIERS')) return 'LINIERS';
   if (z.includes('VIRREYES')) return 'VIRREYES';
   if (z.includes('FLORES') && z.includes('POMPEYA')) return 'FLORES / POMPEYA';
   if (z.includes('POMPEYA')) return 'POMPEYA';
   if (z.includes('FLORES')) return 'FLORES';
-  return (raw || '').trim().toUpperCase();
+  return cleaned.toUpperCase();
+}
+
+function getAllKnownZones() {
+  const map = new Map();
+  const addZone = (raw) => {
+    const val = getRawNormalizedZoneValue(raw);
+    if (!val || val === 'SIN ZONA' || val === 'MOSTRADOR / SIN ZONA' || val === 'PROVEEDOR') return;
+    const key = normalizeComparisonText(val);
+    if (key && !map.has(key)) map.set(key, val);
+  };
+  (db.clients || []).forEach(c => addZone(c.zona));
+  (db.movs || []).forEach(m => addZone(m.zona));
+  (db.orders || []).forEach(o => addZone(o.zona));
+  return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'es'));
+}
+
+function normalizeZoneName(raw) {
+  const base = getRawNormalizedZoneValue(raw);
+  if (!base) return '';
+  const key = normalizeComparisonText(base);
+  const existing = getAllKnownZones().find(z => normalizeComparisonText(z) === key);
+  return existing || base;
+}
+
+function renderZoneDropdown(queryOverride = null) {
+  const box = document.getElementById('cli-zona-dropdown');
+  const inp = document.getElementById('cli-zona');
+  if (!box || !inp) return;
+
+  const rawQuery = (queryOverride !== null ? queryOverride : inp.value || '').trim();
+  const normQuery = normalizeComparisonText(rawQuery);
+  const known = getAllKnownZones();
+  const filtered = normQuery
+    ? known.filter(z => normalizeComparisonText(z).includes(normQuery))
+    : known;
+  const exactExisting = normQuery
+    ? known.find(z => normalizeComparisonText(z) === normQuery)
+    : null;
+
+  const itemsHtml = filtered.map(z => {
+    const safeArg = z.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const isExact = exactExisting && exactExisting === z;
+    return `<button type="button" class="cli-suggest-chip" data-zone-value="${escapeAttr(z)}" onclick="selectZoneOption('${safeArg}')">📍 ${escapeAttr(z)}${isExact ? ' <span class="cli-suggest-chip-meta">· existente</span>' : ''}</button>`;
+  });
+
+  if (rawQuery && !exactExisting) {
+    const cleanNew = getRawNormalizedZoneValue(rawQuery);
+    const safeNew = cleanNew.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    itemsHtml.push(`<button type="button" class="cli-suggest-chip zone-create-option" data-zone-value="${escapeAttr(cleanNew)}" onclick="createZoneOption('${safeNew}')">+ Crear zona "${escapeAttr(cleanNew)}"</button>`);
+  }
+
+  if (!itemsHtml.length) {
+    box.innerHTML = '<div class="muted" style="padding:8px 10px; font-size:11.5px;">Escribí el nombre de la nueva zona para crearla.</div>';
+  } else {
+    box.innerHTML = itemsHtml.join('');
+  }
+  box.style.display = 'flex';
+}
+
+function openZoneDropdown() {
+  renderZoneDropdown();
+}
+
+function closeZoneDropdown() {
+  hideSuggestionBox('cli-zona-dropdown');
+}
+
+function toggleZoneDropdown(ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  const box = document.getElementById('cli-zona-dropdown');
+  if (!box) return;
+  if (box.style.display === 'flex') {
+    closeZoneDropdown();
+  } else {
+    renderZoneDropdown('');
+    document.getElementById('cli-zona')?.focus();
+  }
+}
+
+function onClientZoneInput() {
+  renderZoneDropdown();
+}
+
+function selectZoneOption(zoneName) {
+  const inp = document.getElementById('cli-zona');
+  if (inp) inp.value = normalizeZoneName(zoneName);
+  closeZoneDropdown();
+}
+
+function createZoneOption(zoneName) {
+  const inp = document.getElementById('cli-zona');
+  if (inp) inp.value = getRawNormalizedZoneValue(zoneName);
+  closeZoneDropdown();
+}
+
+function handleZoneInputKeydown(ev) {
+  const box = document.getElementById('cli-zona-dropdown');
+  if (!box || box.style.display === 'none') {
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      openZoneDropdown();
+    }
+    return;
+  }
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    closeZoneDropdown();
+    return;
+  }
+  if (ev.key === 'Enter') {
+    const firstBtn = box.querySelector('button.cli-suggest-chip');
+    if (firstBtn) {
+      ev.preventDefault();
+      firstBtn.click();
+    }
+  }
 }
 
 function resolveOperationZona(op) {
@@ -6358,6 +6734,41 @@ function getQuickSingleBalanceHtml(draft) {
   return `<div class="quick-preview-balance">${parts.join(' · ')}${blockHtml}</div>`;
 }
 
+function getQuickSingleProfitHtml(draft) {
+  if (!draft) return '';
+  const items = Array.isArray(draft.resolvedItems) ? draft.resolvedItems : [];
+  if (!items.length || !isOperationProfitEligible(draft.tipo)) return '';
+  const metrics = computeOperationProfitMetrics({
+    tipo: draft.tipo,
+    items,
+    monto: draft.montoManual
+  });
+  return renderOperationProfitSummaryHtml(metrics, 'quick-profit-strip');
+}
+
+function getQuickClientMatchHintHtml(draft) {
+  if (!draft) return '';
+  const rawCli = (draft.cliente || '').trim();
+  if (!rawCli || isAnonymousClientName(rawCli)) return '';
+  const exact = findClientByComposite(rawCli);
+  if (exact) return '';
+  const parts = rawCli.includes('|') ? rawCli.split('|') : [rawCli, ''];
+  const matches = findDuplicateClientMatches({
+    barberia: (parts[0] || '').trim(),
+    barbero: (parts[1] || '').trim()
+  });
+  if (!matches.length) return '';
+  const first = matches[0].client;
+  const label = first.barbero ? `${first.barberia} | ${first.barbero}` : first.barberia;
+  const safeArg = label.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  return `
+    <div class="quick-dup-hint">
+      🔎 Coincidencia existente detectada: <strong>${escapeAttr(label)}</strong>${first.zona ? ` (${escapeAttr(first.zona)})` : ''}.
+      <button type="button" class="btn-sm btn-ghost" style="margin-left:6px; padding:2px 8px; min-height:26px;" onclick="selectQuickPreviewClient('${safeArg}')">Usar existente</button>
+    </div>
+  `;
+}
+
 function syncQuickPreviewDate(val) {
   const iso = normalizeOperationDateISO(val);
   const movFechaEl = document.getElementById('mov-fecha');
@@ -6490,6 +6901,8 @@ function showQuickSinglePreview(op) {
     </div>
 
     <div id="quick-preview-balance-wrap">${getQuickSingleBalanceHtml(quickSingleDraft)}</div>
+    <div id="quick-preview-profit-wrap">${getQuickSingleProfitHtml(quickSingleDraft)}</div>
+    <div id="quick-preview-dup-hint-wrap">${getQuickClientMatchHintHtml(quickSingleDraft)}</div>
 
     <div class="quick-preview-actions">
       <button type="button" id="btn-confirm-quick-preview" class="btn-primary" style="padding:9px 14px; font-size:12.5px; flex:1;" onclick="confirmQuickSinglePreview()">✅ Confirmar y Guardar</button>
@@ -6612,6 +7025,12 @@ function updateQuickSingleCardUI() {
 
   const balWrap = document.getElementById('quick-preview-balance-wrap');
   if (balWrap) balWrap.innerHTML = getQuickSingleBalanceHtml(quickSingleDraft);
+
+  const profitWrap = document.getElementById('quick-preview-profit-wrap');
+  if (profitWrap) profitWrap.innerHTML = getQuickSingleProfitHtml(quickSingleDraft);
+
+  const dupHintWrap = document.getElementById('quick-preview-dup-hint-wrap');
+  if (dupHintWrap) dupHintWrap.innerHTML = getQuickClientMatchHintHtml(quickSingleDraft);
 }
 
 function transferQuickSingleToForm() {
@@ -6716,7 +7135,7 @@ async function confirmQuickSinglePreview() {
     const opTs = Date.now();
     if (tipo === 'PEDIDO') {
       const matched = findClientByComposite(barbero ? `${barberia} | ${barbero}` : rawCli);
-      db.orders.unshift({
+      db.orders.unshift(attachProfitFieldsToRecord({
         id: 'ORD-' + opTs,
         fecha,
         createdAt: opTs,
@@ -6730,7 +7149,7 @@ async function confirmQuickSinglePreview() {
         estado: 'PENDIENTE',
         stockDeducted: false,
         notas: detalleInput
-      });
+      }, resolvedItems, monto, 'PEDIDO'));
 
       dismissQuickSinglePreview();
       resetMovementForm();
@@ -6784,7 +7203,7 @@ async function confirmQuickSinglePreview() {
         });
       }
 
-      db.movs.push({
+      db.movs.push(attachProfitFieldsToRecord({
         id: 'MOV-' + opTs,
         fecha,
         createdAt: opTs,
@@ -6797,7 +7216,7 @@ async function confirmQuickSinglePreview() {
         monto,
         items: [...resolvedItems],
         obs: ''
-      });
+      }, resolvedItems, monto, tipo));
 
       if (tipo === 'VENTA CONTADO') {
         if (abonoParcial > 0 && !isAnonContado) {
@@ -6963,6 +7382,17 @@ function getBatchBalanceStripHtml(op) {
   return parts.join(' · ');
 }
 
+function getBatchProfitStripHtml(op) {
+  if (!op || !Array.isArray(op.resolvedItems) || !op.resolvedItems.length) return '';
+  if (!isOperationProfitEligible(op.tipo)) return '';
+  const metrics = computeOperationProfitMetrics({
+    tipo: op.tipo,
+    items: op.resolvedItems,
+    monto: op.totalCalculado
+  });
+  return renderOperationProfitSummaryHtml(metrics, 'batch-profit-strip');
+}
+
 function updateBatchCardUI(uid) {
   const op = pendingBatchOps.find(x => x._uid === uid);
   if (!op) return;
@@ -7025,6 +7455,13 @@ function updateBatchCardUI(uid) {
     const html = getBatchBalanceStripHtml(op);
     balEl.innerHTML = html;
     balEl.style.display = html ? 'block' : 'none';
+  }
+
+  const profitEl = document.getElementById(`batch-card-${uid}-profit`);
+  if (profitEl) {
+    const html = getBatchProfitStripHtml(op);
+    profitEl.innerHTML = html;
+    profitEl.style.display = html ? 'block' : 'none';
   }
 }
 
@@ -7183,6 +7620,7 @@ function renderBatchReview(ops) {
               </div>
               <input type="text" value="${escapeAttr(itemsDesc)}" oninput="updateBatchItemField('${uid}', 'notas', this.value)" style="padding:5px 8px; font-size:11.5px;" />
               <div id="batch-card-${uid}-balance" class="batch-balance-strip" style="${balHtml ? 'display:block;' : 'display:none;'}">${balHtml}</div>
+              ${(() => { const pHtml = getBatchProfitStripHtml(op); return `<div id="batch-card-${uid}-profit" style="${pHtml ? 'display:block;' : 'display:none;'}">${pHtml}</div>`; })()}
             </div>
           `;
         }).join('')}
@@ -7223,28 +7661,38 @@ function closeBatchReview() {
 function ensureClientExists(barberiaStr, barberoStr, zonaStr = '') {
   const b1 = (barberiaStr || '').trim().toUpperCase();
   const b2 = (barberoStr || '').trim().toUpperCase();
-  if (!b1 || isAnonymousClientName(b1) || (b2 && isAnonymousClientName(`${b1} | ${b2}`))) return;
+  if (!b1 || isAnonymousClientName(b1) || (b2 && isAnonymousClientName(`${b1} | ${b2}`))) return null;
 
-  const exists = db.clients.some(c =>
-    ((c.barberia || '').toUpperCase() === b1 && (c.barbero || '').toUpperCase() === (b2 || b1)) ||
-    (!b2 && ((c.barbero || '').toUpperCase() === b1 || (c.barberia || '').toUpperCase() === b1))
-  );
+  const normB1 = normalizeComparisonText(b1);
+  const normB2 = normalizeComparisonText(b2);
+  const existing = (db.clients || []).find(c => {
+    const cB1 = normalizeComparisonText(c.barberia || '');
+    const cB2 = normalizeComparisonText(c.barbero || '');
+    if (normB2) {
+      return (cB1 === normB1 && cB2 === normB2) || (cB1 === normB2 && cB2 === normB1);
+    }
+    return cB1 === normB1 || cB2 === normB1;
+  });
 
-  if (!exists) {
-    const inferredZone = normalizeZoneName(zonaStr || (b1.includes('CELINA') ? 'VILLA CELINA' : ''));
-    db.clients.unshift({
-      id: 'CLI-' + (Date.now() + Math.floor(Math.random() * 9999)),
-      barberia: b1,
-      barbero: b2 || b1,
-      zona: inferredZone,
-      ruta: (b1.includes('CELINA') || inferredZone.includes('CELINA')) ? 'LUNES / VIERNES' : 'A DEFINIR',
-      telefono: '',
-      categoria: 'COBRE',
-      direccion: '',
-      deudaBase: 0,
-      notas: 'Creado automáticamente desde carga rápida'
-    });
-  }
+  if (existing) return existing;
+
+  const inferredZone = normalizeZoneName(zonaStr || (normB1.includes('CELINA') ? 'VILLA CELINA' : ''));
+  const created = {
+    id: 'CLI-' + (Date.now() + Math.floor(Math.random() * 9999)),
+    barberia: b1,
+    barbero: b2 || b1,
+    zona: inferredZone,
+    ruta: (normB1.includes('CELINA') || inferredZone.includes('CELINA')) ? 'LUNES / VIERNES' : 'A DEFINIR',
+    telefono: '',
+    categoria: 'COBRE',
+    direccion: '',
+    deudaBase: 0,
+    notas: 'Creado automáticamente desde carga rápida',
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+  db.clients.unshift(created);
+  return created;
 }
 
 async function saveAllBatchOperations() {
@@ -7344,7 +7792,7 @@ async function saveAllBatchOperations() {
     } else if (normOpTipo === 'PEDIDO') {
       const matched = findClientByComposite(barbero ? `${barberia} | ${barbero}` : rawCli);
       const batchOrderDetail = op.resolvedItems.length ? '' : (op.notas || 'Pedido por lote');
-      db.orders.unshift({
+      db.orders.unshift(attachProfitFieldsToRecord({
         id: 'ORD-' + opTs,
         fecha: opFecha,
         createdAt: opTs,
@@ -7359,7 +7807,7 @@ async function saveAllBatchOperations() {
         estado: 'PENDIENTE',
         stockDeducted: false,
         notas: op.notas || ''
-      });
+      }, op.resolvedItems, op.totalCalculado, 'PEDIDO'));
     } else {
       if (op.resolvedItems.length && normOpTipo !== 'ABONO / PAGO') {
         op.resolvedItems.forEach(item => {
@@ -7399,7 +7847,7 @@ async function saveAllBatchOperations() {
           });
         }
       } else {
-        db.movs.push({
+        db.movs.push(attachProfitFieldsToRecord({
           id: 'MOV-' + opTs,
           fecha: opFecha,
           createdAt: opTs,
@@ -7412,7 +7860,7 @@ async function saveAllBatchOperations() {
           monto: op.totalCalculado,
           items: op.resolvedItems,
           obs: op.notas || ''
-        });
+        }, op.resolvedItems, op.totalCalculado, normOpTipo));
 
         const abonoParcialVal = Math.max(0, Number(op.abonoParcial) || 0);
         if ((normOpTipo === 'VENTA A CREDITO' || normOpTipo === 'VENTA CONTADO') && abonoParcialVal > 0 && !isAnonymousClientName(finalBarberia)) {
@@ -7520,7 +7968,8 @@ async function saveDetectedOrder() {
   const matched = findClientByComposite(rawCli);
 
   const ordTs = Date.now();
-  db.orders.unshift({
+  const detOrderTotal = Number(document.getElementById('mov-monto').value) || 0;
+  db.orders.unshift(attachProfitFieldsToRecord({
     id: 'ORD-' + ordTs,
     fecha: document.getElementById('mov-fecha').value || todayISO(),
     createdAt: ordTs,
@@ -7529,12 +7978,12 @@ async function saveDetectedOrder() {
     ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
     items: [...currentCart],
     detalleManual: currentCart.length ? '' : (document.getElementById('mov-detalle').value.trim() || document.getElementById('voice-input').value.trim()),
-    totalEstimado: Number(document.getElementById('mov-monto').value) || 0,
+    totalEstimado: detOrderTotal,
     sena: Number(lastDetectedOrder.sena) || 0,
     estado: 'PENDIENTE',
     stockDeducted: false,
     notas: document.getElementById('mov-obs').value.trim()
-  });
+  }, currentCart, detOrderTotal, 'PEDIDO'));
 
   resetMovementForm();
   await persistData();
@@ -7773,7 +8222,7 @@ async function saveMovement(e) {
         detalleManual: detalleInput,
         notas: obsInput
       });
-      db.orders.unshift({
+      db.orders.unshift(attachProfitFieldsToRecord({
         id: 'ORD-' + movTs,
         fecha,
         createdAt: movTs,
@@ -7788,7 +8237,7 @@ async function saveMovement(e) {
         estado: 'PENDIENTE',
         stockDeducted: false,
         notas: obsInput
-      });
+      }, currentCart, monto, 'PEDIDO'));
 
       resetMovementForm();
       showMovLastFeedback(`📦 Pedido guardado (${getOrderBrandMeta(resolvedMarca).label}).`);
@@ -7845,7 +8294,7 @@ async function saveMovement(e) {
         });
       }
 
-      db.movs.push({
+      db.movs.push(attachProfitFieldsToRecord({
         id: 'MOV-' + movTs,
         fecha,
         createdAt: movTs,
@@ -7858,7 +8307,7 @@ async function saveMovement(e) {
         monto,
         items: [...currentCart],
         obs: obsInput
-      });
+      }, currentCart, monto, tipo));
 
       if (tipo === 'VENTA CONTADO') {
         if (abonoParcial > 0 && !isAnonContado) {
@@ -8293,6 +8742,8 @@ function renderMovements() {
         }).filter(Boolean).join('')
       : '';
 
+    const profitHtml = renderHistoryProfitBadgeHtml(m);
+
     return `
       <tr>
         <td class="op-date-cell">${formatOpDateTimeHtml(m.fecha, m.createdAt, m.updatedAt)}</td>
@@ -8302,7 +8753,10 @@ function renderMovements() {
           ${itemThumbsHtml ? `<div class="mov-history-items-thumbs">${itemThumbsHtml}</div>` : ''}
         </td>
         <td><span class="kpi-badge ${badgeClass}">${badgeText}</span></td>
-        <td class="text-right font-bold">${fmtMoney(m.monto)}</td>
+        <td class="text-right font-bold">
+          <div>${fmtMoney(m.monto)}</div>
+          ${profitHtml}
+        </td>
         <td class="text-right" style="white-space:nowrap;">
           <div class="action-icon-group">
             <button type="button" class="btn-sm btn-edit-op" onclick="openEditOperationModal('${m.id}', ${m.isOrder})" title="Editar operación">✏️ Editar</button>
@@ -8751,7 +9205,7 @@ async function saveQuickOrder(e) {
   const resolvedMarca = normalizeOrderBrand(rawMarca, { items: matchedItems, detalleManual: detail, notas: nota });
 
   const qOrdTs = Date.now();
-  db.orders.unshift({
+  db.orders.unshift(attachProfitFieldsToRecord({
     id: 'ORD-' + qOrdTs,
     fecha: todayISO(),
     createdAt: qOrdTs,
@@ -8766,7 +9220,7 @@ async function saveQuickOrder(e) {
     estado: 'PENDIENTE',
     stockDeducted: false,
     notas: nota
-  });
+  }, matchedItems, total, 'PEDIDO'));
 
   resetQuickOrderForm();
   await persistData();
@@ -8837,7 +9291,7 @@ function populateClientFilterSelects() {
   let hasEmptyZona = false;
 
   (db.clients || []).forEach(c => {
-    const z = (c.zona || '').trim().toUpperCase();
+    const z = normalizeZoneName(c.zona || '');
     if (z) zonesSet.add(z);
     else hasEmptyZona = true;
 
@@ -8845,8 +9299,8 @@ function populateClientFilterSelects() {
     if (b) barberosSet.add(b);
   });
 
-  const sortedZones = Array.from(zonesSet).sort((a, b) => a.localeCompare(b));
-  const sortedBarberos = Array.from(barberosSet).sort((a, b) => a.localeCompare(b));
+  const sortedZones = Array.from(zonesSet).sort((a, b) => a.localeCompare(b, 'es'));
+  const sortedBarberos = Array.from(barberosSet).sort((a, b) => a.localeCompare(b, 'es'));
 
   zonaSel.innerHTML = `<option value="TODAS">Zona: Todas</option>` +
     sortedZones.map(z => `<option value="${escapeAttr(z)}">${escapeAttr(z)}</option>`).join('') +
@@ -8905,7 +9359,7 @@ function renderClients() {
     if (estadoFilter === 'CON_DEUDA' && c.saldoActual <= 0) return false;
     if (estadoFilter === 'SIN_DEUDA' && c.saldoActual > 0) return false;
 
-    const cliZona = (c.zona || '').trim().toUpperCase();
+    const cliZona = normalizeZoneName(c.zona || '');
     if (zonaFilter === '__SIN_ZONA__' && cliZona !== '') return false;
     if (zonaFilter !== 'TODAS' && zonaFilter !== '__SIN_ZONA__' && cliZona !== zonaFilter) return false;
 
@@ -9184,6 +9638,112 @@ function updateClientModalDebtPreview() {
   hintEl.style.display = 'block';
 }
 
+function findDuplicateClientMatches({ barberia = '', barbero = '', telefono = '', excludeId = '' } = {}) {
+  const normB1 = normalizeComparisonText(barberia);
+  const normB2 = normalizeComparisonText(barbero);
+  const normTel = normalizePhoneDigits(telefono);
+  const results = [];
+
+  (db.clients || []).forEach(c => {
+    if (!c || (excludeId && c.id === excludeId)) return;
+    const cB1 = normalizeComparisonText(c.barberia || '');
+    const cB2 = normalizeComparisonText(c.barbero || '');
+    const reasons = [];
+
+    const exactPair = normB1 && normB2 && cB1 === normB1 && cB2 === normB2;
+    const swappedPair = normB1 && normB2 && cB1 === normB2 && cB2 === normB1;
+    if (exactPair || swappedPair) {
+      reasons.push('Mismo local y barbero');
+    } else {
+      if (normB1.length >= 2 && (cB1 === normB1 || cB2 === normB1)) {
+        reasons.push('Coincide barbería/nombre');
+      }
+      if (normB2.length >= 2 && (cB2 === normB2 || cB1 === normB2)) {
+        reasons.push('Coincide barbero');
+      }
+    }
+
+    if (normTel.length >= 6 && phonesEquivalent(normTel, c.telefono || '')) {
+      reasons.push('Mismo WhatsApp');
+    }
+
+    if (reasons.length) {
+      results.push({ client: c, reasons, isStrongPair: Boolean(exactPair || swappedPair) });
+    }
+  });
+
+  results.sort((a, b) => Number(b.isStrongPair) - Number(a.isStrongPair) || b.reasons.length - a.reasons.length);
+  return results;
+}
+
+function clearClientDuplicateWarning() {
+  allowDuplicateClientConfirm = false;
+  const box = document.getElementById('cli-duplicate-warning');
+  if (box) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+}
+
+function renderClientDuplicateWarning(matches) {
+  const box = document.getElementById('cli-duplicate-warning');
+  if (!box) return;
+  if (!matches || !matches.length) {
+    clearClientDuplicateWarning();
+    return;
+  }
+
+  const rowsHtml = matches.slice(0, 4).map(({ client, reasons }) => {
+    const safeId = escapeAttr(client.id);
+    const title = `${escapeAttr(client.barberia)}${client.barbero ? ' · ' + escapeAttr(client.barbero) : ''}`;
+    const meta = [
+      client.zona ? `Zona: ${escapeAttr(client.zona)}` : 'Sin zona',
+      client.telefono ? `WhatsApp: ${escapeAttr(client.telefono)}` : '',
+      reasons.join(' · ')
+    ].filter(Boolean).join(' · ');
+    return `
+      <div class="dup-match-item">
+        <div class="dup-match-info">
+          <div class="dup-match-name">${title}</div>
+          <div class="dup-match-meta">${meta}</div>
+        </div>
+        <button type="button" class="btn-sm btn-ghost" onclick="editDuplicateClientFromWarning('${safeId}')">✏️ Editar existente</button>
+      </div>
+    `;
+  }).join('');
+
+  box.innerHTML = `
+    <div class="dup-warning-title">⚠️ Ya existe un cliente muy parecido o con el mismo WhatsApp. Revisá antes de duplicar:</div>
+    <div class="dup-match-list">${rowsHtml}</div>
+    <div class="dup-warning-actions">
+      <button type="button" class="btn-sm btn-pay" onclick="confirmDuplicateClientSave()">✅ Guardar igual</button>
+      <button type="button" class="btn-sm btn-ghost" onclick="clearClientDuplicateWarning()">Cancelar</button>
+    </div>
+  `;
+  box.style.display = 'flex';
+  if (typeof box.scrollIntoView === 'function') {
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
+function editDuplicateClientFromWarning(existingId) {
+  clearClientDuplicateWarning();
+  if (returnNewClientToSaleForm && !returnEditedClientContext) {
+    returnEditedClientContext = { targetInputId: 'mov-cliente-search' };
+  }
+  openClientModal(existingId);
+}
+
+function confirmDuplicateClientSave() {
+  allowDuplicateClientConfirm = true;
+  const form = document.getElementById('client-form');
+  if (form && typeof form.requestSubmit === 'function') {
+    form.requestSubmit();
+  } else if (form) {
+    saveClient({ preventDefault: () => {} });
+  }
+}
+
 function resetClientModalForm() {
   const form = document.getElementById('client-form');
   if (form) form.reset();
@@ -9196,10 +9756,14 @@ function resetClientModalForm() {
   if (document.getElementById('cli-deuda')) document.getElementById('cli-deuda').value = 0;
   const hintEl = document.getElementById('cli-deuda-prev-info');
   if (hintEl) hintEl.style.display = 'none';
+  clearClientDuplicateWarning();
+  closeZoneDropdown();
   updateClientModalDebtPreview();
 }
 
 function openClientModal(id = null) {
+  clearClientDuplicateWarning();
+  closeZoneDropdown();
   document.getElementById('client-modal').style.display = 'flex';
   if (id) {
     returnNewClientToSaleForm = false;
@@ -9208,7 +9772,7 @@ function openClientModal(id = null) {
     document.getElementById('edit-cli-id').value = c.id;
     document.getElementById('cli-barberia').value = c.barberia || '';
     document.getElementById('cli-barbero').value = c.barbero || '';
-    document.getElementById('cli-zona').value = c.zona || '';
+    document.getElementById('cli-zona').value = normalizeZoneName(c.zona || '');
     document.getElementById('cli-ruta').value = c.ruta || 'A DEFINIR';
     document.getElementById('cli-tel').value = c.telefono || '';
     document.getElementById('cli-cat').value = normalizeClientTier(c.categoria);
@@ -9488,7 +10052,7 @@ function saveClient(e) {
     id: id || ('CLI-' + nowTs),
     barberia: document.getElementById('cli-barberia').value.trim().toUpperCase(),
     barbero: document.getElementById('cli-barbero').value.trim().toUpperCase(),
-    zona: document.getElementById('cli-zona').value.trim().toUpperCase(),
+    zona: normalizeZoneName(document.getElementById('cli-zona').value),
     ruta: document.getElementById('cli-ruta').value,
     telefono: document.getElementById('cli-tel').value.trim(),
     categoria: normalizeClientTier(document.getElementById('cli-cat').value),
@@ -9498,6 +10062,19 @@ function saveClient(e) {
     createdAt: existingCli && existingCli.createdAt ? existingCli.createdAt : nowTs,
     updatedAt: nowTs
   };
+
+  const dupMatches = findDuplicateClientMatches({
+    barberia: payload.barberia,
+    barbero: payload.barbero,
+    telefono: payload.telefono,
+    excludeId: id || ''
+  });
+  if (dupMatches.length && !allowDuplicateClientConfirm) {
+    renderClientDuplicateWarning(dupMatches);
+    showToast('⚠️ Cliente similar encontrado: revisá antes de guardar');
+    return;
+  }
+  allowDuplicateClientConfirm = false;
 
   const tier = getClientTierMeta(payload.categoria);
   const prevSaldo = existingCli ? getClientBalance(existingCli) : 0;
@@ -12238,12 +12815,64 @@ function resetQuickAddStockForm() {
   if (prevEl) prevEl.style.display = 'none';
 }
 
+function getActiveProductModalCost() {
+  const mode = document.getElementById('prod-modal-mode')?.value === 'COMBO' ? 'COMBO' : 'SINGLE';
+  if (mode === 'COMBO') {
+    return computeComboCost({ isCombo: true, components: currentComboComponents });
+  }
+  return Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
+}
+
+function syncProductModalMarginFromPrices(costoOverride = null) {
+  const margenEl = document.getElementById('prod-margen-pct');
+  if (!margenEl || document.activeElement === margenEl) return;
+  const costo = costoOverride !== null ? Math.max(0, Number(costoOverride) || 0) : getActiveProductModalCost();
+  const venta = Math.max(0, Number(document.getElementById('prod-venta')?.value) || 0);
+  if (costo <= 0) {
+    margenEl.value = '';
+    return;
+  }
+  const pct = calcInvMarginPct(costo, venta);
+  margenEl.value = pct !== null ? String(pct) : '';
+}
+
+function onProductModalCostoInput() {
+  const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
+  const margenEl = document.getElementById('prod-margen-pct');
+  const rawMargin = margenEl ? margenEl.value.trim() : '';
+  const ventaEl = document.getElementById('prod-venta');
+  if (costo > 0 && rawMargin !== '' && Number.isFinite(Number(rawMargin)) && ventaEl && (!ventaEl.value || Number(ventaEl.value) === 0)) {
+    const computedVenta = computeSalePriceFromMarginPct(costo, Number(rawMargin));
+    if (computedVenta !== null) ventaEl.value = computedVenta;
+  } else {
+    syncProductModalMarginFromPrices(costo);
+  }
+  updateProductModalProfitPreview();
+}
+
+function onProductModalMarginInput() {
+  const margenEl = document.getElementById('prod-margen-pct');
+  const ventaEl = document.getElementById('prod-venta');
+  if (!margenEl || !ventaEl) return;
+  const raw = margenEl.value.trim();
+  const mode = document.getElementById('prod-modal-mode')?.value === 'COMBO' ? 'COMBO' : 'SINGLE';
+  const costo = getActiveProductModalCost();
+  if (raw !== '' && costo > 0 && Number.isFinite(Number(raw))) {
+    const nextVenta = computeSalePriceFromMarginPct(costo, Number(raw));
+    if (nextVenta !== null) ventaEl.value = nextVenta;
+  }
+  if (mode === 'COMBO') updateComboModalSummary();
+  else updateProductModalProfitPreview();
+}
+
 function updateProductModalProfitPreview() {
   const el = document.getElementById('prod-profit-preview');
   if (!el) return;
   const stock = Math.max(0, Math.round(Number(document.getElementById('prod-stock')?.value) || 0));
   const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
   const venta = Math.max(0, Number(document.getElementById('prod-venta')?.value) || 0);
+
+  syncProductModalMarginFromPrices(costo);
 
   if (costo <= 0) {
     el.className = 'field-hint-box inv-modal-profit-preview';
@@ -12299,7 +12928,7 @@ function setProductModalMode(mode = 'SINGLE') {
     if (singleProfit) singleProfit.style.display = 'none';
     if (comboSummary) comboSummary.style.display = 'block';
     if (nombreLabel) nombreLabel.textContent = 'Nombre del Combo / Pack *';
-    if (ventaLabel) ventaLabel.textContent = 'Precio de Venta del Combo ($) *';
+    if (ventaLabel) ventaLabel.textContent = 'Precio de Venta Combo ($) *';
     if (fotoLabel) fotoLabel.textContent = 'Foto del Combo (opcional)';
     if (submitBtn) submitBtn.textContent = editCode ? 'Guardar Cambios del Combo' : 'Guardar Combo';
     renderComboComponentsList();
@@ -12311,7 +12940,7 @@ function setProductModalMode(mode = 'SINGLE') {
     if (singleProfit) singleProfit.style.display = 'block';
     if (comboSummary) comboSummary.style.display = 'none';
     if (nombreLabel) nombreLabel.textContent = 'Nombre del Producto *';
-    if (ventaLabel) ventaLabel.textContent = 'A cuánto lo vendés · Venta ($) *';
+    if (ventaLabel) ventaLabel.textContent = 'Precio Venta ($) *';
     if (fotoLabel) fotoLabel.textContent = 'Foto del Producto (opcional)';
     if (submitBtn) submitBtn.textContent = editCode ? 'Guardar Cambios' : 'Guardar Artículo';
     updateProductModalProfitPreview();
@@ -12320,8 +12949,125 @@ function setProductModalMode(mode = 'SINGLE') {
 
 function onProductModalPriceInput() {
   const mode = document.getElementById('prod-modal-mode')?.value === 'COMBO' ? 'COMBO' : 'SINGLE';
+  syncProductModalMarginFromPrices();
   if (mode === 'COMBO') updateComboModalSummary();
   else updateProductModalProfitPreview();
+}
+
+function findDuplicateProductMatches({ codigo = '', nombre = '', excludeOriginalCode = '' } = {}) {
+  const cleanCode = String(codigo || '').trim().toUpperCase();
+  const cleanExclude = String(excludeOriginalCode || '').trim().toUpperCase();
+  const normName = normalizeComparisonText(nombre);
+  const results = [];
+
+  (db.inv || []).forEach(p => {
+    if (!p) return;
+    const pCode = String(p.codigo || '').trim().toUpperCase();
+    if (cleanExclude && pCode === cleanExclude) return;
+    const pNormName = normalizeComparisonText(p.producto || '');
+    const codeMatch = Boolean(cleanCode && pCode === cleanCode);
+    const nameMatch = Boolean(normName && normName.length >= 2 && pNormName === normName);
+    if (codeMatch || nameMatch) {
+      const reasons = [];
+      if (codeMatch) reasons.push(`Mismo código (${pCode})`);
+      if (nameMatch) reasons.push('Mismo nombre en Stock');
+      results.push({ product: p, codeMatch, nameMatch, reasons });
+    }
+  });
+
+  results.sort((a, b) => Number(b.codeMatch) - Number(a.codeMatch));
+  return results;
+}
+
+function clearProductDuplicateWarning() {
+  allowDuplicateProductConfirm = false;
+  const box = document.getElementById('prod-duplicate-warning');
+  if (box) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+}
+
+function renderProductDuplicateWarning(matches, hasCodeCollision = false) {
+  const box = document.getElementById('prod-duplicate-warning');
+  if (!box) return;
+  if (!matches || !matches.length) {
+    clearProductDuplicateWarning();
+    return;
+  }
+
+  const nextFreeCode = getNextProductCode(db.inv);
+  const rowsHtml = matches.slice(0, 4).map(({ product, reasons }) => {
+    const safeCodeAttr = escapeAttr(product.codigo);
+    const safeCodeJs = String(product.codigo || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const stockVal = getEffectiveInvStock(product);
+    const meta = [
+      `Código: ${safeCodeAttr}`,
+      `Stock: ${stockVal} u.`,
+      `Costo: ${fmtMoney(product.costo || 0)}`,
+      `Venta: ${fmtMoney(product.venta || 0)}`,
+      reasons.join(' · ')
+    ].join(' · ');
+    return `
+      <div class="dup-match-item">
+        <div class="dup-match-info">
+          <div class="dup-match-name">${escapeAttr(product.producto)}</div>
+          <div class="dup-match-meta">${meta}</div>
+        </div>
+        <button type="button" class="btn-sm btn-ghost" onclick="editDuplicateProductFromWarning('${safeCodeJs}')">✏️ Editar existente</button>
+      </div>
+    `;
+  }).join('');
+
+  box.innerHTML = `
+    <div class="dup-warning-title">${hasCodeCollision
+      ? '⛔ Ese código o artículo ya existe en Stock. Elegí editar el existente o asigná un código libre:'
+      : '⚠️ Ya existe un artículo con el mismo nombre en Stock. Revisá antes de duplicar:'}</div>
+    <div class="dup-match-list">${rowsHtml}</div>
+    <div class="dup-warning-actions">
+      ${hasCodeCollision
+        ? `<button type="button" class="btn-sm btn-pay" onclick="useFreeProductCodeFromWarning()">🔢 Usar código libre (${escapeAttr(nextFreeCode)})</button>`
+        : `<button type="button" class="btn-sm btn-pay" onclick="confirmDuplicateProductSave()">✅ Guardar igual</button>`}
+      <button type="button" class="btn-sm btn-ghost" onclick="clearProductDuplicateWarning()">Cancelar</button>
+    </div>
+  `;
+  box.style.display = 'flex';
+  if (typeof box.scrollIntoView === 'function') {
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
+function editDuplicateProductFromWarning(codigo) {
+  clearProductDuplicateWarning();
+  openProductModal(codigo);
+}
+
+function useFreeProductCodeFromWarning() {
+  const codeEl = document.getElementById('prod-codigo');
+  if (codeEl) {
+    codeEl.value = getNextProductCode(db.inv);
+  }
+  clearProductDuplicateWarning();
+  const nombre = (document.getElementById('prod-nombre')?.value || '').trim();
+  const origCode = (document.getElementById('edit-prod-original-code')?.value || '').trim();
+  const nextMatches = findDuplicateProductMatches({
+    codigo: codeEl?.value || '',
+    nombre,
+    excludeOriginalCode: origCode
+  });
+  if (nextMatches.length) {
+    renderProductDuplicateWarning(nextMatches, false);
+  }
+}
+
+function confirmDuplicateProductSave() {
+  allowDuplicateProductConfirm = true;
+  const form = document.getElementById('product-form');
+  if (form && typeof form.requestSubmit === 'function') {
+    form.requestSubmit();
+  } else if (form) {
+    saveProduct({ preventDefault: () => {} });
+  }
 }
 
 function resetProductModalForm() {
@@ -12333,11 +13079,13 @@ function resetProductModalForm() {
   if (document.getElementById('prod-nombre')) document.getElementById('prod-nombre').value = '';
   if (document.getElementById('prod-stock')) document.getElementById('prod-stock').value = 0;
   if (document.getElementById('prod-costo')) document.getElementById('prod-costo').value = 0;
+  if (document.getElementById('prod-margen-pct')) document.getElementById('prod-margen-pct').value = '';
   if (document.getElementById('prod-venta')) document.getElementById('prod-venta').value = 0;
   if (document.getElementById('prod-foto-input')) document.getElementById('prod-foto-input').value = '';
   if (document.getElementById('combo-comp-search')) document.getElementById('combo-comp-search').value = '';
   if (document.getElementById('combo-comp-qty')) document.getElementById('combo-comp-qty').value = 1;
   hideSuggestionBox('combo-comp-suggestions');
+  clearProductDuplicateWarning();
   const delBtn = document.getElementById('prod-delete-btn');
   if (delBtn) delBtn.style.display = 'none';
   currentProductModalFoto = '';
@@ -12376,6 +13124,7 @@ function openProductModal(codigo = null, forcedMode = null) {
     currentComboComponents = isCombo ? JSON.parse(JSON.stringify(prod.components || [])) : [];
     renderProductModalPhotoPreview();
     setProductModalMode(isCombo ? 'COMBO' : 'SINGLE');
+    syncProductModalMarginFromPrices(isCombo ? computeComboCost(prod) : (Number(prod.costo) || 0));
 
     if (!cached?.fullDataUrl && (prod.hasPhoto || hasCloudMediaEntry('INV::' + cleanCode))) {
       idbGet(MEDIA_STORE_PHOTOS, cleanCode).then(async rec => {
@@ -12476,8 +13225,6 @@ async function saveProduct(e) {
   const customCode = document.getElementById('prod-codigo').value.trim().toUpperCase();
   const nombre = document.getElementById('prod-nombre').value.trim().toUpperCase();
   const venta = Math.max(0, Number(document.getElementById('prod-venta').value) || 0);
-  const opCtx = returnProductModalContext;
-  returnProductModalContext = null;
 
   if (!nombre) {
     showToast('Ingresá el nombre del artículo');
@@ -12485,13 +13232,35 @@ async function saveProduct(e) {
     return;
   }
 
+  if (mode === 'COMBO' && !currentComboComponents.length) {
+    showToast('Agregá al menos 1 producto existente al combo');
+    document.getElementById('combo-comp-search')?.focus();
+    return;
+  }
+
+  const dupMatches = findDuplicateProductMatches({
+    codigo: customCode,
+    nombre,
+    excludeOriginalCode: originalCode || ''
+  });
+  const hasCodeCollision = dupMatches.some(m => m.codeMatch);
+  if (hasCodeCollision) {
+    renderProductDuplicateWarning(dupMatches, true);
+    showToast('⚠️ Ese código ya existe en Stock');
+    return;
+  }
+  if (dupMatches.length && !allowDuplicateProductConfirm) {
+    renderProductDuplicateWarning(dupMatches, false);
+    showToast('⚠️ Producto ya existente en Stock: revisá antes de duplicar');
+    return;
+  }
+
+  allowDuplicateProductConfirm = false;
+  const opCtx = returnProductModalContext;
+  returnProductModalContext = null;
+
   let savedFinalCode = '';
   if (mode === 'COMBO') {
-    if (!currentComboComponents.length) {
-      showToast('Agregá al menos 1 producto existente al combo');
-      document.getElementById('combo-comp-search')?.focus();
-      return;
-    }
     const cleanComponents = currentComboComponents.map(c => ({
       codigo: String(c.codigo).trim().toUpperCase(),
       producto: String(c.producto).trim().toUpperCase(),
@@ -12724,6 +13493,7 @@ function updateComboModalSummary() {
   const el = document.getElementById('combo-live-summary');
   if (!el) return;
   if (!currentComboComponents.length) {
+    syncProductModalMarginFromPrices(0);
     el.className = 'field-hint-box inv-modal-profit-preview';
     el.innerHTML = 'Agregá productos arriba para calcular el <strong>stock disponible</strong>, el <strong>costo total</strong> y la <strong>ganancia</strong> del combo.';
     return;
@@ -12732,6 +13502,7 @@ function updateComboModalSummary() {
   const tempCombo = { isCombo: true, components: currentComboComponents };
   const avail = getComboAvailableStock(tempCombo);
   const costoTotal = computeComboCost(tempCombo);
+  syncProductModalMarginFromPrices(costoTotal);
   const venta = Math.max(0, Number(document.getElementById('prod-venta')?.value) || 0);
   const ganancia = venta - costoTotal;
   const marginPct = calcInvMarginPct(costoTotal, venta);

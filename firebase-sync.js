@@ -208,6 +208,15 @@ function numNonNeg(val, fallback = 0) {
   return n;
 }
 
+function optFiniteNum(val, min = -100000000, max = 100000000) {
+  if (val === undefined || val === null || val === '') return undefined;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return undefined;
+  if (n < min) return min;
+  if (n > max) return max;
+  return Math.round(n * 100) / 100;
+}
+
 function extractIdTimestamp(idStr, fallback = 0) {
   const m = String(idStr || '').match(/(\d{12,14})/);
   if (m) {
@@ -369,6 +378,12 @@ function serializeEntity(colName, item, uid, docId) {
     if (item.invoiceId) out.invoiceId = strClamp(item.invoiceId, 128);
     if (item.invoiceNumero) out.invoiceNumero = strClamp(item.invoiceNumero, 120);
     if (item.isBaseDebtAdjust !== undefined) out.isBaseDebtAdjust = Boolean(item.isBaseDebtAdjust);
+    const costoTotal = optFiniteNum(item.costoTotal, 0, 1000000000);
+    const gananciaEstimada = optFiniteNum(item.gananciaEstimada, -100000000, 100000000);
+    const porcentajeGanancia = optFiniteNum(item.porcentajeGanancia, -1000, 100000);
+    if (costoTotal !== undefined) out.costoTotal = costoTotal;
+    if (gananciaEstimada !== undefined) out.gananciaEstimada = gananciaEstimada;
+    if (porcentajeGanancia !== undefined) out.porcentajeGanancia = porcentajeGanancia;
     return out;
   }
   if (colName === 'inv') {
@@ -396,7 +411,7 @@ function serializeEntity(colName, item, uid, docId) {
   if (colName === 'orders') {
     const cleanId = toSafeDocId(docId || item.id, 'ORD');
     const cAt = numNonNeg(item.createdAt, extractIdTimestamp(cleanId, 0));
-    return {
+    const out = {
       id: cleanId,
       fecha: strClamp(item.fecha || '', 32),
       cliente: strClamp(item.cliente || '', 200),
@@ -414,6 +429,13 @@ function serializeEntity(colName, item, uid, docId) {
       updatedAt: numNonNeg(item.updatedAt, cAt),
       ownerId: uid
     };
+    const costoTotal = optFiniteNum(item.costoTotal, 0, 1000000000);
+    const gananciaEstimada = optFiniteNum(item.gananciaEstimada, -100000000, 100000000);
+    const porcentajeGanancia = optFiniteNum(item.porcentajeGanancia, -1000, 100000);
+    if (costoTotal !== undefined) out.costoTotal = costoTotal;
+    if (gananciaEstimada !== undefined) out.gananciaEstimada = gananciaEstimada;
+    if (porcentajeGanancia !== undefined) out.porcentajeGanancia = porcentajeGanancia;
+    return out;
   }
   if (colName === 'tasks') {
     const cleanId = toSafeDocId(docId || item.id, 'TSK');

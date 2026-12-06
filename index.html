@@ -453,7 +453,7 @@
             <div class="form-row">
               <div class="form-group">
                 <label>Total ($)</label>
-                <input type="number" id="mov-monto" min="0" step="any" placeholder="45000" oninput="updateMovClientBalanceNotice()" required />
+                <input type="number" id="mov-monto" min="0" step="any" placeholder="45000" oninput="onMovMontoManualInput()" required />
               </div>
               <div class="form-group">
                 <label>Medio</label>
@@ -1389,7 +1389,7 @@
         <div class="form-row">
           <div class="form-group">
             <label>Monto ($ ARS) *</label>
-            <input type="number" id="edit-op-monto" min="0" step="any" required />
+            <input type="number" id="edit-op-monto" min="0" step="any" oninput="updateEditOpProfitPreview()" required />
           </div>
           <div class="form-group">
             <label>Medio de Pago</label>
@@ -1401,6 +1401,8 @@
             </select>
           </div>
         </div>
+
+        <div id="edit-op-profit-preview" class="field-hint-box" style="display:none;"></div>
 
         <div class="form-group">
           <label>Detalle de Productos / Descripción</label>
@@ -1432,17 +1434,23 @@
         <div class="form-row">
           <div class="form-group">
             <label>Barbería / Local *</label>
-            <input type="text" id="cli-barberia" required />
+            <input type="text" id="cli-barberia" oninput="clearClientDuplicateWarning()" required />
           </div>
           <div class="form-group">
             <label>Nombre Barbero *</label>
-            <input type="text" id="cli-barbero" required />
+            <input type="text" id="cli-barbero" oninput="clearClientDuplicateWarning()" required />
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
-            <label>Zona / Barrio</label>
-            <input type="text" id="cli-zona" />
+            <label for="cli-zona">Zona / Barrio</label>
+            <div class="zone-combobox-wrap autocomplete-wrap">
+              <div class="zone-input-row">
+                <input type="text" id="cli-zona" autocomplete="off" placeholder="Elegir zona o escribir nueva..." onfocus="openZoneDropdown()" oninput="onClientZoneInput()" onkeydown="handleZoneInputKeydown(event)" />
+                <button type="button" class="zone-dropdown-toggle" onclick="toggleZoneDropdown(event)" title="Ver zonas existentes" aria-label="Ver zonas existentes">▾</button>
+              </div>
+              <div id="cli-zona-dropdown" class="cli-suggest-list zone-dropdown-list" style="display:none;"></div>
+            </div>
           </div>
           <div class="form-group">
             <label>Día de Ruta</label>
@@ -1458,7 +1466,7 @@
         <div class="form-row">
           <div class="form-group">
             <label>WhatsApp (sin 0 ni 15)</label>
-            <input type="text" id="cli-tel" />
+            <input type="text" id="cli-tel" oninput="clearClientDuplicateWarning()" />
           </div>
           <div class="form-group">
             <label>Nivel de Crédito *</label>
@@ -1486,6 +1494,7 @@
           <label>Notas</label>
           <input type="text" id="cli-notas" />
         </div>
+        <div id="cli-duplicate-warning" class="dup-warning-box" style="display:none;"></div>
         <button type="submit" class="btn-primary btn-full">Guardar Cliente</button>
       </form>
     </div>
@@ -1547,7 +1556,7 @@
         <div class="form-row" id="prod-code-stock-row">
           <div class="form-group">
             <label for="prod-codigo">Código Artículo</label>
-            <input type="text" id="prod-codigo" placeholder="Automático (ART-XXX)" />
+            <input type="text" id="prod-codigo" placeholder="Automático (ART-XXX)" oninput="clearProductDuplicateWarning()" />
           </div>
           <div class="form-group" id="prod-stock-group">
             <label for="prod-stock">Stock Actual *</label>
@@ -1557,7 +1566,7 @@
 
         <div class="form-group">
           <label for="prod-nombre" id="prod-nombre-label">Nombre del Producto *</label>
-          <input type="text" id="prod-nombre" placeholder="Ej: Máquina Wmark NG-108" required />
+          <input type="text" id="prod-nombre" placeholder="Ej: Máquina Wmark NG-108" oninput="clearProductDuplicateWarning()" required />
         </div>
 
         <!-- CONSTRUCTOR DE COMPONENTES (SOLO MODO COMBO) -->
@@ -1574,13 +1583,17 @@
           <div id="combo-components-list" class="combo-components-list"></div>
         </div>
 
-        <div class="form-row" id="prod-prices-row">
+        <div class="form-row prod-prices-grid" id="prod-prices-row">
           <div class="form-group" id="prod-costo-group">
-            <label for="prod-costo">Lo que pagás · Costo ($)</label>
-            <input type="number" id="prod-costo" value="0" min="0" step="any" oninput="updateProductModalProfitPreview()" />
+            <label for="prod-costo">Costo ($)</label>
+            <input type="number" id="prod-costo" value="0" min="0" step="any" oninput="onProductModalCostoInput()" />
+          </div>
+          <div class="form-group" id="prod-margen-group">
+            <label for="prod-margen-pct">% Ganancia</label>
+            <input type="number" id="prod-margen-pct" step="any" placeholder="Ej: 45" oninput="onProductModalMarginInput()" />
           </div>
           <div class="form-group">
-            <label for="prod-venta" id="prod-venta-label">A cuánto lo vendés · Venta ($) *</label>
+            <label for="prod-venta" id="prod-venta-label">Precio Venta ($) *</label>
             <input type="number" id="prod-venta" value="6000" min="0" step="any" oninput="onProductModalPriceInput()" required />
           </div>
         </div>
@@ -1628,6 +1641,7 @@
           </div>
         </div>
 
+        <div id="prod-duplicate-warning" class="dup-warning-box" style="display:none;"></div>
         <button type="submit" id="prod-save-submit-btn" class="btn-primary btn-full">Guardar Artículo</button>
         <button type="button" id="prod-delete-btn" class="btn-danger-outline btn-full prod-modal-delete-btn" style="display:none;" onclick="deleteProductFromModal()">🗑️ Eliminar artículo</button>
       </form>

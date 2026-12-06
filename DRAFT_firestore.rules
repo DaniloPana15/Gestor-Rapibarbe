@@ -115,6 +115,7 @@ service cloud.firestore {
           'id', 'fecha', 'tipo', 'barberia', 'barbero', 'zona',
           'monto', 'medio', 'detalle', 'obs', 'items',
           'invoiceId', 'invoiceNumero', 'isBaseDebtAdjust',
+          'costoTotal', 'gananciaEstimada', 'porcentajeGanancia',
           'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && isValidId(data.id) && data.id == movId
@@ -131,6 +132,9 @@ service cloud.firestore {
         && (!('invoiceId' in data) || (data.invoiceId is string && data.invoiceId.size() <= 128))
         && (!('invoiceNumero' in data) || (data.invoiceNumero is string && data.invoiceNumero.size() <= 120))
         && (!('isBaseDebtAdjust' in data) || data.isBaseDebtAdjust is bool)
+        && (!('costoTotal' in data) || ((data.costoTotal is int || data.costoTotal is float) && data.costoTotal >= 0))
+        && (!('gananciaEstimada' in data) || ((data.gananciaEstimada is int || data.gananciaEstimada is float) && data.gananciaEstimada >= -100000000 && data.gananciaEstimada <= 100000000))
+        && (!('porcentajeGanancia' in data) || ((data.porcentajeGanancia is int || data.porcentajeGanancia is float) && data.porcentajeGanancia >= -1000 && data.porcentajeGanancia <= 100000))
         && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
         && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
         && isValidId(data.ownerId) && data.ownerId == request.auth.uid
@@ -174,7 +178,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'fecha', 'cliente', 'zona', 'ruta', 'marca', 'items',
           'detalleManual', 'totalEstimado', 'sena', 'estado', 'stockDeducted',
-          'notas', 'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+          'notas', 'costoTotal', 'gananciaEstimada', 'porcentajeGanancia',
+          'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && isValidId(data.id) && data.id == orderId
         && data.fecha is string && data.fecha.size() <= 32
@@ -189,6 +194,9 @@ service cloud.firestore {
         && data.estado in ['PENDIENTE', 'PREPARADO', 'ENTREGADO']
         && data.stockDeducted is bool
         && data.notas is string && data.notas.size() <= 2000
+        && (!('costoTotal' in data) || ((data.costoTotal is int || data.costoTotal is float) && data.costoTotal >= 0))
+        && (!('gananciaEstimada' in data) || ((data.gananciaEstimada is int || data.gananciaEstimada is float) && data.gananciaEstimada >= -100000000 && data.gananciaEstimada <= 100000000))
+        && (!('porcentajeGanancia' in data) || ((data.porcentajeGanancia is int || data.porcentajeGanancia is float) && data.porcentajeGanancia >= -1000 && data.porcentajeGanancia <= 100000))
         && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
         && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
         && isValidId(data.ownerId) && data.ownerId == request.auth.uid
@@ -408,7 +416,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['barberia', 'barbero', 'zona', 'updatedAt', 'fsUpdatedAt'])
             ||
             // Action: Edit operation details
-            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'tipo', 'barberia', 'barbero', 'zona', 'monto', 'medio', 'detalle', 'obs', 'items', 'invoiceId', 'invoiceNumero', 'isBaseDebtAdjust', 'updatedAt', 'fsUpdatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'tipo', 'barberia', 'barbero', 'zona', 'monto', 'medio', 'detalle', 'obs', 'items', 'invoiceId', 'invoiceNumero', 'isBaseDebtAdjust', 'costoTotal', 'gananciaEstimada', 'porcentajeGanancia', 'updatedAt', 'fsUpdatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(movId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
       }
@@ -459,7 +467,7 @@ service cloud.firestore {
             (existing().estado != 'ENTREGADO' && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'stockDeducted', 'updatedAt', 'fsUpdatedAt']))
             ||
             // Action: Owner correction or edit (including status reversal)
-            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'cliente', 'zona', 'ruta', 'marca', 'items', 'detalleManual', 'totalEstimado', 'sena', 'estado', 'stockDeducted', 'notas', 'updatedAt', 'fsUpdatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'cliente', 'zona', 'ruta', 'marca', 'items', 'detalleManual', 'totalEstimado', 'sena', 'estado', 'stockDeducted', 'notas', 'costoTotal', 'gananciaEstimada', 'porcentajeGanancia', 'updatedAt', 'fsUpdatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(orderId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
       }

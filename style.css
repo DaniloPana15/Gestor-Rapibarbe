@@ -6929,11 +6929,237 @@ input:focus, select:focus, textarea:focus {
   word-break: break-word;
 }
 
+/* GANANCIA POR OPERACIÓN, PRECIOS/MARGEN PRODUCTO, ZONAS Y ALERTAS ANTI-DUPLICADOS */
+.op-profit-summary {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
 
+.op-profit-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
 
+.op-profit-chip.is-negative {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.38);
+  color: #fca5a5;
+}
 
+.op-profit-chip.is-neutral {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.3);
+  color: #cbd5e1;
+}
 
+.op-profit-meta {
+  font-size: 11.5px;
+  color: #94a3b8;
+}
 
+.history-profit-line {
+  margin-top: 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+}
 
+.history-profit-line.is-positive {
+  color: #34d399;
+}
 
+.history-profit-line.is-negative {
+  color: #f87171;
+}
 
+.history-profit-line.is-neutral {
+  color: #94a3b8;
+}
+
+.history-profit-partial {
+  font-size: 10px;
+  font-weight: 500;
+  color: #94a3b8;
+}
+
+.quick-profit-strip,
+.batch-profit-strip {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.prod-prices-grid {
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .prod-prices-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .prod-prices-grid > .form-group:last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+/* COMBOBOX DE ZONAS */
+.zone-combobox-wrap {
+  position: relative;
+}
+
+.zone-input-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.zone-input-row input {
+  padding-right: 38px !important;
+}
+
+.zone-dropdown-toggle {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.85);
+  color: #cbd5e1;
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.zone-dropdown-toggle:hover {
+  background: rgba(59, 130, 246, 0.25);
+  border-color: rgba(96, 165, 250, 0.55);
+  color: #ffffff;
+}
+
+.zone-dropdown-list {
+  max-height: 210px;
+  overflow-y: auto;
+  z-index: 40;
+}
+
+.zone-create-option {
+  border-color: rgba(16, 185, 129, 0.45) !important;
+  background: rgba(16, 185, 129, 0.14) !important;
+  color: #6ee7b7 !important;
+  font-weight: 700 !important;
+}
+
+.zone-create-option:hover {
+  background: rgba(16, 185, 129, 0.24) !important;
+}
+
+/* ALERTAS INLINE ANTI-DUPLICADOS Y COINCIDENCIAS */
+.dup-warning-box {
+  margin: 4px 0 6px;
+  padding: 12px 13px;
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fef3c7;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.dup-warning-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #fcd34d;
+  line-height: 1.35;
+}
+
+.dup-match-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dup-match-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+}
+
+.dup-match-info {
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.dup-match-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.dup-match-meta {
+  font-size: 11px;
+  color: #cbd5e1;
+  margin-top: 2px;
+}
+
+.dup-warning-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dup-warning-actions .btn-sm,
+.dup-match-item .btn-sm {
+  min-height: 34px;
+  cursor: pointer;
+}
+
+.quick-dup-hint {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  color: #bfdbfe;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
