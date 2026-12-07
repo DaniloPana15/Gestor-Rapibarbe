@@ -217,6 +217,20 @@ function optFiniteNum(val, min = -100000000, max = 100000000) {
   return Math.round(n * 100) / 100;
 }
 
+function normalizeHttpUrlSafe(val) {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\s"'<>]/.test(trimmed)) return '';
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.href.length <= 2048 ? parsed.href : '';
+  } catch (e) {
+    return '';
+  }
+}
+
 function extractIdTimestamp(idStr, fallback = 0) {
   const m = String(idStr || '').match(/(\d{12,14})/);
   if (m) {
@@ -393,7 +407,8 @@ function serializeEntity(colName, item, uid, docId) {
     if (stockNum < -100000) stockNum = -100000;
     if (stockNum > 10000000) stockNum = 10000000;
     const thumbRaw = typeof item.thumb === 'string' && item.thumb.length <= 4500 ? item.thumb : '';
-    return {
+    const photoUrlRaw = normalizeHttpUrlSafe(item.photoUrl);
+    const out = {
       id: cleanId,
       codigo,
       producto: strClamp(String(item.producto || codigo).trim() || codigo, 220),
@@ -407,6 +422,8 @@ function serializeEntity(colName, item, uid, docId) {
       updatedAt: numNonNeg(item.updatedAt, 0),
       ownerId: uid
     };
+    if (photoUrlRaw) out.photoUrl = photoUrlRaw;
+    return out;
   }
   if (colName === 'orders') {
     const cleanId = toSafeDocId(docId || item.id, 'ORD');
@@ -1002,6 +1019,9 @@ export async function pushLocalDbToFirestore(isAuto = true) {
             delete updateFields.id;
             delete updateFields.ownerId;
             delete updateFields.fsCreatedAt;
+            if (colName === 'inv' && existingRemote && typeof existingRemote.photoUrl === 'string' && existingRemote.photoUrl !== '' && !('photoUrl' in updateFields)) {
+              updateFields.photoUrl = '';
+            }
             updateFields.fsUpdatedAt = serverTimestamp();
             batchOps.push({
               type: 'update',

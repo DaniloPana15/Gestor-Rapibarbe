@@ -150,7 +150,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'codigo', 'producto', 'stock', 'costo', 'venta',
-          'hasPhoto', 'thumb', 'isCombo', 'components',
+          'hasPhoto', 'thumb', 'photoUrl', 'isCombo', 'components',
           'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && isValidId(data.id) && data.id == invId
@@ -161,6 +161,7 @@ service cloud.firestore {
         && (data.venta is int || data.venta is float) && data.venta >= 0
         && data.hasPhoto is bool
         && data.thumb is string && data.thumb.size() <= 4500
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2048 && (data.photoUrl == '' || data.photoUrl.matches('^https?://.*'))))
         && data.isCombo is bool
         && data.components is list && data.components.size() <= 100 && (data.components.size() == 0 || data.components[0] is map)
         && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
@@ -440,10 +441,10 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'costo', 'venta', 'updatedAt', 'fsUpdatedAt'])
             ||
             // Action: Update product photo metadata
-            incoming().diff(existing()).affectedKeys().hasOnly(['hasPhoto', 'thumb', 'updatedAt', 'fsUpdatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['hasPhoto', 'thumb', 'photoUrl', 'updatedAt', 'fsUpdatedAt'])
             ||
             // Action: Full product or combo edit
-            incoming().diff(existing()).affectedKeys().hasOnly(['codigo', 'producto', 'stock', 'costo', 'venta', 'hasPhoto', 'thumb', 'isCombo', 'components', 'updatedAt', 'fsUpdatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['codigo', 'producto', 'stock', 'costo', 'venta', 'hasPhoto', 'thumb', 'photoUrl', 'isCombo', 'components', 'updatedAt', 'fsUpdatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(invId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
       }

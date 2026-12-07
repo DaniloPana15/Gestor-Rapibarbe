@@ -298,6 +298,11 @@
           "type": "string",
           "maxLength": 4500
         },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Optional external HTTP/HTTPS image URL for the inventory item."
+        },
         "isCombo": {
           "type": "boolean"
         },

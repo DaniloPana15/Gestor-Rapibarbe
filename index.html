@@ -833,13 +833,16 @@
             <span id="inv-filter-count" class="trend-pill">0 productos</span>
           </div>
           <div class="inv-head-actions">
+            <button type="button" class="btn-ghost inv-import-btn inv-bulk-photo-btn" onclick="triggerBulkInvPhotoUpload('inv')" title="Seleccionar varias imágenes nombradas por Código (ej: ART-001.jpg)">📸 Subir Fotos en Lote</button>
             <button type="button" class="btn-ghost inv-import-btn" onclick="openInvImportModal()">📥 Importar / Reemplazar Lista</button>
             <button type="button" class="btn-primary inv-new-btn" onclick="openProductModal()">+ Producto</button>
           </div>
         </div>
 
         <div id="inv-stock-feedback" class="inline-alert inline-alert-success" style="display:none;"></div>
+        <div id="inv-bulk-photo-summary" class="inv-bulk-photo-summary" style="display:none;"></div>
         <input type="file" id="inv-quick-photo-input" accept="image/*" onchange="handleQuickProductPhotoUpload(event)" hidden />
+        <input type="file" id="inv-bulk-photo-input" accept="image/*" multiple onchange="handleBulkInvPhotoSelect(event)" hidden />
 
         <!-- CARGA RÁPIDA / LOTE INTELIGENTE DE STOCK -->
         <div class="voice-box inv-voice-box" id="inv-audio-dropzone">
@@ -1118,7 +1121,9 @@
                 <h3>📊 Exportar e Importar Excel (.xlsx)</h3>
                 <p class="muted" style="font-size:12px; margin-top:3px;">Elegí qué módulos exportar o importar. Al importar se empareja por ID inmutable sin borrar registros ni perder fotos/adjuntos.</p>
               </div>
+              <button type="button" class="btn-ghost inv-import-btn inv-bulk-photo-btn" onclick="triggerBulkInvPhotoUpload('excel')" title="Seleccionar varias imágenes nombradas por Código (ej: ART-001.jpg)">📸 Subir Fotos en Lote</button>
             </div>
+            <div id="excel-bulk-photo-summary" class="inv-bulk-photo-summary" style="display:none;"></div>
 
             <div class="excel-io-grid">
               <!-- EXPORTAR EXCEL -->

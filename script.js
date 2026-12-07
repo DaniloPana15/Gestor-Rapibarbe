@@ -45,6 +45,7 @@ const dirtyMediaMap = new Map();
 let syncedMediaRevs = {};
 let mediaDbPromise = null;
 let pendingQuickPhotoCodigo = '';
+let bulkPhotoUploadSource = 'inv';
 let currentProductModalThumb = '';
 let activeInvoiceModalMode = 'ATTACH';
 let currentInvoiceAttachment = null;
@@ -3962,7 +3963,75 @@ async function processProductPhotoVariants(fileOrDataUrl) {
   if (thumbDataUrl.length > 2600) {
     thumbDataUrl = await compressImageSourceToDataUrl(fullDataUrl, 48, 0.35);
   }
-  return { fullDataUrl, thumbDataUrl };
+  if (thumbDataUrl.length > 4400) {
+    thumbDataUrl = await compressImageSourceToDataUrl(fullDataUrl, 36, 0.28);
+  }
+  return { fullDataUrl, thumbDataUrl: thumbDataUrl.length <= 4500 ? thumbDataUrl : '' };
+}
+
+function normalizeExternalPhotoUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\s"'<>]/.test(trimmed)) return '';
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.href.length <= 2048 ? parsed.href : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function loadExternalImageForCanvas(url, timeoutMs = 9000) {
+  return new Promise((resolve, reject) => {
+    if (typeof Image === 'undefined') {
+      reject(new Error('Image API no disponible'));
+      return;
+    }
+    const img = new Image();
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('Tiempo de espera agotado al cargar imagen externa'));
+      }
+    }, timeoutMs);
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(img);
+      }
+    };
+    img.onerror = (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err || new Error('No se pudo cargar la imagen externa'));
+      }
+    };
+    img.src = url;
+  });
+}
+
+async function generateThumbFromExternalUrl(rawUrl) {
+  const cleanUrl = normalizeExternalPhotoUrl(rawUrl);
+  if (!cleanUrl || typeof document === 'undefined') return '';
+  try {
+    const img = await loadExternalImageForCanvas(cleanUrl);
+    let thumb = drawImageScaledToDataUrl(img, 64, 0.45);
+    if (thumb.length > 2600) {
+      thumb = drawImageScaledToDataUrl(img, 48, 0.35);
+    }
+    if (thumb.length > 4400) {
+      thumb = drawImageScaledToDataUrl(img, 36, 0.28);
+    }
+    return thumb.length <= 4500 ? thumb : '';
+  } catch (err) {
+    return '';
+  }
 }
 
 function isImageFile(file) {
@@ -10273,7 +10342,8 @@ function getInvThumbSrc(item) {
   if (!item) return '';
   const code = String(item.codigo || '').trim().toUpperCase();
   const cached = invPhotoCache.get(code);
-  return (cached && (cached.thumbDataUrl || cached.fullDataUrl)) || item.thumb || item.foto || '';
+  const extUrl = normalizeExternalPhotoUrl(item.photoUrl);
+  return (cached && (cached.thumbDataUrl || cached.fullDataUrl)) || item.thumb || item.foto || extUrl || '';
 }
 
 function renderInvThumbHtml(item) {
@@ -10283,7 +10353,7 @@ function renderInvThumbHtml(item) {
   if (thumbSrc) {
     return `
       <button type="button" class="inv-thumb-btn" ${dropHandlers} onclick="openProductLightbox('${safeCode}')" title="Tocar para ampliar · Arrastrá una imagen para reemplazar" aria-label="Ver foto de ${escapeAttr(item.producto)}">
-        <img src="${thumbSrc}" class="inv-thumb" alt="${escapeAttr(item.producto)}" />
+        <img src="${escapeAttr(thumbSrc)}" class="inv-thumb" alt="${escapeAttr(item.producto)}" />
         <span class="inv-thumb-zoom" aria-hidden="true">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="M8 11h6"/></svg>
         </span>
@@ -10349,12 +10419,15 @@ async function uploadQuickProductPhotoFile(targetCode, file) {
 
   try {
     const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
-    const rec = { codigo: cleanCode, fullDataUrl, thumbDataUrl, updatedAt: Date.now() };
+    const nowTs = Date.now();
+    const rec = { codigo: cleanCode, fullDataUrl, thumbDataUrl, updatedAt: nowTs };
     invPhotoCache.set(cleanCode, rec);
     await idbPut(MEDIA_STORE_PHOTOS, rec);
     prod.hasPhoto = true;
     prod.thumb = thumbDataUrl;
+    prod.updatedAt = nowTs;
     delete prod.foto;
+    delete prod.photoUrl;
     enqueueMediaSync('INV::' + cleanCode, false);
     await persistData();
     showToast(`📷 Foto guardada en ${prod.producto}`);
@@ -10385,6 +10458,194 @@ async function handleQuickProductPhotoDrop(event, codigo, highlightEl) {
   await uploadQuickProductPhotoFile(codigo, files[0]);
 }
 
+function extractProductCodeFromFilename(fileName) {
+  const baseName = String(fileName || '').split(/[\\/]/).pop() || '';
+  const withoutExt = baseName.replace(/\.[^/.]+$/, '');
+  return stripAccents(withoutExt).trim().toUpperCase();
+}
+
+function findProductByBulkPhotoCode(extractedCode, invList = db.inv) {
+  const cleanCode = String(extractedCode || '').trim().toUpperCase();
+  if (!cleanCode || !Array.isArray(invList) || !invList.length) return null;
+
+  const exact = invList.find(p => stripAccents(String(p?.codigo || '')).trim().toUpperCase() === cleanCode);
+  if (exact) return exact;
+
+  const dashNorm = cleanCode.replace(/[\s_]+/g, '-');
+  const byDash = invList.find(p => stripAccents(String(p?.codigo || '')).trim().toUpperCase().replace(/[\s_]+/g, '-') === dashNorm);
+  if (byDash) return byDash;
+
+  const numMatch = dashNorm.match(/^([A-Z]+)-?0*(\d+)$/);
+  if (numMatch) {
+    const [, prefix, numDigits] = numMatch;
+    const strippedNum = String(Number(numDigits));
+    const candidates = invList.filter(p => {
+      const pc = stripAccents(String(p?.codigo || '')).trim().toUpperCase().replace(/[\s_]+/g, '-');
+      const pm = pc.match(/^([A-Z]+)-?0*(\d+)$/);
+      return pm && pm[1] === prefix && String(Number(pm[2])) === strippedNum;
+    });
+    if (candidates.length === 1) return candidates[0];
+  }
+  return null;
+}
+
+function triggerBulkInvPhotoUpload(source = 'inv') {
+  bulkPhotoUploadSource = source === 'excel' ? 'excel' : 'inv';
+  const input = document.getElementById('inv-bulk-photo-input');
+  if (input) {
+    input.value = '';
+    input.click();
+  }
+}
+
+function closeBulkPhotoSummary() {
+  ['inv-bulk-photo-summary', 'excel-bulk-photo-summary'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.style.display = 'none';
+      el.innerHTML = '';
+    }
+  });
+}
+
+function renderBulkPhotoSummary({ total = 0, processed = 0, inProgress = false, linked = [], unmatched = [], failed = [] } = {}) {
+  const targets = ['inv-bulk-photo-summary', 'excel-bulk-photo-summary']
+    .map(id => document.getElementById(id))
+    .filter(Boolean);
+  if (!targets.length) return;
+
+  let html = '';
+  let stateClass = '';
+
+  if (inProgress) {
+    html = `
+      <div class="inv-bulk-summary-head">
+        <strong>📸 Procesando y comprimiendo fotos en lote (${processed}/${total})...</strong>
+      </div>
+      <div class="muted" style="font-size:12px;">Guardando miniaturas optimizadas en IndexedDB y sincronizando con Firebase...</div>
+    `;
+  } else {
+    const hasIssues = unmatched.length > 0 || failed.length > 0;
+    stateClass = hasIssues ? 'is-warn' : 'is-ok';
+    const linkedPreview = linked.length
+      ? `<div class="muted" style="font-size:12px;">Códigos vinculados: ${linked.slice(0, 12).map(x => `<strong>${escapeAttr(x.codigo)}</strong>`).join(', ')}${linked.length > 12 ? ` y ${linked.length - 12} más` : ''}</div>`
+      : '';
+    const unmatchedHtml = unmatched.length
+      ? `
+        <div>
+          <div style="font-size:12.5px; font-weight:600; color:#fde68a; margin-bottom:4px;">⚠️ ${unmatched.length} archivo(s) no coincidieron con ningún Código del Stock:</div>
+          <div class="inv-bulk-unmatched-list">
+            ${unmatched.map(name => `<span class="inv-bulk-unmatched-item">${escapeAttr(name)}</span>`).join('')}
+          </div>
+        </div>
+      `
+      : '';
+    const failedHtml = failed.length
+      ? `
+        <div>
+          <div style="font-size:12.5px; font-weight:600; color:#fca5a5; margin-bottom:4px;">❌ ${failed.length} archivo(s) no se pudieron procesar:</div>
+          <div class="inv-bulk-unmatched-list">
+            ${failed.map(name => `<span class="inv-bulk-unmatched-item">${escapeAttr(name)}</span>`).join('')}
+          </div>
+        </div>
+      `
+      : '';
+
+    html = `
+      <div class="inv-bulk-summary-head">
+        <div>
+          <strong>📸 Carga masiva de fotos finalizada: <span class="${linked.length ? 'text-green' : 'muted'}">${linked.length} vinculada(s)</span>${unmatched.length ? ` · <span class="text-amber">${unmatched.length} sin coincidencia</span>` : ''}${failed.length ? ` · <span class="text-red">${failed.length} error(es)</span>` : ''}</strong>
+        </div>
+        <button type="button" class="btn-icon" onclick="closeBulkPhotoSummary()" aria-label="Cerrar resumen" title="Cerrar resumen">✕</button>
+      </div>
+      ${linkedPreview}
+      ${unmatchedHtml}
+      ${failedHtml}
+    `;
+  }
+
+  targets.forEach(el => {
+    el.className = `inv-bulk-photo-summary ${stateClass}`.trim();
+    el.innerHTML = html;
+    el.style.display = 'flex';
+  });
+
+  if (!inProgress) {
+    const preferredId = bulkPhotoUploadSource === 'excel' ? 'excel-bulk-photo-summary' : 'inv-bulk-photo-summary';
+    const preferredEl = document.getElementById(preferredId);
+    if (preferredEl && typeof preferredEl.scrollIntoView === 'function') {
+      preferredEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+}
+
+async function handleBulkInvPhotoSelect(event) {
+  const files = Array.from(event?.target?.files || []);
+  if (event?.target) event.target.value = '';
+  if (!files.length) return;
+
+  ensureDbArrays();
+  const linked = [];
+  const unmatched = [];
+  const failed = [];
+  const total = files.length;
+
+  renderBulkPhotoSummary({ total, processed: 0, inProgress: true });
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const fileName = String(file.name || `archivo_${i + 1}`);
+    if (!isImageFile(file)) {
+      failed.push(`${fileName} (no es imagen)`);
+      renderBulkPhotoSummary({ total, processed: i + 1, inProgress: true });
+      continue;
+    }
+
+    const extractedCode = extractProductCodeFromFilename(fileName);
+    const prod = findProductByBulkPhotoCode(extractedCode, db.inv);
+    if (!prod) {
+      unmatched.push(fileName);
+      renderBulkPhotoSummary({ total, processed: i + 1, inProgress: true });
+      continue;
+    }
+
+    try {
+      const cleanCode = String(prod.codigo || '').trim().toUpperCase();
+      const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
+      const nowTs = Date.now();
+      const rec = { codigo: cleanCode, fullDataUrl, thumbDataUrl, updatedAt: nowTs };
+      invPhotoCache.set(cleanCode, rec);
+      await idbPut(MEDIA_STORE_PHOTOS, rec);
+      prod.hasPhoto = true;
+      prod.thumb = thumbDataUrl;
+      prod.updatedAt = nowTs;
+      delete prod.foto;
+      delete prod.photoUrl;
+      enqueueMediaSync('INV::' + cleanCode, false);
+      linked.push({ codigo: cleanCode, producto: prod.producto, fileName });
+    } catch (err) {
+      console.error('Error procesando foto en lote:', fileName, err);
+      failed.push(fileName);
+    }
+
+    renderBulkPhotoSummary({ total, processed: i + 1, inProgress: true });
+  }
+
+  if (linked.length > 0) {
+    await persistData();
+  }
+
+  renderBulkPhotoSummary({ total, processed: total, inProgress: false, linked, unmatched, failed });
+
+  if (linked.length > 0 && unmatched.length === 0 && failed.length === 0) {
+    showToast(`📸 ${linked.length} foto(s) vinculada(s) y sincronizadas ✓`);
+  } else if (linked.length > 0) {
+    showToast(`📸 ${linked.length} vinculada(s) · ${unmatched.length} sin coincidencia`);
+  } else {
+    showToast(`⚠️ Ninguna foto coincidió con códigos del Stock (${unmatched.length} sin coincidencia)`);
+  }
+}
+
 async function openProductLightbox(codigo) {
   const code = String(codigo || '').trim().toUpperCase();
   const prod = (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === code);
@@ -10408,7 +10669,8 @@ async function openProductLightbox(codigo) {
       return;
     }
   }
-  const fallback = (cached && cached.thumbDataUrl) || (prod && (prod.foto || prod.thumb));
+  const extUrl = prod ? normalizeExternalPhotoUrl(prod.photoUrl) : '';
+  const fallback = (cached && cached.thumbDataUrl) || (prod && (prod.foto || extUrl || prod.thumb));
   if (fallback) {
     openLightbox(fallback);
   } else {
@@ -13119,7 +13381,8 @@ function openProductModal(codigo = null, forcedMode = null) {
     }
     const cleanCode = String(prod.codigo || '').trim().toUpperCase();
     const cached = invPhotoCache.get(cleanCode);
-    currentProductModalFoto = (cached && cached.fullDataUrl) || prod.foto || prod.thumb || '';
+    const extUrl = normalizeExternalPhotoUrl(prod.photoUrl);
+    currentProductModalFoto = (cached && cached.fullDataUrl) || prod.foto || extUrl || prod.thumb || '';
     currentProductModalThumb = (cached && cached.thumbDataUrl) || prod.thumb || '';
     currentComboComponents = isCombo ? JSON.parse(JSON.stringify(prod.components || [])) : [];
     renderProductModalPhotoPreview();
@@ -13164,6 +13427,18 @@ async function applyProductModalPhotoToRecord(prod, targetCode, oldCode = '') {
     enqueueMediaSync('INV::' + cleanOld, true);
   }
   if (currentProductModalFoto) {
+    const extUrl = normalizeExternalPhotoUrl(currentProductModalFoto);
+    if (extUrl) {
+      prod.photoUrl = extUrl;
+      let thumbDataUrl = currentProductModalThumb;
+      if (!thumbDataUrl || thumbDataUrl.length > 4500) {
+        thumbDataUrl = await generateThumbFromExternalUrl(extUrl);
+      }
+      prod.hasPhoto = false;
+      prod.thumb = (thumbDataUrl && thumbDataUrl.length <= 4500) ? thumbDataUrl : '';
+      delete prod.foto;
+      return;
+    }
     let fullDataUrl = currentProductModalFoto;
     let thumbDataUrl = currentProductModalThumb;
     if (!thumbDataUrl || thumbDataUrl.length > 3500) {
@@ -13178,11 +13453,13 @@ async function applyProductModalPhotoToRecord(prod, targetCode, oldCode = '') {
     prod.hasPhoto = true;
     prod.thumb = thumbDataUrl;
     delete prod.foto;
+    delete prod.photoUrl;
   } else {
     const hadPhoto = Boolean(prod.hasPhoto || invPhotoCache.has(cleanNew) || hasCloudMediaEntry('INV::' + cleanNew));
     delete prod.hasPhoto;
     delete prod.thumb;
     delete prod.foto;
+    delete prod.photoUrl;
     invPhotoCache.delete(cleanNew);
     await idbDelete(MEDIA_STORE_PHOTOS, cleanNew);
     if (hadPhoto) enqueueMediaSync('INV::' + cleanNew, true);
@@ -14934,6 +15211,8 @@ function exportSelectedModulesToExcel() {
       const effStock = getEffectiveInvStock(p);
       const costo = Math.max(0, Number(p.costo) || 0);
       const venta = Math.max(0, Number(p.venta) || 0);
+      const extUrl = normalizeExternalPhotoUrl(p.photoUrl);
+      const imagenUrlVal = extUrl ? extUrl : (p.hasPhoto === true ? 'LOCAL_OK' : '');
       return {
         Codigo: String(p.codigo || '').trim().toUpperCase(),
         Producto: String(p.producto || '').trim(),
@@ -14942,13 +15221,14 @@ function exportSelectedModulesToExcel() {
         Costo: costo,
         Venta: venta,
         Ganancia_Unitaria: venta - costo,
-        Combos_Componentes: serializeComboComponentsForExcel(p)
+        Combos_Componentes: serializeComboComponentsForExcel(p),
+        Imagen_URL: imagenUrlVal
       };
     });
     const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{
-      Codigo: '', Producto: '', Tipo: 'PRODUCTO', Stock: 0, Costo: 0, Venta: 0, Ganancia_Unitaria: 0, Combos_Componentes: ''
+      Codigo: '', Producto: '', Tipo: 'PRODUCTO', Stock: 0, Costo: 0, Venta: 0, Ganancia_Unitaria: 0, Combos_Componentes: '', Imagen_URL: ''
     }]);
-    ws['!cols'] = [{ wch: 12 }, { wch: 36 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 16 }, { wch: 24 }];
+    ws['!cols'] = [{ wch: 12 }, { wch: 36 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 16 }, { wch: 24 }, { wch: 38 }];
     XLSX.utils.book_append_sheet(wb, ws, 'Inventario');
     exportedNames.push('Inventario');
   }
@@ -15156,6 +15436,18 @@ function buildExcelImportPlan(wb, selectedMods) {
         const comboRaw = get('Combos_Componentes', 'Componentes');
         const comboItems = isCombo ? parseComboComponentsFromExcel(comboRaw) : [];
 
+        const rawImgUrl = String(get('Imagen_URL', 'Imagen URL', 'ImagenUrl', 'URL_Imagen', 'Foto_URL') ?? '').trim();
+        const normalizedUrl = normalizeExternalPhotoUrl(rawImgUrl);
+        const isLocalOkMarker = rawImgUrl.toUpperCase() === 'LOCAL_OK';
+        let photoAction = 'PRESERVE';
+        let photoUrl = '';
+        if (normalizedUrl) {
+          photoAction = 'SET_URL';
+          photoUrl = normalizedUrl;
+        } else if (rawImgUrl && !isLocalOkMarker) {
+          plan.warnings.push(`Inventario fila ${idx + 2}: Imagen_URL ignorada (${rawCode || producto}). Usá http(s)://, LOCAL_OK o vacío.`);
+        }
+
         const codigo = existing ? existing.codigo : (rawCode || getNextProductCode(virtualInv));
         if (!existing) {
           virtualInv.push({ codigo, producto: producto || codigo });
@@ -15171,7 +15463,9 @@ function buildExcelImportPlan(wb, selectedMods) {
           stock,
           costo,
           venta,
-          comboItems
+          comboItems,
+          photoAction,
+          photoUrl
         });
       });
 
@@ -15524,7 +15818,7 @@ async function applyExcelImportPlan() {
   const nowTs = Date.now();
 
   if (plan.modules.inv) {
-    plan.modules.inv.items.forEach(item => {
+    for (const item of plan.modules.inv.items) {
       const idx = (db.inv || []).findIndex(p => String(p.codigo || '').trim().toUpperCase() === item.codigo);
       if (idx !== -1) {
         const cur = db.inv[idx];
@@ -15534,26 +15828,55 @@ async function applyExcelImportPlan() {
           cur.costo = item.costo;
         }
         cur.venta = item.venta;
+        cur.updatedAt = nowTs;
         if (item.isCombo && item.comboItems.length) {
           cur.isCombo = true;
           cur.components = item.comboItems;
         }
-        propagateProductChangesToCartsAndCombos(cur.codigo, cur);
+        if (item.photoAction === 'SET_URL' && item.photoUrl) {
+          const prevExtUrl = normalizeExternalPhotoUrl(cur.photoUrl);
+          const urlChanged = prevExtUrl !== item.photoUrl;
+          const cleanCode = String(cur.codigo || '').trim().toUpperCase();
+          if (urlChanged || !cur.thumb || cur.hasPhoto) {
+            const generatedThumb = await generateThumbFromExternalUrl(item.photoUrl);
+            if (generatedThumb) {
+              cur.thumb = generatedThumb;
+            } else if (urlChanged || cur.hasPhoto) {
+              cur.thumb = '';
+            }
+          }
+          cur.photoUrl = item.photoUrl;
+          if (cur.hasPhoto) {
+            cur.hasPhoto = false;
+            invPhotoCache.delete(cleanCode);
+            await idbDelete(MEDIA_STORE_PHOTOS, cleanCode);
+            enqueueMediaSync('INV::' + cleanCode, true);
+          }
+        }
+        propagateProductChangesToCartsAndCombos(cur.codigo, cur.codigo, cur.producto, cur.venta);
       } else {
         const newProd = {
           codigo: item.codigo,
           producto: item.producto,
           stock: item.stock,
           costo: item.costo,
-          venta: item.venta
+          venta: item.venta,
+          hasPhoto: false,
+          thumb: '',
+          updatedAt: nowTs
         };
         if (item.isCombo && item.comboItems.length) {
           newProd.isCombo = true;
           newProd.components = item.comboItems;
         }
+        if (item.photoAction === 'SET_URL' && item.photoUrl) {
+          newProd.photoUrl = item.photoUrl;
+          const generatedThumb = await generateThumbFromExternalUrl(item.photoUrl);
+          if (generatedThumb) newProd.thumb = generatedThumb;
+        }
         db.inv.unshift(newProd);
       }
-    });
+    }
     syncComboDerivedFields(db.inv);
   }
 

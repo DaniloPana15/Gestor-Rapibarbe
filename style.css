@@ -5747,6 +5747,62 @@ input:focus, select:focus, textarea:focus {
   gap: 12px;
 }
 
+.excel-io-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inv-bulk-photo-btn {
+  border-color: rgba(96, 165, 250, 0.36);
+}
+
+.inv-bulk-photo-summary {
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(59, 130, 246, 0.36);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.inv-bulk-photo-summary.is-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.inv-bulk-photo-summary.is-ok {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.inv-bulk-summary-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.inv-bulk-unmatched-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.inv-bulk-unmatched-item {
+  font-size: 11.5px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  color: #fde68a;
+  word-break: break-all;
+}
+
 .excel-io-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
