@@ -592,8 +592,14 @@ function loadConfig() {
   hasPendingCloudSave = localStorage.getItem(RAPIBARBE_DIRTY_KEY) === '1';
   loadDirtyMediaState();
   loadSyncedMediaRevs();
+  const localRev = Number(db?._sync?.rev) || 0;
+  const lastConfirmed = getLastConfirmedCloudRev();
+  if (lastConfirmed > 0 && localRev > 0 && lastConfirmed >= localRev && !hasRealUnsyncedMediaForFirebase()) {
+    hasPendingCloudSave = false;
+    try { localStorage.removeItem(RAPIBARBE_DIRTY_KEY); } catch (e) {}
+  }
   if (isFirebaseSignedIn()) {
-    cloudConnectionState = (hasPendingCloudSave || dirtyMediaMap.size > 0) ? 'pending' : 'connected';
+    cloudConnectionState = (hasPendingCloudSave || hasRealUnsyncedMediaForFirebase()) ? 'pending' : 'connected';
   } else {
     cloudConnectionState = 'disconnected';
   }
@@ -608,8 +614,10 @@ function loadConfig() {
     document.getElementById('gemini-key').value = config.geminiKey || '';
   }
   renderCloudStatusPanel();
-  if (isFirebaseSignedIn() && (hasPendingCloudSave || dirtyMediaMap.size > 0)) {
+  if (isFirebaseSignedIn() && hasPendingMainOrMediaSync()) {
     setSyncStatus('Pendiente de subir a Firebase...', 'pending');
+  } else if (isFirebaseSignedIn()) {
+    setSyncStatus('Sincronizado en tiempo real ✓', 'cloud');
   }
 }
 
@@ -946,6 +954,76 @@ function setLastConfirmedCloudRev(rev) {
   }
 }
 
+function isUserActivelyEditing() {
+  try {
+    const activeEl = document.activeElement;
+    if (activeEl) {
+      const tag = activeEl.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        const type = String(activeEl.type || '').toLowerCase();
+        if (type !== 'button' && type !== 'submit' && type !== 'reset') {
+          return true;
+        }
+      }
+    }
+    const modals = document.querySelectorAll('.modal-overlay');
+    for (let i = 0; i < modals.length; i++) {
+      const el = modals[i];
+      if (el && el.style.display && el.style.display !== 'none') {
+        return true;
+      }
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+window.isUserActivelyEditing = isUserActivelyEditing;
+
+function hasRealUnsyncedMediaForFirebase() {
+  if (dirtyMediaMap.size === 0) return false;
+  const items = db?._media?.items || {};
+  for (const [key, op] of dirtyMediaMap.entries()) {
+    const cloudItem = items[key];
+    if (op === 'DELETE') {
+      if (!cloudItem || !cloudItem.d) return true;
+    } else {
+      if (!cloudItem || cloudItem.d) return true;
+    }
+  }
+  return false;
+}
+window.hasRealUnsyncedMediaForFirebase = hasRealUnsyncedMediaForFirebase;
+
+function clearStaleLocalDirtyFlag(confirmedRev = 0) {
+  hasPendingCloudSave = false;
+  try {
+    localStorage.removeItem(RAPIBARBE_DIRTY_KEY);
+  } catch (e) {}
+
+  const revNum = Number(confirmedRev) || 0;
+  if (revNum > 0) {
+    setLastConfirmedCloudRev(revNum);
+    if (db && db._sync) {
+      db._sync.rev = Math.max(Number(db._sync.rev) || 0, revNum);
+    }
+  }
+
+  // Limpiar dirtyMediaMap para elementos que ya coinciden con db._media.items
+  if (dirtyMediaMap.size > 0 && db && db._media && db._media.items) {
+    for (const [key, op] of Array.from(dirtyMediaMap.entries())) {
+      const syncedItem = db._media.items[key];
+      if (op === 'DELETE' && syncedItem && syncedItem.d) {
+        dirtyMediaMap.delete(key);
+      } else if (op !== 'DELETE' && syncedItem && !syncedItem.d) {
+        dirtyMediaMap.delete(key);
+      }
+    }
+    saveDirtyMediaState();
+  }
+}
+window.clearStaleLocalDirtyFlag = clearStaleLocalDirtyFlag;
+
 function hasUnconfirmedLocalRevision() {
   const localRev = Number(db?._sync?.rev) || 0;
   const lastConfirmed = getLastConfirmedCloudRev();
@@ -953,7 +1031,20 @@ function hasUnconfirmedLocalRevision() {
 }
 
 function hasPendingMainOrMediaSync() {
-  return getPendingCloudSyncFlag() || dirtyMediaMap.size > 0 || hasUnconfirmedLocalRevision();
+  const localRev = Number(db?._sync?.rev) || 0;
+  const lastConfirmed = getLastConfirmedCloudRev();
+
+  // Si la revisión local ya fue confirmada o es menor/igual a la confirmada por la nube,
+  // limpiamos flags residuales huérfanos para evitar que bloqueen la descarga limpia o el estado verde
+  if (lastConfirmed > 0 && localRev > 0 && lastConfirmed >= localRev) {
+    if (hasPendingCloudSave || localStorage.getItem(RAPIBARBE_DIRTY_KEY) === '1') {
+      hasPendingCloudSave = false;
+      try { localStorage.removeItem(RAPIBARBE_DIRTY_KEY); } catch (e) {}
+    }
+    return hasRealUnsyncedMediaForFirebase();
+  }
+
+  return getPendingCloudSyncFlag() || hasRealUnsyncedMediaForFirebase() || hasUnconfirmedLocalRevision();
 }
 
 function clearStaleSyncLockIfNeeded(fromWake = false) {
@@ -2623,13 +2714,18 @@ window.onFirebaseSyncComplete = (rev) => {
   isSyncingNow = false;
   syncLockStartedAt = 0;
   syncPhase = '';
-  if (rev > 0) setLastConfirmedCloudRev(rev);
-  setPendingCloudSyncFlag(dirtyMediaMap.size > 0);
-  if (dirtyMediaMap.size > 0) {
+  const confirmedRev = Number(rev) || Number(db?._sync?.rev) || 0;
+  if (confirmedRev > 0) setLastConfirmedCloudRev(confirmedRev);
+
+  // Limpiar estado pendiente de forma limpia
+  clearStaleLocalDirtyFlag(confirmedRev);
+
+  if (hasRealUnsyncedMediaForFirebase()) {
     cloudConnectionState = 'pending';
     setSyncStatus('Subiendo archivos pendientes...', 'pending');
     renderCloudStatusPanel();
   } else {
+    // Estado verde estable
     markSyncSuccess('Sincronizado en tiempo real ✓');
   }
 };
@@ -2657,9 +2753,14 @@ window.onFirebaseRuntimeError = (info) => {
 };
 window.onFirebaseSyncStateChange = (status) => {
   if (status && status.signedIn) {
-    if (!status.isPushing && !hasPendingMainOrMediaSync()) {
-      cloudConnectionState = 'connected';
-      setSyncStatus('Sincronizado en tiempo real ✓', 'cloud');
+    if (!status.isPushing) {
+      if (hasPendingMainOrMediaSync()) {
+        cloudConnectionState = 'pending';
+        setSyncStatus('Pendiente de subir a Firebase...', 'pending');
+      } else {
+        cloudConnectionState = 'connected';
+        setSyncStatus('Sincronizado en tiempo real ✓', 'cloud');
+      }
     }
   } else {
     cloudConnectionState = 'disconnected';
@@ -2678,15 +2779,16 @@ window.applyRemoteDbFromFirebase = async (remoteRecord) => {
   await migrateLegacyInvPhotosToIdb();
   saveLocalDbSnapshot();
   const remoteRev = Number(db._sync?.rev) || 0;
-  if (remoteRev > 0) setLastConfirmedCloudRev(remoteRev);
-  setPendingCloudSyncFlag(dirtyMediaMap.size > 0);
+
+  // Descarga limpia: limpiar flags pendientes obsoletos en otros dispositivos
+  clearStaleLocalDirtyFlag(remoteRev);
+
   renderAll();
   if (purgedRemote > 0 && isFirebaseSignedIn() && window.RapibarbeFirebase) {
     window.RapibarbeFirebase.schedulePush(250);
   }
-  if (!hasPendingMainOrMediaSync()) {
-    markSyncSuccess('Sincronizado en tiempo real ✓');
-  }
+  // Estado verde estable
+  markSyncSuccess('Sincronizado en tiempo real ✓');
 };
 
 async function saveCloudConfig(e) {

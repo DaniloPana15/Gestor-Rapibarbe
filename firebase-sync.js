@@ -58,6 +58,15 @@ let retryPushTimer = null;
 let retryDelayMs = 4000;
 let suppressSnapshotApply = false;
 let lastQuotaErrorLink = '';
+let remoteApplyDebounceTimer = null;
+let lastAppliedRemoteRev = 0;
+
+function getMyDeviceId() {
+  if (typeof window.getDeviceId === 'function') {
+    return window.getDeviceId();
+  }
+  return localStorage.getItem('rapibarbe_device_id_v1') || 'WEB';
+}
 
 const initialLoaded = {
   meta: false,
@@ -653,6 +662,11 @@ function buildRemoteDbObject() {
 }
 
 function clearSubscriptions() {
+  if (remoteApplyDebounceTimer) {
+    clearTimeout(remoteApplyDebounceTimer);
+    remoteApplyDebounceTimer = null;
+  }
+  lastAppliedRemoteRev = 0;
   unsubscribers.forEach(unsub => {
     try { unsub(); } catch (e) {}
   });
@@ -671,6 +685,25 @@ function allInitialSnapshotsReady() {
   return Object.values(initialLoaded).every(Boolean);
 }
 
+function scheduleDebouncedRemoteApply(revToApply, delayMs = 350) {
+  if (remoteApplyDebounceTimer) {
+    clearTimeout(remoteApplyDebounceTimer);
+  }
+  remoteApplyDebounceTimer = setTimeout(async () => {
+    remoteApplyDebounceTimer = null;
+    if (!hasReconciledSession || suppressSnapshotApply || isPushingBatch) return;
+
+    // Menos redibujados: evitar pisar si el usuario está tipeando en un input o con modal abierto
+    if (typeof window.isUserActivelyEditing === 'function' && window.isUserActivelyEditing()) {
+      scheduleDebouncedRemoteApply(revToApply, 750);
+      return;
+    }
+
+    lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, revToApply);
+    await applyRemoteToLocalApp();
+  }, delayMs);
+}
+
 async function onInitialSnapshotsComplete() {
   if (hasReconciledSession || !currentUser || !currentUser.emailVerified) return;
   hasReconciledSession = true;
@@ -681,12 +714,14 @@ async function onInitialSnapshotsComplete() {
   const remoteHasData = hasAnyRecordsInRemote();
   const prevFbUid = localStorage.getItem(FIREBASE_UID_KEY) || '';
   const alreadyBootstrapped = prevFbUid === uid && localStorage.getItem(FIREBASE_BOOTSTRAP_KEY) === '1';
-  const hasPendingLocal = typeof window.hasPendingFirebaseOrMediaSync === 'function'
-    ? window.hasPendingFirebaseOrMediaSync()
-    : false;
 
+  const remoteRev = Number(remoteDocs.meta && remoteDocs.meta.rev) || 0;
+  const localRev = Number(localDb && localDb._sync && localDb._sync.rev) || 0;
+
+  lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, remoteRev);
+
+  // 1. Migración inicial si la nube está vacía y el cliente tiene datos locales
   if (!remoteHasData && localHasData) {
-    // First-time migration from JSONBin/localStorage into Firestore
     if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
       await window.autoEnqueueUnsyncedLocalMedia();
     }
@@ -699,29 +734,10 @@ async function onInitialSnapshotsComplete() {
     return;
   }
 
-  if (remoteHasData && (!localHasData || (!hasPendingLocal && alreadyBootstrapped))) {
-    // Remote is authoritative
-    await applyRemoteToLocalApp();
-    localStorage.setItem(FIREBASE_UID_KEY, uid);
-    localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
-    return;
-  }
-
-  if (remoteHasData && localHasData) {
-    // Both have data and this device has unsynced local changes or just switched from JSONBin
-    if (!alreadyBootstrapped || hasPendingLocal) {
-      mergeLocalAndRemoteIntoLocalDb(localDb);
-      snapshotKnownIdsFromDb(localDb);
-      if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
-        await window.autoEnqueueUnsyncedLocalMedia();
-      }
-      await pushLocalDbToFirestore(false);
-      localStorage.setItem(FIREBASE_UID_KEY, uid);
-      localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
-      if (!alreadyBootstrapped && typeof window.showToast === 'function') {
-        window.showToast('☁️ Datos combinados y sincronizados con Firebase ✓');
-      }
-      return;
+  // 2. La nube tiene datos y el dispositivo local no tiene nada
+  if (remoteHasData && !localHasData) {
+    if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+      window.clearStaleLocalDirtyFlag(remoteRev);
     }
     await applyRemoteToLocalApp();
     localStorage.setItem(FIREBASE_UID_KEY, uid);
@@ -729,9 +745,62 @@ async function onInitialSnapshotsComplete() {
     return;
   }
 
-  // Both empty
+  // 3. Ambos tienen datos: comparación de revisiones para evitar que un flag viejo bloquee la descarga limpia
+  if (remoteHasData && localHasData) {
+    // 3a. Si la nube es estrictamente más reciente que la base local, la nube manda
+    if (remoteRev > localRev) {
+      if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+        window.clearStaleLocalDirtyFlag(remoteRev);
+      }
+      await applyRemoteToLocalApp();
+      localStorage.setItem(FIREBASE_UID_KEY, uid);
+      localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+      return;
+    }
+
+    // 3b. Si la nube y local están en la misma revisión
+    if (remoteRev === localRev) {
+      const hasRealUnsyncedMedia = typeof window.hasRealUnsyncedMediaForFirebase === 'function'
+        ? window.hasRealUnsyncedMediaForFirebase()
+        : false;
+
+      if (hasRealUnsyncedMedia) {
+        await pushLocalDbToFirestore(false);
+        localStorage.setItem(FIREBASE_UID_KEY, uid);
+        localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+        return;
+      }
+
+      if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+        window.clearStaleLocalDirtyFlag(remoteRev);
+      }
+      await applyRemoteToLocalApp();
+      localStorage.setItem(FIREBASE_UID_KEY, uid);
+      localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+      return;
+    }
+
+    // 3c. localRev > remoteRev: este dispositivo tiene cambios locales pendientes más nuevos que la nube
+    mergeLocalAndRemoteIntoLocalDb(localDb);
+    snapshotKnownIdsFromDb(localDb);
+    if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
+      await window.autoEnqueueUnsyncedLocalMedia();
+    }
+    await pushLocalDbToFirestore(false);
+    localStorage.setItem(FIREBASE_UID_KEY, uid);
+    localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+    if (!alreadyBootstrapped && typeof window.showToast === 'function') {
+      window.showToast('☁️ Datos combinados y sincronizados con Firebase ✓');
+    }
+    return;
+  }
+
+  // 4. Ambos vacíos
   localStorage.setItem(FIREBASE_UID_KEY, uid);
   localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+  if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+    window.clearStaleLocalDirtyFlag(0);
+  }
   if (typeof window.onFirebaseSyncComplete === 'function') {
     window.onFirebaseSyncComplete(0);
   }
@@ -766,6 +835,10 @@ function mergeLocalAndRemoteIntoLocalDb(localDb) {
 
 async function applyRemoteToLocalApp() {
   const mergedRemote = buildRemoteDbObject();
+  const remoteRev = Number(mergedRemote?._sync?.rev) || Number(remoteDocs.meta?.rev) || 0;
+  if (remoteRev > 0) {
+    lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, remoteRev);
+  }
   if (typeof window.applyRemoteDbFromFirebase === 'function') {
     await window.applyRemoteDbFromFirebase(mergedRemote);
   }
@@ -782,23 +855,34 @@ function attachRealtimeListeners(user) {
 
   const uid = user.uid;
 
-  // Listen to meta/syncState document
+  // 1. Escuchar meta/syncState: orquesta las actualizaciones de UI entre dispositivos
   const metaPath = `users/${uid}/meta/syncState`;
   const metaUnsub = onSnapshot(
     doc(firestoreDb, 'users', uid, 'meta', 'syncState'),
     (snap) => {
-      remoteDocs.meta = snap.exists() ? snap.data() : null;
+      const metaData = snap.exists() ? snap.data() : null;
+      remoteDocs.meta = metaData;
       const wasReady = allInitialSnapshotsReady();
       initialLoaded.meta = true;
+
       if (!wasReady && allInitialSnapshotsReady()) {
         onInitialSnapshotsComplete();
-      } else if (hasReconciledSession && !suppressSnapshotApply && !isPushingBatch && !snap.metadata.hasPendingWrites) {
-        const hasPendingLocal = typeof window.hasPendingFirebaseOrMediaSync === 'function'
-          ? window.hasPendingFirebaseOrMediaSync()
-          : false;
-        if (!hasPendingLocal) {
-          applyRemoteToLocalApp();
-        }
+        return;
+      }
+
+      if (!hasReconciledSession || suppressSnapshotApply || isPushingBatch || snap.metadata.hasPendingWrites || !metaData) {
+        return;
+      }
+
+      const remoteRev = Number(metaData.rev) || 0;
+      const remoteDevice = String(metaData.deviceId || '').trim();
+      const myDevice = getMyDeviceId();
+      const localRev = Number(getLocalDbSnapshot()?._sync?.rev) || 0;
+      const isFromAnotherDevice = (remoteDevice && remoteDevice !== myDevice) || (!remoteDevice && remoteRev > localRev);
+
+      // Solo aplicamos/redibujamos la UI cuando cambie meta/syncState.rev originado por OTRO deviceId
+      if (remoteRev > 0 && isFromAnotherDevice && remoteRev > lastAppliedRemoteRev) {
+        scheduleDebouncedRemoteApply(remoteRev, 350);
       }
     },
     (error) => {
@@ -807,7 +891,7 @@ function attachRealtimeListeners(user) {
   );
   unsubscribers.push(metaUnsub);
 
-  // Listen to each data collection with owner-scoped where clause (Pillar 8)
+  // 2. Escuchar cada colección de datos: actualiza snapshots en memoria SIN redibujados constantes
   for (const colName of COLLECTION_NAMES) {
     const colPath = `users/${uid}/${colName}`;
     const q = query(collection(firestoreDb, 'users', uid, colName), where('ownerId', '==', uid));
@@ -823,14 +907,9 @@ function attachRealtimeListeners(user) {
         initialLoaded[colName] = true;
         if (!wasReady && allInitialSnapshotsReady()) {
           onInitialSnapshotsComplete();
-        } else if (hasReconciledSession && !suppressSnapshotApply && !isPushingBatch && !snapshot.metadata.hasPendingWrites) {
-          const hasPendingLocal = typeof window.hasPendingFirebaseOrMediaSync === 'function'
-            ? window.hasPendingFirebaseOrMediaSync()
-            : false;
-          if (!hasPendingLocal) {
-            applyRemoteToLocalApp();
-          }
         }
+        // Nota: en ejecución normal no se llama a applyRemoteToLocalApp() por cada colección,
+        // evitando redibujados en cascada. La aplicación global es coordinada por meta/syncState.
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, colPath);
@@ -1119,6 +1198,7 @@ export async function pushLocalDbToFirestore(isAuto = true) {
       retryPushTimer = null;
     }
 
+    lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, revBeforeSend);
     if (typeof window.onFirebaseSyncComplete === 'function') {
       window.onFirebaseSyncComplete(revBeforeSend);
     }
@@ -1242,14 +1322,23 @@ export async function forceSyncNow() {
   if (!currentUser || !currentUser.emailVerified) {
     return false;
   }
-  const hasPendingLocal = typeof window.hasPendingFirebaseOrMediaSync === 'function'
-    ? window.hasPendingFirebaseOrMediaSync()
-    : false;
-  if (hasPendingLocal || !hasAnyRecordsInRemote()) {
-    return await pushLocalDbToFirestore(false);
+  const localDb = getLocalDbSnapshot();
+  const remoteHasData = hasAnyRecordsInRemote();
+  const remoteRev = Number(remoteDocs.meta && remoteDocs.meta.rev) || 0;
+  const localRev = Number(localDb && localDb._sync && localDb._sync.rev) || 0;
+
+  // Si la nube tiene datos y es igual o más reciente, descargamos limpiamente
+  // evitando que flags viejos bloqueen la aplicación de los datos más recientes
+  if (remoteHasData && remoteRev >= localRev) {
+    if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+      window.clearStaleLocalDirtyFlag(remoteRev);
+    }
+    await applyRemoteToLocalApp();
+    return true;
   }
-  await applyRemoteToLocalApp();
-  return true;
+
+  // Si este dispositivo tiene cambios locales estrictamente más recientes o la nube está vacía, subimos
+  return await pushLocalDbToFirestore(false);
 }
 
 export function getPublicStatus() {
