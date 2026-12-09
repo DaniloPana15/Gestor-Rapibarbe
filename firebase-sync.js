@@ -60,6 +60,8 @@ let suppressSnapshotApply = false;
 let lastQuotaErrorLink = '';
 let remoteApplyDebounceTimer = null;
 let lastAppliedRemoteRev = 0;
+let permanentErrorRetryCount = 0;
+const MAX_PERMANENT_ERROR_RETRIES = 2;
 
 function getMyDeviceId() {
   if (typeof window.getDeviceId === 'function') {
@@ -118,6 +120,54 @@ function notifyAppUi() {
   }
 }
 
+function classifyFirestoreError(error) {
+  const rawMsg = error instanceof Error ? error.message : String(error || '');
+  const code = error && error.code ? String(error.code).toLowerCase() : '';
+  const lower = (code + ' ' + rawMsg).toLowerCase();
+
+  if (lower.includes('email_verified') || lower.includes('email not verified') || lower.includes('email-not-verified')) {
+    return {
+      kind: 'auth',
+      code: 'email_verified',
+      userMessage: 'email_verified: Tu cuenta Google no tiene el correo verificado para sincronizar.'
+    };
+  }
+  if (lower.includes('unauthorized-domain') || lower.includes('unauthorized_domain') || lower.includes('auth/domain')) {
+    const host = (typeof window !== 'undefined' && window.location && window.location.hostname) ? window.location.hostname : 'este dominio';
+    return {
+      kind: 'auth',
+      code: 'auth/domain',
+      userMessage: `auth/domain: El dominio "${host}" no está autorizado en Firebase Auth.`
+    };
+  }
+  if (lower.includes('resource-exhausted') || lower.includes('resource_exhausted') || lower.includes('quota exceeded') || lower.includes('free daily')) {
+    return {
+      kind: 'quota',
+      code: 'resource-exhausted',
+      userMessage: 'resource-exhausted: Se alcanzó el límite diario gratuito de Firebase Firestore. Se reinicia mañana.'
+    };
+  }
+  if (lower.includes('permission-denied') || lower.includes('permission_denied') || lower.includes('missing or insufficient permissions')) {
+    return {
+      kind: 'permission',
+      code: 'permission-denied',
+      userMessage: `permission-denied: Permiso denegado por las reglas de Firestore (${rawMsg.slice(0, 140)}).`
+    };
+  }
+  if (lower.includes('invalid-argument') || lower.includes('invalid_argument') || lower.includes('validation') || lower.includes('nested entity')) {
+    return {
+      kind: 'schema',
+      code: 'invalid-argument',
+      userMessage: `invalid-argument: Documento con formato inválido (${rawMsg.slice(0, 140)}).`
+    };
+  }
+  return {
+    kind: 'network',
+    code: code || 'network',
+    userMessage: rawMsg || 'Error de conexión con Firebase.'
+  };
+}
+
 export function handleFirestoreError(error, operationType, path) {
   const errMsg = error instanceof Error ? error.message : String(error || 'Unknown Firestore error');
   const user = auth ? auth.currentUser : null;
@@ -142,21 +192,24 @@ export function handleFirestoreError(error, operationType, path) {
 
   console.error('Firestore Error: ', JSON.stringify(errInfo));
 
-  if (errMsg.includes('Quota exceeded') && firebaseConfig) {
-    if (errMsg.includes('Free daily read units per project')) {
+  const classified = classifyFirestoreError(error);
+  if (classified.kind === 'quota' && firebaseConfig) {
+    if (errMsg.includes('Free daily read units per project') || errMsg.includes('Free daily')) {
       lastQuotaErrorLink = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
     }
     if (typeof window.onFirebaseRuntimeError === 'function') {
       window.onFirebaseRuntimeError({
         kind: 'quota',
-        message: 'Se alcanzó el límite diario gratuito de Firebase Firestore. Se reinicia mañana.',
+        code: classified.code,
+        message: classified.userMessage,
         upgradeLink: lastQuotaErrorLink
       });
     }
   } else if (typeof window.onFirebaseRuntimeError === 'function') {
     window.onFirebaseRuntimeError({
-      kind: /permission/i.test(errMsg) ? 'permission' : 'network',
-      message: errMsg,
+      kind: classified.kind,
+      code: classified.code,
+      message: classified.userMessage,
       upgradeLink: ''
     });
   }
@@ -249,35 +302,37 @@ function extractIdTimestamp(idStr, fallback = 0) {
   return fallback;
 }
 
-function sanitizeJsonValue(val, depth = 0) {
+function sanitizeJsonValue(val, depth = 0, maxKeys = 60) {
   if (depth > 5) return null;
   if (val === null || val === undefined) return '';
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.toISOString() : '';
   if (typeof val === 'string') return strClamp(val, 4000);
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
   if (typeof val === 'boolean') return val;
   if (Array.isArray(val)) {
-    return val.slice(0, 200).map(item => sanitizeJsonValue(item, depth + 1));
+    return val.slice(0, 200).map(item => sanitizeJsonValue(item, depth + 1, 60));
   }
   if (typeof val === 'object') {
     const out = {};
-    const keys = Object.keys(val).slice(0, 60);
+    const keys = Object.keys(val).slice(0, maxKeys);
     for (const k of keys) {
       if (val[k] === undefined || typeof val[k] === 'function') continue;
-      out[k] = sanitizeJsonValue(val[k], depth + 1);
+      out[strClamp(k, 128)] = sanitizeJsonValue(val[k], depth + 1, 60);
     }
     return out;
   }
-  return String(val);
+  return strClamp(String(val), 4000);
 }
 
 function sanitizeLineItems(items, maxItems = 200) {
   if (!Array.isArray(items)) return [];
   return items.slice(0, maxItems).map(it => {
-    if (!it || typeof it !== 'object') return { producto: strClamp(it, 200), qty: 1, precio: 0 };
+    if (!it || typeof it !== 'object') return { producto: strClamp(it || 'Producto', 200), qty: 1, precio: 0 };
+    const cleanQty = Math.max(1, Math.round(numNonNeg(it.qty, 1)));
     const clean = {
       codigo: strClamp(it.codigo || '', 128),
-      producto: strClamp(it.producto || it.name || 'Producto', 220),
-      qty: Math.max(1, Number(it.qty) || 1),
+      producto: strClamp(String(it.producto || it.name || 'Producto').trim() || 'Producto', 220),
+      qty: cleanQty,
       precio: numNonNeg(it.precio, 0)
     };
     if (it.promoTag) clean.promoTag = strClamp(it.promoTag, 80);
@@ -290,8 +345,22 @@ function sanitizeComboComponents(components) {
   return components.slice(0, 100).map(c => ({
     codigo: strClamp(c && c.codigo ? c.codigo : '', 128).toUpperCase(),
     producto: strClamp(c && c.producto ? c.producto : '', 220).toUpperCase(),
-    qty: Math.max(1, Math.round(Number(c && c.qty) || 1))
+    qty: Math.max(1, Math.round(numNonNeg(c && c.qty, 1)))
   }));
+}
+
+function sanitizeMediaItemsMap(rawMap) {
+  const out = {};
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
+  const entries = Object.entries(rawMap).slice(0, 2000);
+  for (const [k, v] of entries) {
+    const cleanKey = strClamp(String(k || '').trim(), 160);
+    if (!cleanKey || !v || typeof v !== 'object') continue;
+    const item = { r: numNonNeg(v.r, 0) };
+    if (v.d) item.d = 1;
+    out[cleanKey] = item;
+  }
+  return out;
 }
 
 function stripTsFieldsForComparison(obj) {
@@ -360,12 +429,14 @@ function normalizeInvoiceBrandSafe(emp) {
 }
 
 function serializeEntity(colName, item, uid, docId) {
+  const safeUid = toSafeDocId(uid, 'USR');
   if (colName === 'clients') {
     const cleanId = toSafeDocId(docId || item.id, 'CLI');
     const cAt = numNonNeg(item.createdAt, extractIdTimestamp(cleanId, 0));
+    const barberiaVal = strClamp(String(item.barberia ?? '').trim() || 'SIN NOMBRE', 160);
     return {
       id: cleanId,
-      barberia: strClamp(String(item.barberia || 'SIN NOMBRE').trim() || 'SIN NOMBRE', 160),
+      barberia: barberiaVal,
       barbero: strClamp(item.barbero || '', 160),
       zona: strClamp(item.zona || '', 120),
       ruta: strClamp(item.ruta || 'A DEFINIR', 80),
@@ -376,7 +447,7 @@ function serializeEntity(colName, item, uid, docId) {
       notas: strClamp(item.notas || '', 1000),
       createdAt: cAt,
       updatedAt: numNonNeg(item.updatedAt, cAt),
-      ownerId: uid
+      ownerId: safeUid
     };
   }
   if (colName === 'movs') {
@@ -396,7 +467,7 @@ function serializeEntity(colName, item, uid, docId) {
       items: sanitizeLineItems(item.items, 200),
       createdAt: cAt,
       updatedAt: numNonNeg(item.updatedAt, cAt),
-      ownerId: uid
+      ownerId: safeUid
     };
     if (item.invoiceId) out.invoiceId = strClamp(item.invoiceId, 128);
     if (item.invoiceNumero) out.invoiceNumero = strClamp(item.invoiceNumero, 120);
@@ -410,17 +481,19 @@ function serializeEntity(colName, item, uid, docId) {
     return out;
   }
   if (colName === 'inv') {
-    const codigo = strClamp(String(item.codigo || docId || 'ART').trim() || 'ART', 128);
-    const cleanId = toSafeDocId(docId || codigo, 'ART');
-    let stockNum = Math.round(Number(item.stock) || 0);
+    const cleanId = toSafeDocId(docId || item.codigo, 'ART');
+    const codigo = strClamp(String(item.codigo || cleanId || 'ART').trim() || 'ART', 128);
+    const rawStockNum = Number(item.stock);
+    let stockNum = Number.isFinite(rawStockNum) ? Math.round(rawStockNum) : 0;
     if (stockNum < -100000) stockNum = -100000;
     if (stockNum > 10000000) stockNum = 10000000;
     const thumbRaw = typeof item.thumb === 'string' && item.thumb.length <= 4500 ? item.thumb : '';
     const photoUrlRaw = normalizeHttpUrlSafe(item.photoUrl);
+    const prodName = strClamp(String(item.producto ?? '').trim() || 'ARTICULO', 220);
     const out = {
       id: cleanId,
       codigo,
-      producto: strClamp(String(item.producto || codigo).trim() || codigo, 220),
+      producto: prodName,
       stock: stockNum,
       costo: numNonNeg(item.costo, 0),
       venta: numNonNeg(item.venta, 0),
@@ -429,7 +502,7 @@ function serializeEntity(colName, item, uid, docId) {
       isCombo: Boolean(item.isCombo || (Array.isArray(item.components) && item.components.length > 0)),
       components: sanitizeComboComponents(item.components),
       updatedAt: numNonNeg(item.updatedAt, 0),
-      ownerId: uid
+      ownerId: safeUid
     };
     if (photoUrlRaw) out.photoUrl = photoUrlRaw;
     return out;
@@ -453,7 +526,7 @@ function serializeEntity(colName, item, uid, docId) {
       notas: strClamp(item.notas || '', 2000),
       createdAt: cAt,
       updatedAt: numNonNeg(item.updatedAt, cAt),
-      ownerId: uid
+      ownerId: safeUid
     };
     const costoTotal = optFiniteNum(item.costoTotal, 0, 1000000000);
     const gananciaEstimada = optFiniteNum(item.gananciaEstimada, -100000000, 100000000);
@@ -469,20 +542,22 @@ function serializeEntity(colName, item, uid, docId) {
     const tags = Array.isArray(item.tags)
       ? item.tags.slice(0, 20).map(t => strClamp(t, 60)).filter(Boolean)
       : [];
-    const imgCount = Math.min(15, Math.max(0, Math.round(Number(item.imageCount) || 0)));
+    const rawImgCount = Number(item.imageCount);
+    const imgCount = Math.min(15, Math.max(0, Number.isFinite(rawImgCount) ? Math.round(rawImgCount) : 0));
+    const descRaw = item.desc !== undefined ? item.desc : (item.notas || '');
     return {
       id: cleanId,
       fecha: strClamp(item.fecha || '', 32),
       categoria: normalizeTaskCategorySafe(item.categoria),
       tags,
-      titulo: strClamp(String(item.titulo || 'Sin título').trim() || 'Sin título', 240),
-      desc: strClamp(item.desc || '', 4000),
+      titulo: strClamp(String(item.titulo ?? '').trim() || 'Sin título', 240),
+      desc: strClamp(descRaw || '', 4000),
       hasImages: Boolean(item.hasImages),
       imageCount: imgCount,
       done: Boolean(item.done),
       createdAt: cAt,
       updatedAt: numNonNeg(item.updatedAt, cAt),
-      ownerId: uid
+      ownerId: safeUid
     };
   }
   if (colName === 'invoices') {
@@ -511,7 +586,7 @@ function serializeEntity(colName, item, uid, docId) {
       fileSize: numNonNeg(item.fileSize, 0),
       createdAt: cAt,
       updatedAt: numNonNeg(item.updatedAt, cAt),
-      ownerId: uid
+      ownerId: safeUid
     };
   }
   if (colName === 'trash') {
@@ -521,18 +596,18 @@ function serializeEntity(colName, item, uid, docId) {
     const allowedTypes = ['CLIENT', 'PRODUCT', 'TASK', 'MOVEMENT', 'ORDER', 'INVOICE'];
     const rawType = String(item.type || '').toUpperCase();
     const cleanType = allowedTypes.includes(rawType) ? rawType : 'CLIENT';
-    const rawData = item.data && typeof item.data === 'object' ? sanitizeJsonValue(item.data, 1) : {};
-    const rawMeta = item.meta && typeof item.meta === 'object' ? sanitizeJsonValue(item.meta, 1) : {};
+    const rawData = item.data && typeof item.data === 'object' ? sanitizeJsonValue(item.data, 1, 60) : {};
+    const rawMeta = item.meta && typeof item.meta === 'object' ? sanitizeJsonValue(item.meta, 1, 30) : {};
     return {
       trashId: cleanId,
       type: cleanType,
-      title: strClamp(item.title || 'Elemento borrado', 240),
+      title: strClamp(String(item.title ?? '').trim() || 'Elemento borrado', 240),
       subtitle: strClamp(item.subtitle || '', 300),
       deletedAt: delAt,
       expiresAt: expAt,
       data: (rawData && typeof rawData === 'object' && !Array.isArray(rawData)) ? rawData : {},
       meta: (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) ? rawMeta : {},
-      ownerId: uid
+      ownerId: safeUid
     };
   }
   return null;
@@ -565,14 +640,28 @@ function serializeMediaDoc(mediaKey, payload, uid) {
     previewText: strClamp(payload.previewText || '', 20000),
     previewTableHtml: strClamp(payload.previewTableHtml || '', 30000),
     updatedAt: numNonNeg(payload.updatedAt, Date.now()),
-    ownerId: uid
+    ownerId: toSafeDocId(uid, 'USR')
   };
 }
 
 async function ensureWorkspaceDoc(user, rev = 0) {
   if (!firestoreDb || !user || !user.uid) return false;
-  const uid = user.uid;
+  const uid = toSafeDocId(user.uid, 'USR');
   const userPath = `users/${uid}`;
+  if (!user.emailVerified) {
+    const err = new Error('email_verified: El correo de Google no está verificado.');
+    err.code = 'auth/email-not-verified';
+    if (typeof window.onFirebaseRuntimeError === 'function') {
+      window.onFirebaseRuntimeError({
+        kind: 'auth',
+        code: 'email_verified',
+        message: 'email_verified: Tu cuenta Google no tiene correo verificado para sincronizar.',
+        upgradeLink: ''
+      });
+    }
+    throw err;
+  }
+
   const userRef = doc(firestoreDb, 'users', uid);
   const deviceId = typeof window.getDeviceId === 'function' ? window.getDeviceId() : 'WEB';
   try {
@@ -599,6 +688,16 @@ async function ensureWorkspaceDoc(user, rev = 0) {
     workspaceReady = true;
     return true;
   } catch (error) {
+    const classified = classifyFirestoreError(error);
+    console.error('ensureWorkspaceDoc failed:', classified.code, error);
+    if (typeof window.onFirebaseRuntimeError === 'function') {
+      window.onFirebaseRuntimeError({
+        kind: classified.kind,
+        code: classified.code,
+        message: `${classified.code}: ${classified.userMessage}`,
+        upgradeLink: ''
+      });
+    }
     handleFirestoreError(error, OperationType.WRITE, userPath);
     return false;
   }
@@ -920,30 +1019,93 @@ function attachRealtimeListeners(user) {
 }
 
 async function commitOperationsInBatches(ops) {
-  if (!ops.length) return;
+  const result = { succeededOps: [], skippedOps: [], metaFailed: false, globalError: null };
+  if (!ops.length) return result;
+
   for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
     const slice = ops.slice(i, i + MAX_BATCH_OPS);
     const batch = writeBatch(firestoreDb);
     for (const op of slice) {
       if (op.type === 'set') {
-        batch.set(op.ref, op.data);
+        if (op.merge) {
+          batch.set(op.ref, op.data, { merge: true });
+        } else {
+          batch.set(op.ref, op.data);
+        }
       } else if (op.type === 'update') {
         batch.update(op.ref, op.data);
       } else if (op.type === 'delete') {
         batch.delete(op.ref);
       }
     }
+
     try {
       await batch.commit();
-    } catch (error) {
-      const samplePath = slice[0] ? slice[0].path : 'batch';
-      handleFirestoreError(error, OperationType.WRITE, samplePath);
+      result.succeededOps.push(...slice);
+    } catch (batchErr) {
+      const batchMsg = batchErr instanceof Error ? batchErr.message : String(batchErr || '');
+      console.warn('Lote Firestore falló; aislando operaciones individualmente:', batchMsg);
+
+      for (const op of slice) {
+        try {
+          if (op.type === 'set') {
+            if (op.merge) {
+              await setDoc(op.ref, op.data, { merge: true });
+            } else {
+              await setDoc(op.ref, op.data);
+            }
+          } else if (op.type === 'update') {
+            await updateDoc(op.ref, op.data);
+          } else if (op.type === 'delete') {
+            await deleteDoc(op.ref);
+          }
+          result.succeededOps.push(op);
+        } catch (singleErr) {
+          const singleMsg = singleErr instanceof Error ? singleErr.message : String(singleErr || '');
+          if (op.createFallbackData && /not-found/i.test(singleMsg)) {
+            try {
+              await setDoc(op.ref, op.createFallbackData);
+              result.succeededOps.push(op);
+              continue;
+            } catch (createErr) {
+              const createMsg = createErr instanceof Error ? createErr.message : String(createErr || '');
+              console.warn('Documento omitido por validación:', op.path, createMsg);
+              result.skippedOps.push({ op, error: createErr, classified: classifyFirestoreError(createErr) });
+              continue;
+            }
+          }
+
+          const classified = classifyFirestoreError(singleErr);
+          if (op.isMeta) {
+            result.metaFailed = true;
+            result.globalError = singleErr;
+            console.warn('Error al actualizar meta/syncState:', op.path, singleMsg);
+          } else if (classified.kind === 'quota' || classified.kind === 'network' || classified.kind === 'auth') {
+            result.globalError = singleErr;
+            result.skippedOps.push({ op, error: singleErr, classified });
+            console.warn('Operación detenida por estado de red/auth/cuota:', op.path, singleMsg);
+          } else {
+            result.skippedOps.push({ op, error: singleErr, classified });
+            console.warn('Documento omitido por validación:', op.path, singleMsg);
+          }
+        }
+      }
     }
   }
+
+  return result;
 }
 
 export async function pushLocalDbToFirestore(isAuto = true) {
   if (!firestoreDb || !currentUser || !currentUser.emailVerified) {
+    if (currentUser && !currentUser.emailVerified && typeof window.onFirebaseRuntimeError === 'function') {
+      window.onFirebaseRuntimeError({
+        kind: 'auth',
+        code: 'email_verified',
+        message: 'email_verified: Tu cuenta Google no tiene el correo verificado para sincronizar.',
+        upgradeLink: ''
+      });
+    }
     notifyAppUi();
     return false;
   }
@@ -956,6 +1118,15 @@ export async function pushLocalDbToFirestore(isAuto = true) {
   if (pushDebounceTimer) {
     clearTimeout(pushDebounceTimer);
     pushDebounceTimer = null;
+  }
+
+  if (!isAuto) {
+    permanentErrorRetryCount = 0;
+    retryDelayMs = 4000;
+    if (retryPushTimer) {
+      clearTimeout(retryPushTimer);
+      retryPushTimer = null;
+    }
   }
 
   const localDb = getLocalDbSnapshot();
@@ -971,14 +1142,14 @@ export async function pushLocalDbToFirestore(isAuto = true) {
   let success = false;
 
   try {
-    const revBeforeSend = Number(localDb._sync && localDb._sync.rev) || Date.now();
+    const revBeforeSend = numNonNeg(localDb._sync && localDb._sync.rev, Date.now()) || Date.now();
     await ensureWorkspaceDoc(currentUser, revBeforeSend);
 
     // 1. Flush any dirty media documents first and track updated mediaItems map
-    const currentMediaItems = {
+    const currentMediaItems = sanitizeMediaItemsMap({
       ...(remoteDocs.meta && remoteDocs.meta.mediaItems ? remoteDocs.meta.mediaItems : {}),
       ...(localDb._media && localDb._media.items ? localDb._media.items : {})
-    };
+    });
 
     if (typeof window.getDirtyMediaEntriesForFirebase === 'function') {
       const mediaEntries = window.getDirtyMediaEntriesForFirebase();
@@ -993,7 +1164,11 @@ export async function pushLocalDbToFirestore(isAuto = true) {
             await deleteDoc(mediaRef);
           } catch (error) {
             if (!String(error && error.message || '').includes('not-found')) {
-              handleFirestoreError(error, OperationType.DELETE, mediaPath);
+              const mediaErrCls = classifyFirestoreError(error);
+              if (mediaErrCls.kind === 'quota' || mediaErrCls.kind === 'network' || mediaErrCls.kind === 'auth') {
+                handleFirestoreError(error, OperationType.DELETE, mediaPath);
+              }
+              console.warn('Documento omitido por validación:', mediaPath, error.message || error);
             }
           }
           currentMediaItems[mediaKey] = { r: delRev, d: 1 };
@@ -1041,7 +1216,15 @@ export async function pushLocalDbToFirestore(isAuto = true) {
               });
             }
           } catch (error) {
-            handleFirestoreError(error, OperationType.WRITE, mediaPath);
+            const mediaErrCls = classifyFirestoreError(error);
+            if (mediaErrCls.kind === 'quota' || mediaErrCls.kind === 'network' || mediaErrCls.kind === 'auth') {
+              handleFirestoreError(error, OperationType.WRITE, mediaPath);
+            }
+            console.warn('Documento omitido por validación:', mediaPath, error.message || error);
+            if (typeof window.markMediaKeySyncedInFirebase === 'function') {
+              window.markMediaKeySyncedInFirebase(mediaKey, 0, false, true);
+            }
+            continue;
           }
           const mediaRev = Number(docData.updatedAt) || Date.now();
           currentMediaItems[mediaKey] = { r: mediaRev };
@@ -1053,7 +1236,7 @@ export async function pushLocalDbToFirestore(isAuto = true) {
     }
 
     if (localDb._media) {
-      localDb._media.items = currentMediaItems;
+      localDb._media.items = sanitizeMediaItemsMap(currentMediaItems);
     }
 
     // 2. Differential batch ops across all 7 collections
@@ -1079,6 +1262,7 @@ export async function pushLocalDbToFirestore(isAuto = true) {
         if (!existingRemote) {
           batchOps.push({
             type: 'set',
+            merge: false,
             path: docPath,
             ref,
             data: {
@@ -1092,21 +1276,44 @@ export async function pushLocalDbToFirestore(isAuto = true) {
           });
         } else if (colName !== 'trash') {
           // Trash is write-once immutable; only diff non-trash docs
+          // Preservar createdAt inmutable del documento remoto si existe para no violar affectedKeys()
+          if (
+            colName !== 'inv' &&
+            existingRemote.createdAt !== undefined &&
+            Number.isFinite(Number(existingRemote.createdAt)) &&
+            Number(existingRemote.createdAt) >= 0
+          ) {
+            serialized.createdAt = Number(existingRemote.createdAt);
+          }
+
           const cleanRemote = stripTsFieldsForComparison(existingRemote);
           if (!stableEqual(serialized, cleanRemote)) {
-            const updateFields = { ...serialized };
-            delete updateFields.id;
-            delete updateFields.ownerId;
-            delete updateFields.fsCreatedAt;
-            if (colName === 'inv' && existingRemote && typeof existingRemote.photoUrl === 'string' && existingRemote.photoUrl !== '' && !('photoUrl' in updateFields)) {
-              updateFields.photoUrl = '';
+            const hasRealFsCreatedAt = Boolean(
+              existingRemote.fsCreatedAt &&
+              typeof existingRemote.fsCreatedAt === 'object' &&
+              (typeof existingRemote.fsCreatedAt.toMillis === 'function' || typeof existingRemote.fsCreatedAt.seconds === 'number')
+            );
+            const mergeData = {
+              ...serialized,
+              fsUpdatedAt: serverTimestamp()
+            };
+            if (hasRealFsCreatedAt) {
+              mergeData.fsCreatedAt = existingRemote.fsCreatedAt;
             }
-            updateFields.fsUpdatedAt = serverTimestamp();
+            if (colName === 'inv' && typeof existingRemote.photoUrl === 'string' && existingRemote.photoUrl !== '' && !('photoUrl' in mergeData)) {
+              mergeData.photoUrl = '';
+            }
             batchOps.push({
-              type: 'update',
+              type: 'set',
+              merge: true,
               path: docPath,
               ref,
-              data: updateFields,
+              data: mergeData,
+              createFallbackData: {
+                ...serialized,
+                fsCreatedAt: serverTimestamp(),
+                fsUpdatedAt: serverTimestamp()
+              },
               colName,
               docId,
               serialized
@@ -1148,9 +1355,9 @@ export async function pushLocalDbToFirestore(isAuto = true) {
         id: 'syncState',
         rev: revBeforeSend,
         deviceId: strClamp(deviceId, 128),
-        updatedAtIso: new Date().toISOString(),
-        mediaItems: currentMediaItems,
-        ownerId: uid
+        updatedAtIso: strClamp(new Date().toISOString(), 64),
+        mediaItems: sanitizeMediaItemsMap(currentMediaItems),
+        ownerId: toSafeDocId(uid, 'USR')
       };
       const metaPath = `users/${uid}/meta/syncState`;
       const metaRef = doc(firestoreDb, 'users', uid, 'meta', 'syncState');
@@ -1160,10 +1367,23 @@ export async function pushLocalDbToFirestore(isAuto = true) {
         delete metaUpdate.ownerId;
         delete metaUpdate.fsCreatedAt;
         metaUpdate.fsUpdatedAt = serverTimestamp();
-        batchOps.push({ type: 'update', path: metaPath, ref: metaRef, data: metaUpdate });
+        batchOps.push({
+          type: 'update',
+          isMeta: true,
+          path: metaPath,
+          ref: metaRef,
+          data: metaUpdate,
+          createFallbackData: {
+            ...metaPayload,
+            fsCreatedAt: serverTimestamp(),
+            fsUpdatedAt: serverTimestamp()
+          }
+        });
       } else {
         batchOps.push({
           type: 'set',
+          merge: false,
+          isMeta: true,
           path: metaPath,
           ref: metaRef,
           data: {
@@ -1174,16 +1394,33 @@ export async function pushLocalDbToFirestore(isAuto = true) {
         });
       }
 
-      await commitOperationsInBatches(batchOps);
+      const batchResult = await commitOperationsInBatches(batchOps);
 
-      // Update local mirror of remoteDocs immediately
-      for (const op of batchOps) {
+      // Update local mirror of remoteDocs only for ops that actually succeeded
+      for (const op of batchResult.succeededOps) {
         if (op.colName && op.docId) {
-          if (op.type === 'delete') remoteDocs[op.colName].delete(op.docId);
-          else if (op.serialized) remoteDocs[op.colName].set(op.docId, { ...op.serialized, fsCreatedAt: new Date(), fsUpdatedAt: new Date() });
+          if (op.type === 'delete') {
+            remoteDocs[op.colName].delete(op.docId);
+          } else if (op.serialized) {
+            const prevRemote = remoteDocs[op.colName].get(op.docId);
+            remoteDocs[op.colName].set(op.docId, {
+              ...op.serialized,
+              fsCreatedAt: (prevRemote && prevRemote.fsCreatedAt) ? prevRemote.fsCreatedAt : new Date(),
+              fsUpdatedAt: new Date()
+            });
+          }
         }
       }
+
+      if (batchResult.globalError) {
+        handleFirestoreError(batchResult.globalError, OperationType.WRITE, 'batch');
+      }
+
       remoteDocs.meta = { ...metaPayload };
+
+      if (batchResult.skippedOps.length > 0 && typeof window.showToast === 'function') {
+        window.showToast(`⚠️ ${batchResult.skippedOps.length} registro(s) omitido(s) por validación; el resto sincronizó ✓`);
+      }
     }
 
     snapshotKnownIdsFromDb(localDb);
@@ -1193,6 +1430,7 @@ export async function pushLocalDbToFirestore(isAuto = true) {
     }
 
     retryDelayMs = 4000;
+    permanentErrorRetryCount = 0;
     if (retryPushTimer) {
       clearTimeout(retryPushTimer);
       retryPushTimer = null;
@@ -1205,13 +1443,30 @@ export async function pushLocalDbToFirestore(isAuto = true) {
     success = true;
   } catch (err) {
     console.warn('Firebase push paused/failed:', err);
-    if (typeof window.onFirebasePushError === 'function') {
-      window.onFirebasePushError(err);
+    const classified = classifyFirestoreError(err);
+    const isPermanent = ['permission', 'quota', 'schema', 'auth'].includes(classified.kind);
+
+    if (isPermanent && permanentErrorRetryCount >= MAX_PERMANENT_ERROR_RETRIES) {
+      if (typeof window.onFirebasePushPaused === 'function') {
+        window.onFirebasePushPaused({
+          kind: classified.kind,
+          code: classified.code,
+          message: classified.userMessage,
+          retriesExhausted: true
+        });
+      }
+      if (!isAuto && typeof window.showToast === 'function') {
+        window.showToast(`❌ Sincronización detenida (${classified.code}). Revisá Nube & IA.`);
+      }
+    } else {
+      if (typeof window.onFirebasePushError === 'function') {
+        window.onFirebasePushError(err);
+      }
+      if (!isAuto && typeof window.showToast === 'function') {
+        window.showToast('⚠️ Error al sincronizar con Firebase. Reintentando automáticamente...');
+      }
+      scheduleRetryPush(classified);
     }
-    if (!isAuto && typeof window.showToast === 'function') {
-      window.showToast('⚠️ Error al sincronizar con Firebase. Reintentando automáticamente...');
-    }
-    scheduleRetryPush();
   } finally {
     isPushingBatch = false;
     suppressSnapshotApply = false;
@@ -1225,8 +1480,24 @@ export async function pushLocalDbToFirestore(isAuto = true) {
   return success;
 }
 
-function scheduleRetryPush() {
+function scheduleRetryPush(classified = null) {
   if (!currentUser || !currentUser.emailVerified || retryPushTimer) return;
+  const isPermanent = classified && ['permission', 'quota', 'schema', 'auth'].includes(classified.kind);
+  if (isPermanent) {
+    if (permanentErrorRetryCount >= MAX_PERMANENT_ERROR_RETRIES) {
+      if (typeof window.onFirebasePushPaused === 'function') {
+        window.onFirebasePushPaused({
+          kind: classified.kind,
+          code: classified.code,
+          message: classified.userMessage,
+          retriesExhausted: true
+        });
+      }
+      return;
+    }
+    permanentErrorRetryCount += 1;
+  }
+
   const delay = retryDelayMs;
   retryDelayMs = Math.min(60000, Math.round(retryDelayMs * 1.5));
   retryPushTimer = setTimeout(() => {
@@ -1297,10 +1568,28 @@ export async function signInWithGoogle() {
     const code = err && err.code ? String(err.code) : '';
     if (code === 'auth/unauthorized-domain') {
       const host = window.location.hostname || 'este dominio';
+      const detail = `auth/domain: Agregá "${host}" a Dominios Autorizados en Firebase Auth.`;
+      if (typeof window.onFirebaseRuntimeError === 'function') {
+        window.onFirebaseRuntimeError({
+          kind: 'auth',
+          code: 'auth/domain',
+          message: detail,
+          upgradeLink: ''
+        });
+      }
       if (typeof window.showToast === 'function') {
-        window.showToast(`⚠️ Agregá "${host}" a Dominios Autorizados en Firebase Auth.`);
+        window.showToast(`⚠️ ${detail}`);
       }
     } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+      const classified = classifyFirestoreError(err);
+      if (typeof window.onFirebaseRuntimeError === 'function') {
+        window.onFirebaseRuntimeError({
+          kind: classified.kind,
+          code: classified.code,
+          message: classified.userMessage,
+          upgradeLink: ''
+        });
+      }
       if (typeof window.showToast === 'function') {
         window.showToast('⚠️ No se pudo iniciar sesión con Google: ' + (err.message || code));
       }
@@ -1399,6 +1688,14 @@ export function init() {
         }
       } else {
         clearSubscriptions();
+        if (currentUser && !currentUser.emailVerified && typeof window.onFirebaseRuntimeError === 'function') {
+          window.onFirebaseRuntimeError({
+            kind: 'auth',
+            code: 'email_verified',
+            message: 'email_verified: Tu cuenta Google no tiene correo verificado para sincronizar.',
+            upgradeLink: ''
+          });
+        }
       }
       notifyAppUi();
     });
@@ -1408,6 +1705,36 @@ export function init() {
   return initPromise;
 }
 
+export async function retryNow() {
+  await init();
+  permanentErrorRetryCount = 0;
+  retryDelayMs = 4000;
+  if (retryPushTimer) {
+    clearTimeout(retryPushTimer);
+    retryPushTimer = null;
+  }
+  if (!currentUser) return false;
+  if (!currentUser.emailVerified) {
+    try { await currentUser.reload(); } catch (e) {}
+  }
+  if (!currentUser.emailVerified) {
+    if (typeof window.onFirebaseRuntimeError === 'function') {
+      window.onFirebaseRuntimeError({
+        kind: 'auth',
+        code: 'email_verified',
+        message: 'email_verified: Tu cuenta Google aún no tiene el correo verificado.',
+        upgradeLink: ''
+      });
+    }
+    return false;
+  }
+  if (!workspaceReady) {
+    await ensureWorkspaceDoc(currentUser, 0);
+    attachRealtimeListeners(currentUser);
+  }
+  return await pushLocalDbToFirestore(false);
+}
+
 window.RapibarbeFirebase = {
   OperationType,
   init,
@@ -1415,6 +1742,7 @@ window.RapibarbeFirebase = {
   signOutGoogle,
   schedulePush,
   pushNow: pushLocalDbToFirestore,
+  retryNow,
   forceSyncNow,
   fetchMediaDocFromFirestore,
   mediaKeyToDocId,

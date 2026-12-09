@@ -129,6 +129,7 @@ let lastSyncAt = '';
 let lastSyncErrorMsg = '';
 let lastSyncErrorKind = '';
 let lastSyncErrorDetail = '';
+let cloudSyncPaused = false;
 let mediaMigrationPromise = null;
 let cachedGeminiModel = '';
 const CLOUD_FETCH_TIMEOUT_MS = 15000;
@@ -547,6 +548,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   window.addEventListener('online', () => {
     cloudRetryDelayMs = 4000;
+    cloudSyncPaused = false;
     lastSyncErrorMsg = '';
     lastSyncErrorKind = '';
     lastSyncErrorDetail = '';
@@ -2387,11 +2389,15 @@ function renderCloudStatusPanel() {
   const accountEl = document.getElementById('cloud-account-email');
   const signedOutBox = document.getElementById('fb-signed-out-actions');
   const signedInBox = document.getElementById('fb-signed-in-actions');
+  const errorBox = document.getElementById('cloud-error-retry-box');
+  const errorDetailEl = document.getElementById('cloud-error-detail-text');
+  const retryBtn = document.getElementById('cloud-retry-now-btn');
   if (!panel || !label || !autosavePill || !lastSyncEl) return;
 
   const fbStatus = window.RapibarbeFirebase ? window.RapibarbeFirebase.getStatus() : { signedIn: false, email: '' };
   const isSignedIn = Boolean(fbStatus.signedIn);
   const hasPending = isSignedIn && hasPendingMainOrMediaSync();
+  const hasPermanentError = cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind);
 
   if (signedOutBox) signedOutBox.style.display = isSignedIn ? 'none' : 'flex';
   if (signedInBox) signedInBox.style.display = isSignedIn ? 'grid' : 'none';
@@ -2411,14 +2417,22 @@ function renderCloudStatusPanel() {
     panel.classList.add('is-syncing');
     label.textContent = syncPhase === 'pull' ? 'Actualizando desde Firebase...' : 'Sincronizando en tiempo real...';
     autosavePill.textContent = 'Tiempo real: Sincronizando';
+  } else if (isSignedIn && (cloudSyncPaused || cloudConnectionState === 'error' || hasPermanentError)) {
+    panel.classList.add('is-error');
+    label.textContent = lastSyncErrorMsg
+      ? `Sincronización pausada (${lastSyncErrorMsg})`
+      : 'Error de sincronización en Firebase';
+    autosavePill.textContent = lastSyncErrorKind === 'quota'
+      ? 'Pausado: Límite diario'
+      : 'Guardado local · Pausado';
+  } else if (!isSignedIn && (lastSyncErrorKind === 'auth' || cloudConnectionState === 'error') && lastSyncErrorDetail) {
+    panel.classList.add('is-error');
+    label.textContent = lastSyncErrorMsg ? `Error de acceso (${lastSyncErrorMsg})` : 'Error de autenticación';
+    autosavePill.textContent = 'Revisar cuenta / dominio';
   } else if (isSignedIn && (cloudConnectionState === 'pending' || hasPending)) {
     panel.classList.add('is-pending');
     label.textContent = lastSyncErrorMsg ? `Pendiente de subir (${lastSyncErrorMsg})` : 'Subiendo cambios pendientes...';
-    autosavePill.textContent = lastSyncErrorKind === 'quota' ? 'Tiempo real: Límite diario' : 'Tiempo real: Reintentando';
-  } else if (isSignedIn && cloudConnectionState === 'error') {
-    panel.classList.add('is-error');
-    label.textContent = lastSyncErrorMsg ? `Error de Firebase (${lastSyncErrorMsg})` : 'Error de conexión';
-    autosavePill.textContent = 'Guardado local seguro';
+    autosavePill.textContent = 'Tiempo real: Reintentando';
   } else if (isSignedIn) {
     panel.classList.add('is-connected');
     label.textContent = 'Conectado en tiempo real ✓';
@@ -2429,11 +2443,21 @@ function renderCloudStatusPanel() {
     autosavePill.textContent = 'Guardado local activo';
   }
 
-  let baseLastSync = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
-  if (lastSyncErrorDetail) {
-    baseLastSync += ` · ⚠️ ${lastSyncErrorDetail}`;
+  lastSyncEl.textContent = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
+
+  if (errorBox && errorDetailEl) {
+    const showDetail = Boolean(lastSyncErrorDetail) || (isSignedIn && cloudSyncPaused);
+    if (showDetail) {
+      errorBox.style.display = 'flex';
+      errorDetailEl.textContent = lastSyncErrorDetail || 'Se pausaron los reintentos automáticos para evitar bucles de error.';
+      if (retryBtn) {
+        retryBtn.style.display = isSignedIn ? 'inline-flex' : 'none';
+      }
+    } else {
+      errorBox.style.display = 'none';
+      errorDetailEl.textContent = '';
+    }
   }
-  lastSyncEl.textContent = baseLastSync;
 
   if (mediaSyncEl) {
     const cloudItems = Object.values(db?._media?.items || {}).filter(it => it && !it.d).length;
@@ -2456,6 +2480,7 @@ function markSyncSuccess(statusMsg = 'Sincronizado en la nube ✓') {
   lastSyncErrorMsg = '';
   lastSyncErrorKind = '';
   lastSyncErrorDetail = '';
+  cloudSyncPaused = false;
   localStorage.setItem(LAST_SYNC_KEY, lastSyncAt);
   cloudConnectionState = 'connected';
   setSyncStatus(statusMsg, 'cloud');
@@ -2511,7 +2536,7 @@ function fallbackCopyText(value, label) {
 
 function scheduleCloudRetry() {
   if (!isFirebaseSignedIn()) return;
-  if (['quota', 'permission'].includes(lastSyncErrorKind)) return;
+  if (cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
   if (cloudRetryTimer) return;
   const delay = cloudRetryDelayMs;
   cloudRetryDelayMs = Math.min(60000, Math.round(cloudRetryDelayMs * 1.5));
@@ -2526,7 +2551,7 @@ function scheduleCloudRetry() {
 function flushPendingOnPageExit() {
   if (!isFirebaseSignedIn()) return;
   if (!hasPendingMainOrMediaSync()) return;
-  if (['quota', 'permission'].includes(lastSyncErrorKind)) return;
+  if (cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
   if (cloudAutoSaveTimer) {
     clearTimeout(cloudAutoSaveTimer);
     cloudAutoSaveTimer = null;
@@ -2540,7 +2565,8 @@ function smartCloudSyncTick(fromFocus = false) {
   if (!isFirebaseSignedIn()) return;
   clearStaleSyncLockIfNeeded();
   if (hasPendingMainOrMediaSync()) {
-    if (fromFocus && ['quota', 'permission'].includes(lastSyncErrorKind)) return;
+    if (cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
+    if (fromFocus && ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
     pushToCloud(true);
   }
 }
@@ -2548,12 +2574,40 @@ function smartCloudSyncTick(fromFocus = false) {
 function armCloudAutoSaveTimer() {
   if (!isFirebaseSignedIn()) return;
   setPendingCloudSyncFlag(true);
+  if (cloudSyncPaused && ['quota', 'auth'].includes(lastSyncErrorKind)) {
+    renderCloudStatusPanel();
+    return;
+  }
+  cloudSyncPaused = false;
   cloudConnectionState = 'pending';
   setSyncStatus('Sincronizando con Firebase...', 'pending');
   renderCloudStatusPanel();
   if (window.RapibarbeFirebase) {
     window.RapibarbeFirebase.schedulePush(320);
   }
+}
+
+async function retryFirebaseSyncNow() {
+  cloudSyncPaused = false;
+  lastSyncErrorMsg = '';
+  lastSyncErrorKind = '';
+  lastSyncErrorDetail = '';
+  cloudRetryDelayMs = 4000;
+  if (cloudRetryTimer) {
+    clearTimeout(cloudRetryTimer);
+    cloudRetryTimer = null;
+  }
+  renderCloudStatusPanel();
+  if (!window.RapibarbeFirebase || typeof window.RapibarbeFirebase.retryNow !== 'function') {
+    showToast('Servicio Firebase no disponible todavía');
+    return false;
+  }
+  setSyncStatus('Reintentando sincronización con Firebase...', 'syncing');
+  const ok = await window.RapibarbeFirebase.retryNow();
+  if (ok) {
+    showToast('☁️ Sincronizado con Firebase ✓');
+  }
+  return ok;
 }
 
 function scheduleCloudAutoSave() {
@@ -2706,6 +2760,7 @@ window.onFirebasePushStart = () => {
   isSyncingNow = true;
   syncLockStartedAt = Date.now();
   syncPhase = 'push';
+  cloudSyncPaused = false;
   cloudConnectionState = 'syncing';
   setSyncStatus('Sincronizando con Firebase...', 'syncing');
   renderCloudStatusPanel();
@@ -2714,6 +2769,7 @@ window.onFirebaseSyncComplete = (rev) => {
   isSyncingNow = false;
   syncLockStartedAt = 0;
   syncPhase = '';
+  cloudSyncPaused = false;
   const confirmedRev = Number(rev) || Number(db?._sync?.rev) || 0;
   if (confirmedRev > 0) setLastConfirmedCloudRev(confirmedRev);
 
@@ -2734,26 +2790,56 @@ window.onFirebasePushError = (err) => {
   syncLockStartedAt = 0;
   syncPhase = '';
   setPendingCloudSyncFlag(true);
-  cloudConnectionState = 'pending';
-  if (!lastSyncErrorMsg) lastSyncErrorMsg = 'Reintentando';
-  setSyncStatus('Pendiente de subir · Reintentando...', 'pending');
+  if (!cloudSyncPaused) {
+    cloudConnectionState = 'pending';
+    if (!lastSyncErrorMsg) lastSyncErrorMsg = 'Reintentando';
+    setSyncStatus('Pendiente de subir · Reintentando...', 'pending');
+  }
+  renderCloudStatusPanel();
+};
+window.onFirebasePushPaused = (info) => {
+  isSyncingNow = false;
+  syncLockStartedAt = 0;
+  syncPhase = '';
+  cloudSyncPaused = true;
+  if (info) {
+    lastSyncErrorKind = info.kind || lastSyncErrorKind || 'permission';
+    lastSyncErrorMsg = info.code || (info.kind === 'quota' ? 'Límite diario' : 'Pausado');
+    if (info.message) lastSyncErrorDetail = info.message;
+  }
+  setPendingCloudSyncFlag(true);
+  cloudConnectionState = 'error';
+  setSyncStatus(`Sincronización pausada (${lastSyncErrorMsg || 'Error'})`, 'error');
   renderCloudStatusPanel();
 };
 window.onFirebaseRuntimeError = (info) => {
   if (!info) return;
   lastSyncErrorKind = info.kind || 'network';
-  lastSyncErrorMsg = info.kind === 'quota' ? 'Límite diario' : (info.kind === 'permission' ? 'Sin permiso' : 'Sin conexión');
+  const kindLabelMap = {
+    quota: 'Límite diario',
+    permission: info.code || 'permission-denied',
+    schema: info.code || 'invalid-argument',
+    auth: info.code || 'Error de cuenta',
+    offline: 'Sin conexión',
+    network: 'Sin conexión'
+  };
+  lastSyncErrorMsg = kindLabelMap[lastSyncErrorKind] || info.code || 'Sin conexión';
   lastSyncErrorDetail = info.message || '';
   if (info.upgradeLink) {
     lastSyncErrorDetail += ` (${info.upgradeLink})`;
   }
-  cloudConnectionState = hasPendingMainOrMediaSync() ? 'pending' : 'error';
+  const isPermanent = ['auth', 'permission', 'quota', 'schema'].includes(lastSyncErrorKind);
+  cloudConnectionState = isPermanent ? 'error' : (hasPendingMainOrMediaSync() ? 'pending' : 'error');
   setSyncStatus(lastSyncErrorMsg, cloudConnectionState);
   renderCloudStatusPanel();
 };
 window.onFirebaseSyncStateChange = (status) => {
+  const hasBlockingError = cloudSyncPaused || (
+    cloudConnectionState === 'error' &&
+    ['auth', 'permission', 'quota', 'schema'].includes(lastSyncErrorKind)
+  );
   if (status && status.signedIn) {
-    if (!status.isPushing) {
+    if (!status.isPushing && !hasBlockingError) {
       if (hasPendingMainOrMediaSync()) {
         cloudConnectionState = 'pending';
         setSyncStatus('Pendiente de subir a Firebase...', 'pending');
@@ -2762,7 +2848,7 @@ window.onFirebaseSyncStateChange = (status) => {
         setSyncStatus('Sincronizado en tiempo real ✓', 'cloud');
       }
     }
-  } else {
+  } else if (!hasBlockingError) {
     cloudConnectionState = 'disconnected';
     setSyncStatus('Sin cuenta Google · Guardado local', 'local');
   }
@@ -12707,12 +12793,80 @@ async function applyAllInvBatchActions() {
 }
 
 /* --- IMPORTADOR / REEMPLAZO MASIVO ANTI-DUPLICADOS --- */
+function sanitizeProductCodeForFirestore(rawCode) {
+  const cleaned = stripAccents(String(rawCode || ''))
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '');
+  return cleaned.slice(0, 120);
+}
+
+function parseCleanMoneyOrNull(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? Math.max(0, Math.round(val)) : null;
+  }
+  const raw = String(val).trim();
+  if (!raw) return null;
+  let cleaned = raw
+    .replace(/(?:ARS|USD|US\$|\$)/gi, '')
+    .replace(/\s+/g, '');
+  // Quitar letras/unidades sueltas que no formen parte de números
+  cleaned = cleaned.replace(/[^0-9.,-]/g, '');
+  if (!cleaned || !/\d/.test(cleaned)) return null;
+
+  let num = NaN;
+  if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    // Formato AR/EU: 1.200.000 o 1.200,50
+    num = Number(cleaned.replace(/\./g, '').replace(',', '.'));
+  } else if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
+    // Formato US: 1,200,000 o 1,200.50
+    num = Number(cleaned.replace(/,/g, ''));
+  } else if (/^-?\d+\.\d{3}$/.test(cleaned)) {
+    // Ej: 12.500 -> miles
+    num = Number(cleaned.replace(/\./g, ''));
+  } else if (/^-?\d+,\d{3}$/.test(cleaned)) {
+    // Ej: 12,500 -> miles
+    num = Number(cleaned.replace(/,/g, ''));
+  } else {
+    num = Number(cleaned.replace(/,/g, '.'));
+  }
+  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : null;
+}
+
+function parseCleanStockOrNull(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? Math.round(val) : null;
+  }
+  const raw = String(val).trim();
+  if (!raw) return null;
+  let cleaned = raw
+    .replace(/(?:u\.?|unid(?:ades)?|pcs?|cant\.?|stock|\$)/gi, '')
+    .replace(/\s+/g, '')
+    .replace(/[^0-9.,-]/g, '');
+  if (!cleaned || !/\d/.test(cleaned)) return null;
+
+  let num = NaN;
+  if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    num = Number(cleaned.replace(/\./g, '').replace(',', '.'));
+  } else if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
+    num = Number(cleaned.replace(/,/g, ''));
+  } else {
+    num = Number(cleaned.replace(/,/g, '.'));
+  }
+  return Number.isFinite(num) ? Math.round(num) : null;
+}
+
 function parseBulkInventoryLine(line) {
   const clean = String(line || '').replace(/^\s*(?:[-•*]|\d+[.)])\s*/, '').trim();
   if (!clean) return null;
 
   // Ignorar cabeceras CSV/TSV típicas
-  if (/^(?:c[oó]digo|sku|art[ií]culo)[,;|\t]\s*(?:producto|nombre|descripci[oó]n)/i.test(clean)
+  if (/^(?:c[oó]digo|sku|code|id_sistema|art[ií]culo)[,;|\t]\s*(?:producto|nombre|descripci[oó]n)/i.test(clean)
     || /^(?:producto|nombre)[,;|\t]\s*(?:stock|cantidad)/i.test(clean)) {
     return null;
   }
@@ -12725,33 +12879,39 @@ function parseBulkInventoryLine(line) {
   else if ((clean.match(/,/g) || []).length >= 2) delim = ',';
 
   if (delim) {
-    const cols = clean.split(delim).map(c => c.trim()).filter((_, idx, arr) => !(idx === arr.length - 1 && _ === ''));
+    const cols = clean.split(delim).map(c => c.trim());
+    while (cols.length > 0 && cols[cols.length - 1] === '') cols.pop();
     if (cols.length >= 2) {
       let codigo = '';
       let producto = '';
-      let stock = 0;
+      let stock = null;
       let costo = null;
-      let venta = 0;
+      let venta = null;
       let startIdx = 0;
 
-      if (/^(?:ART-\d+|[A-Z]{2,5}-\d+)$/i.test(cols[0])) {
-        codigo = cols[0].toUpperCase();
+      const firstColNorm = cols[0].replace(/^["']|["']$/g, '').trim();
+      if (/^(?:ART-\d+|CMB-\d+|[A-Z]{2,6}[-_][A-Z0-9_-]+)$/i.test(firstColNorm)) {
+        codigo = sanitizeProductCodeForFirestore(firstColNorm);
         startIdx = 1;
       }
       producto = (cols[startIdx] || '').replace(/^["']|["']$/g, '').trim().toUpperCase();
+      if (/^(?:PRODUCTO|NOMBRE|ARTICULO)$/i.test(stripAccents(producto)) && startIdx <= 1) {
+        return null;
+      }
       const restCols = cols.slice(startIdx + 1);
       if (restCols.length === 1) {
-        if (restCols[0].includes('$')) venta = parseArsAmount(restCols[0]);
-        else stock = Math.max(0, Math.round(Number(restCols[0].replace(/[^\d.-]/g, '')) || 0));
+        if (restCols[0].includes('$')) venta = parseCleanMoneyOrNull(restCols[0]);
+        else stock = parseCleanStockOrNull(restCols[0]);
       } else if (restCols.length === 2) {
-        stock = Math.max(0, Math.round(Number(String(restCols[0]).replace(/[^\d.-]/g, '')) || 0));
-        venta = parseArsAmount(restCols[1]);
+        stock = parseCleanStockOrNull(restCols[0]);
+        venta = parseCleanMoneyOrNull(restCols[1]);
       } else if (restCols.length >= 3) {
         // Producto | Stock | Costo | Venta (compatible con listas de 4 o 5 cols con código)
-        stock = Math.max(0, Math.round(Number(String(restCols[0]).replace(/[^\d.-]/g, '')) || 0));
-        costo = parseArsAmount(restCols[1]);
-        venta = parseArsAmount(restCols[2]);
+        stock = parseCleanStockOrNull(restCols[0]);
+        costo = parseCleanMoneyOrNull(restCols[1]);
+        venta = parseCleanMoneyOrNull(restCols[2]);
       }
+      if (stock !== null && stock < 0) stock = 0;
       if (producto) return { codigo, producto, stock, costo, venta };
     }
   }
@@ -12761,16 +12921,16 @@ function parseBulkInventoryLine(line) {
   let codigo = '';
   let stock = 0;
 
-  const codeM = work.match(/\b(ART-\d+)\b/i);
+  const codeM = work.match(/\b((?:ART|CMB)-\d+)\b/i);
   if (codeM) {
-    codigo = codeM[1].toUpperCase();
+    codigo = sanitizeProductCodeForFirestore(codeM[1]);
     work = work.replace(codeM[0], ' ');
   }
 
   const extracted = extractInvCostoAndVentaFromText(work, false);
   work = extracted.rest;
   const costo = extracted.costo;
-  let venta = extracted.venta !== null ? extracted.venta : 0;
+  let venta = extracted.venta !== null ? extracted.venta : null;
 
   const frontQty = work.match(/^(\d+)\s*(?:x\s*|u\.?\s*)?(.+)$/i);
   if (frontQty) {
@@ -12784,7 +12944,7 @@ function parseBulkInventoryLine(line) {
     }
   }
 
-  if (!venta) {
+  if (venta === null) {
     const trailingNum = work.match(/\s+(\d{3,})$/);
     if (trailingNum) {
       venta = Math.round(Number(trailingNum[1]) || 0);
@@ -12807,11 +12967,11 @@ function parseBulkInventoryText(rawText) {
       const json = JSON.parse(src);
       const arr = Array.isArray(json) ? json : (Array.isArray(json.inv) ? json.inv : (Array.isArray(json.productos) ? json.productos : []));
       rawItems = arr.map(it => ({
-        codigo: String(it.codigo || '').trim().toUpperCase(),
+        codigo: sanitizeProductCodeForFirestore(it.codigo || ''),
         producto: String(it.producto || it.nombre || '').trim().toUpperCase(),
-        stock: Math.max(0, Math.round(Number(it.stock ?? it.cantidad) || 0)),
-        costo: (it.costo !== undefined && it.costo !== null && it.costo !== '') ? Math.max(0, Math.round(Number(it.costo) || 0)) : null,
-        venta: Math.max(0, Math.round(Number(it.venta ?? it.precio) || 0)),
+        stock: parseCleanStockOrNull(it.stock ?? it.cantidad),
+        costo: parseCleanMoneyOrNull(it.costo),
+        venta: parseCleanMoneyOrNull(it.venta ?? it.precio),
         foto: it.foto || ''
       })).filter(it => it.producto);
     } catch (e) {
@@ -12827,23 +12987,31 @@ function parseBulkInventoryText(rawText) {
     }
   }
 
-  // Deduplicación interna por nombre normalizado (suma stocks y conserva último precio/costo/código válido)
+  // Deduplicación interna por código o nombre normalizado (suma stocks y conserva último precio/costo/código válido)
   const dedupMap = new Map();
   let duplicatesCollapsed = 0;
 
   rawItems.forEach(item => {
-    const key = normalizeProductName(item.producto);
+    const normCode = sanitizeProductCodeForFirestore(item.codigo);
+    const normName = normalizeProductName(item.producto);
+    const key = normCode ? `CODE::${normCode}` : (normName ? `NAME::${normName}` : '');
     if (!key) return;
     if (dedupMap.has(key)) {
       duplicatesCollapsed++;
       const prev = dedupMap.get(key);
-      prev.stock = (Number(prev.stock) || 0) + (Number(item.stock) || 0);
+      if (item.stock !== null && item.stock !== undefined) {
+        prev.stock = (Number(prev.stock) || 0) + Math.max(0, Number(item.stock) || 0);
+      }
       if (item.costo !== null && item.costo !== undefined) prev.costo = item.costo;
-      if (item.venta > 0) prev.venta = item.venta;
-      if (item.codigo) prev.codigo = item.codigo;
+      if (item.venta !== null && item.venta !== undefined && item.venta > 0) prev.venta = item.venta;
+      if (normCode) prev.codigo = normCode;
       if (item.foto) prev.foto = item.foto;
     } else {
-      dedupMap.set(key, { ...item });
+      dedupMap.set(key, {
+        ...item,
+        codigo: normCode,
+        stock: (item.stock !== null && item.stock !== undefined) ? Math.max(0, Number(item.stock) || 0) : null
+      });
     }
   });
 
@@ -12916,6 +13084,8 @@ async function applyInvBulkImport(e) {
     return;
   }
 
+  const nowTs = Date.now();
+
   if (mode === 'REPLACE') {
     const ok = confirm(`⚠️ ATENCIÓN: Vas a reemplazar TODO el inventario actual (${db.inv.length} productos) por esta nueva lista de ${items.length} productos.\n\nNo se borrarán ni tocarán clientes, movimientos, pedidos ni tareas.\n\n¿Confirmás reemplazar todo el inventario?`);
     if (!ok) return;
@@ -12923,34 +13093,40 @@ async function applyInvBulkImport(e) {
     const oldInv = [...(db.inv || [])];
     const nextInv = [];
     for (const it of items) {
+      const cleanItemCode = sanitizeProductCodeForFirestore(it.codigo);
       const oldMatch = oldInv.find(p =>
-        (it.codigo && String(p.codigo || '').toUpperCase() === it.codigo) ||
+        (cleanItemCode && String(p.codigo || '').trim().toUpperCase() === cleanItemCode) ||
         normalizeProductName(p.producto) === normalizeProductName(it.producto)
       );
-      const code = (it.codigo && !nextInv.some(p => p.codigo === it.codigo))
-        ? it.codigo
+      const oldMatchCode = oldMatch ? sanitizeProductCodeForFirestore(oldMatch.codigo) : '';
+      const rawCandidateCode = cleanItemCode || oldMatchCode;
+      const code = (rawCandidateCode && !nextInv.some(p => String(p.codigo || '').toUpperCase() === rawCandidateCode))
+        ? rawCandidateCode
         : getNextProductCode(nextInv);
       const entry = {
         codigo: code,
-        producto: it.producto,
-        stock: Math.max(0, Number(it.stock) || 0),
+        producto: it.producto || (oldMatch ? oldMatch.producto : code),
+        stock: (it.stock !== null && it.stock !== undefined) ? Math.max(0, Number(it.stock) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.stock) || 0) : 0),
         costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.costo) || 0) : 0),
-        venta: Math.max(0, Number(it.venta) || 0)
+        venta: (it.venta !== null && it.venta !== undefined) ? Math.max(0, Number(it.venta) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.venta) || 0) : 0),
+        hasPhoto: false,
+        thumb: '',
+        updatedAt: nowTs
       };
       if (it.foto) {
         const variants = await processProductPhotoVariants(it.foto);
-        const rec = { codigo: code, ...variants, updatedAt: Date.now() };
+        const rec = { codigo: code, ...variants, updatedAt: nowTs };
         invPhotoCache.set(code, rec);
         await idbPut(MEDIA_STORE_PHOTOS, rec);
         enqueueMediaSync('INV::' + code, false);
         entry.hasPhoto = true;
-        entry.thumb = variants.thumbDataUrl;
+        entry.thumb = variants.thumbDataUrl || '';
       } else if (oldMatch) {
-        const oldCode = String(oldMatch.codigo || '').toUpperCase();
+        const oldCode = String(oldMatch.codigo || '').trim().toUpperCase();
         const cachedOld = invPhotoCache.get(oldCode) || await idbGet(MEDIA_STORE_PHOTOS, oldCode);
         if (cachedOld) {
           if (oldCode !== code) {
-            const movedRec = { ...cachedOld, codigo: code, updatedAt: Date.now() };
+            const movedRec = { ...cachedOld, codigo: code, updatedAt: nowTs };
             invPhotoCache.set(code, movedRec);
             await idbPut(MEDIA_STORE_PHOTOS, movedRec);
             enqueueMediaSync('INV::' + code, false);
@@ -12958,14 +13134,18 @@ async function applyInvBulkImport(e) {
           entry.hasPhoto = true;
           if (cachedOld.thumbDataUrl) entry.thumb = cachedOld.thumbDataUrl;
         } else if (oldMatch.hasPhoto || oldMatch.thumb) {
-          entry.hasPhoto = true;
+          entry.hasPhoto = Boolean(oldMatch.hasPhoto);
           if (oldMatch.thumb) entry.thumb = oldMatch.thumb;
+        }
+        if (oldMatch.photoUrl) {
+          entry.photoUrl = oldMatch.photoUrl;
         }
       }
       nextInv.push(entry);
     }
 
     db.inv = nextInv;
+    syncComboDerivedFields(db.inv);
     closeModal('inv-import-modal');
     await persistData();
     const msg = `✅ Inventario reemplazado: ${nextInv.length} productos${duplicatesCollapsed ? ` (${duplicatesCollapsed} duplicados unificados)` : ''}`;
@@ -12974,58 +13154,71 @@ async function applyInvBulkImport(e) {
     return;
   }
 
-  // MODO FUSIONAR (MERGE) — conserva siempre fotos existentes en IndexedDB y db.inv
+  // MODO FUSIONAR (MERGE) — conserva siempre fotos existentes en IndexedDB, thumb, photoUrl y precios/costos si vienen vacíos
   let updated = 0;
   let added = 0;
 
   for (const it of items) {
-    const existing = findExactInventoryMatch(it.producto, it.codigo);
+    const cleanItemCode = sanitizeProductCodeForFirestore(it.codigo);
+    const existing = findExactInventoryMatch(it.producto, cleanItemCode);
     if (existing) {
-      existing.stock = Math.max(0, Number(it.stock) || 0);
+      if (it.stock !== null && it.stock !== undefined) {
+        existing.stock = Math.max(0, Number(it.stock) || 0);
+      } else {
+        existing.stock = Math.max(0, Number(existing.stock) || 0);
+      }
       if (it.costo !== null && it.costo !== undefined) {
         existing.costo = Math.max(0, Number(it.costo) || 0);
       } else {
         existing.costo = Math.max(0, Number(existing.costo) || 0);
       }
-      if (it.venta > 0) existing.venta = Math.max(0, Number(it.venta) || 0);
-      else existing.venta = Math.max(0, Number(existing.venta) || 0);
+      if (it.venta !== null && it.venta !== undefined && it.venta > 0) {
+        existing.venta = Math.max(0, Number(it.venta) || 0);
+      } else {
+        existing.venta = Math.max(0, Number(existing.venta) || 0);
+      }
+      existing.updatedAt = nowTs;
 
-      const exCode = String(existing.codigo || '').toUpperCase();
+      const exCode = String(existing.codigo || '').trim().toUpperCase();
       if (it.foto && !existing.hasPhoto && !invPhotoCache.has(exCode)) {
         const variants = await processProductPhotoVariants(it.foto);
-        const rec = { codigo: exCode, ...variants, updatedAt: Date.now() };
+        const rec = { codigo: exCode, ...variants, updatedAt: nowTs };
         invPhotoCache.set(exCode, rec);
         await idbPut(MEDIA_STORE_PHOTOS, rec);
         enqueueMediaSync('INV::' + exCode, false);
         existing.hasPhoto = true;
-        existing.thumb = variants.thumbDataUrl;
+        if (variants.thumbDataUrl) existing.thumb = variants.thumbDataUrl;
       }
       updated++;
     } else {
-      const code = (it.codigo && !db.inv.some(p => p.codigo === it.codigo))
-        ? it.codigo
+      const code = (cleanItemCode && !db.inv.some(p => String(p.codigo || '').trim().toUpperCase() === cleanItemCode))
+        ? cleanItemCode
         : getNextProductCode(db.inv);
       const entry = {
         codigo: code,
         producto: it.producto,
-        stock: Math.max(0, Number(it.stock) || 0),
+        stock: (it.stock !== null && it.stock !== undefined) ? Math.max(0, Number(it.stock) || 0) : 0,
         costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : 0,
-        venta: Math.max(0, Number(it.venta) || 0)
+        venta: (it.venta !== null && it.venta !== undefined) ? Math.max(0, Number(it.venta) || 0) : 0,
+        hasPhoto: false,
+        thumb: '',
+        updatedAt: nowTs
       };
       if (it.foto) {
         const variants = await processProductPhotoVariants(it.foto);
-        const rec = { codigo: code, ...variants, updatedAt: Date.now() };
+        const rec = { codigo: code, ...variants, updatedAt: nowTs };
         invPhotoCache.set(code, rec);
         await idbPut(MEDIA_STORE_PHOTOS, rec);
         enqueueMediaSync('INV::' + code, false);
         entry.hasPhoto = true;
-        entry.thumb = variants.thumbDataUrl;
+        if (variants.thumbDataUrl) entry.thumb = variants.thumbDataUrl;
       }
       db.inv.unshift(entry);
       added++;
     }
   }
 
+  syncComboDerivedFields(db.inv);
   closeModal('inv-import-modal');
   await persistData();
   const msg = `✅ Lista aplicada sin duplicar: ${updated} actualizados, ${added} nuevos`;
@@ -15437,16 +15630,45 @@ function exportSelectedModulesToExcel() {
 }
 
 function parseExcelMoney(val) {
-  if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.round(val));
-  const raw = String(val ?? '').trim();
-  if (!raw) return 0;
-  const cleaned = raw.replace(/\$/g, '').replace(/\s+/g, '');
-  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
-    return Math.max(0, Math.round(Number(cleaned.replace(/\./g, '').replace(',', '.')) || 0));
+  const parsed = parseCleanMoneyOrNull(val);
+  return parsed !== null ? parsed : 0;
+}
+
+function isEmptyExcelRow(rawRow) {
+  if (!rawRow || typeof rawRow !== 'object') return true;
+  return Object.values(rawRow).every(v => String(v ?? '').trim() === '');
+}
+
+function isRepeatedExcelHeaderRow(modKey, rawValues) {
+  const clean = (v) => stripAccents(String(v ?? '')).trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
+  if (modKey === 'inv') {
+    const c = clean(rawValues.rawCode);
+    const p = clean(rawValues.producto);
+    return ['CODIGO', 'CODE', 'ID_SISTEMA', 'SKU'].includes(c)
+      || ['PRODUCTO', 'NOMBRE', 'ARTICULO', 'DESCRIPCION'].includes(p);
   }
-  const normalized = cleaned.replace(/,/g, '.').replace(/[^0-9.-]/g, '');
-  const n = Number(normalized);
-  return Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
+  if (modKey === 'clients') {
+    const id = clean(rawValues.sysId);
+    const b = clean(rawValues.barberia);
+    return ['ID_SISTEMA', 'ID', 'CLIENTID'].includes(id)
+      || ['BARBERIA', 'LOCAL', 'NOMBRE'].includes(b);
+  }
+  if (modKey === 'orders') {
+    const id = clean(rawValues.sysId);
+    const c = clean(rawValues.cliente);
+    return ['ID_SISTEMA', 'ID'].includes(id) && ['CLIENTE', 'BARBERIA'].includes(c);
+  }
+  if (modKey === 'tasks') {
+    const id = clean(rawValues.sysId);
+    const t = clean(rawValues.titulo);
+    return ['ID_SISTEMA', 'ID'].includes(id) && ['TITULO', 'TAREA', 'DESCRIPCION'].includes(t);
+  }
+  if (modKey === 'invoices') {
+    const id = clean(rawValues.sysId);
+    const n = clean(rawValues.numero);
+    return ['ID_SISTEMA', 'ID'].includes(id) && ['NUMERO', 'COMPROBANTE'].includes(n);
+  }
+  return false;
 }
 
 function parseExcelCellDateToISO(val) {
@@ -15520,21 +15742,35 @@ function buildExcelImportPlan(wb, selectedMods) {
       let updates = 0, creates = 0;
 
       rawRows.forEach((rawRow, idx) => {
+        if (isEmptyExcelRow(rawRow)) return;
         const get = parseExcelRowReader(rawRow);
-        const rawCode = String(get('Codigo', 'Code', 'ID_Sistema') || '').trim().toUpperCase();
-        const producto = String(get('Producto', 'Nombre', 'Articulo') || '').trim().toUpperCase();
+        const rawCodeCell = String(get('Codigo', 'Code', 'ID_Sistema', 'SKU') || '').trim();
+        const rawCode = sanitizeProductCodeForFirestore(rawCodeCell);
+        const producto = String(get('Producto', 'Nombre', 'Articulo', 'Descripcion') || '').trim().toUpperCase();
         if (!rawCode && !producto) return;
+        if (isRepeatedExcelHeaderRow('inv', { rawCode: rawCodeCell, producto })) return;
 
-        const existing = rawCode ? (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === rawCode) : null;
+        const existing = rawCode
+          ? (db.inv || []).find(p => sanitizeProductCodeForFirestore(p.codigo) === rawCode || String(p.codigo || '').trim().toUpperCase() === rawCodeCell.trim().toUpperCase())
+          : (producto ? findExactInventoryMatch(producto, '') : null);
         const tipoRaw = stripAccents(String(get('Tipo') || '')).trim().toUpperCase();
         const isCombo = tipoRaw === 'COMBO' || (existing && isInvCombo(existing));
-        const stockRaw = Number(get('Stock', 'Cantidad'));
-        const stock = Number.isFinite(stockRaw) ? Math.max(0, Math.round(stockRaw)) : (existing ? Number(existing.stock) || 0 : 0);
-        if (Number.isFinite(stockRaw) && stockRaw < 0) {
+        const stockParsed = parseCleanStockOrNull(get('Stock', 'Cantidad'));
+        if (stockParsed !== null && stockParsed < 0) {
           plan.warnings.push(`Inventario fila ${idx + 2}: Stock negativo ajustado a 0 (${rawCode || producto}).`);
         }
-        const costo = parseExcelMoney(get('Costo', 'PrecioCosto'));
-        const venta = parseExcelMoney(get('Venta', 'PrecioVenta', 'Precio'));
+        const stock = stockParsed !== null
+          ? Math.max(0, stockParsed)
+          : (existing ? Math.max(0, Number(existing.stock) || 0) : 0);
+
+        const costoParsed = parseCleanMoneyOrNull(get('Costo', 'PrecioCosto'));
+        const ventaParsed = parseCleanMoneyOrNull(get('Venta', 'PrecioVenta', 'Precio'));
+        const costo = costoParsed !== null
+          ? costoParsed
+          : (existing ? Math.max(0, Number(existing.costo) || 0) : 0);
+        const venta = ventaParsed !== null
+          ? ventaParsed
+          : (existing ? Math.max(0, Number(existing.venta) || 0) : 0);
         const comboRaw = get('Combos_Componentes', 'Componentes');
         const comboItems = isCombo ? parseComboComponentsFromExcel(comboRaw) : [];
 
@@ -15550,7 +15786,11 @@ function buildExcelImportPlan(wb, selectedMods) {
           plan.warnings.push(`Inventario fila ${idx + 2}: Imagen_URL ignorada (${rawCode || producto}). Usá http(s)://, LOCAL_OK o vacío.`);
         }
 
-        const codigo = existing ? existing.codigo : (rawCode || getNextProductCode(virtualInv));
+        const codigo = existing
+          ? String(existing.codigo || '').trim().toUpperCase()
+          : (rawCode && !virtualInv.some(p => String(p.codigo || '').trim().toUpperCase() === rawCode)
+            ? rawCode
+            : getNextProductCode(virtualInv));
         if (!existing) {
           virtualInv.push({ codigo, producto: producto || codigo });
           creates++;
@@ -15587,11 +15827,13 @@ function buildExcelImportPlan(wb, selectedMods) {
       let updates = 0, creates = 0;
 
       rawRows.forEach((rawRow, idx) => {
+        if (isEmptyExcelRow(rawRow)) return;
         const get = parseExcelRowReader(rawRow);
         const sysId = String(get('ID_Sistema', 'ID', 'ClientID') || '').trim();
         const barberia = String(get('Barberia', 'Local', 'Nombre') || '').trim().toUpperCase();
         const barbero = String(get('Barbero', 'Encargado') || '').trim().toUpperCase();
         if (!sysId && !barberia) return;
+        if (isRepeatedExcelHeaderRow('clients', { sysId, barberia })) return;
 
         let existing = sysId ? (db.clients || []).find(c => c.id === sysId) : null;
         if (!existing && barberia) {
@@ -15921,48 +16163,53 @@ async function applyExcelImportPlan() {
 
   if (plan.modules.inv) {
     for (const item of plan.modules.inv.items) {
-      const idx = (db.inv || []).findIndex(p => String(p.codigo || '').trim().toUpperCase() === item.codigo);
+      const targetCode = String(item.codigo || '').trim().toUpperCase();
+      const idx = (db.inv || []).findIndex(p => String(p.codigo || '').trim().toUpperCase() === targetCode);
       if (idx !== -1) {
         const cur = db.inv[idx];
-        cur.producto = item.producto;
+        const cleanCode = String(cur.codigo || targetCode).trim().toUpperCase();
+        cur.codigo = sanitizeProductCodeForFirestore(cur.codigo) || cleanCode;
+        cur.producto = item.producto || cur.producto;
         if (!isInvCombo(cur) && !item.isCombo) {
-          cur.stock = item.stock;
-          cur.costo = item.costo;
+          cur.stock = Math.max(0, Number(item.stock) || 0);
+          cur.costo = Math.max(0, Number(item.costo) || 0);
         }
-        cur.venta = item.venta;
+        cur.venta = Math.max(0, Number(item.venta) || 0);
         cur.updatedAt = nowTs;
         if (item.isCombo && item.comboItems.length) {
           cur.isCombo = true;
           cur.components = item.comboItems;
         }
+        // Conservar siempre fotos y miniaturas previas (invPhotoCache / IndexedDB / hasPhoto / thumb / photoUrl)
+        const cachedPhoto = invPhotoCache.get(cleanCode) || await idbGet(MEDIA_STORE_PHOTOS, cleanCode);
+        if (cachedPhoto) {
+          cur.hasPhoto = true;
+          if (!cur.thumb && cachedPhoto.thumbDataUrl) {
+            cur.thumb = cachedPhoto.thumbDataUrl;
+          }
+        }
         if (item.photoAction === 'SET_URL' && item.photoUrl) {
           const prevExtUrl = normalizeExternalPhotoUrl(cur.photoUrl);
           const urlChanged = prevExtUrl !== item.photoUrl;
-          const cleanCode = String(cur.codigo || '').trim().toUpperCase();
-          if (urlChanged || !cur.thumb || cur.hasPhoto) {
+          cur.photoUrl = item.photoUrl;
+          if (urlChanged || !cur.thumb) {
             const generatedThumb = await generateThumbFromExternalUrl(item.photoUrl);
             if (generatedThumb) {
               cur.thumb = generatedThumb;
-            } else if (urlChanged || cur.hasPhoto) {
-              cur.thumb = '';
             }
           }
-          cur.photoUrl = item.photoUrl;
-          if (cur.hasPhoto) {
-            cur.hasPhoto = false;
-            invPhotoCache.delete(cleanCode);
-            await idbDelete(MEDIA_STORE_PHOTOS, cleanCode);
-            enqueueMediaSync('INV::' + cleanCode, true);
-          }
         }
+        if (cur.hasPhoto === undefined) cur.hasPhoto = false;
+        if (typeof cur.thumb !== 'string') cur.thumb = '';
         propagateProductChangesToCartsAndCombos(cur.codigo, cur.codigo, cur.producto, cur.venta);
       } else {
+        const cleanNewCode = sanitizeProductCodeForFirestore(targetCode) || getNextProductCode(db.inv);
         const newProd = {
-          codigo: item.codigo,
-          producto: item.producto,
-          stock: item.stock,
-          costo: item.costo,
-          venta: item.venta,
+          codigo: cleanNewCode,
+          producto: item.producto || cleanNewCode,
+          stock: Math.max(0, Number(item.stock) || 0),
+          costo: Math.max(0, Number(item.costo) || 0),
+          venta: Math.max(0, Number(item.venta) || 0),
           hasPhoto: false,
           thumb: '',
           updatedAt: nowTs

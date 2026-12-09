@@ -1014,6 +1014,10 @@
             <div class="cloud-account-row" id="cloud-account-email" style="display:none;"></div>
             <div class="cloud-last-sync" id="cloud-last-sync-text">Última sincronización: Sin sincronizaciones aún</div>
             <div class="cloud-media-sync" id="cloud-media-sync-text">Multimedia en nube: conectá tu cuenta Google para sincronizar fotos entre dispositivos</div>
+            <div class="cloud-error-retry-box" id="cloud-error-retry-box" style="display:none;">
+              <div class="cloud-error-detail-text" id="cloud-error-detail-text"></div>
+              <button type="button" id="cloud-retry-now-btn" class="btn-primary btn-sm" onclick="retryFirebaseSyncNow()">🔄 Reintentar ahora</button>
+            </div>
           </div>
 
           <!-- CONEXIÓN CON GOOGLE / FIREBASE FIRESTORE -->
