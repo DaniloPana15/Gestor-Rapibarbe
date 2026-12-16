@@ -833,6 +833,7 @@
             <span id="inv-filter-count" class="trend-pill">0 productos</span>
           </div>
           <div class="inv-head-actions">
+            <button type="button" class="btn-ghost inv-import-btn" onclick="copyQuickWhatsAppPriceList()" title="Copiar lista compacta de precios ordenada por categoría (solo productos con stock > 0)">📋 Copiar Lista Rápida WhatsApp</button>
             <button type="button" class="btn-ghost inv-import-btn inv-bulk-photo-btn" onclick="triggerBulkInvPhotoUpload('inv')" title="Seleccionar varias imágenes nombradas por Código (ej: ART-001.jpg)">📸 Subir Fotos en Lote</button>
             <button type="button" class="btn-ghost inv-import-btn" onclick="openInvImportModal()">📥 Importar / Reemplazar Lista</button>
             <button type="button" class="btn-primary inv-new-btn" onclick="openProductModal()">+ Producto</button>
@@ -1034,6 +1035,7 @@
 
             <div id="fb-signed-in-actions" class="form-row" style="display:none;">
               <button type="button" class="btn-primary" onclick="syncFromCloud(false)">🔄 Sincronizar ahora</button>
+              <button type="button" class="btn-ghost" id="fb-redownload-all-btn" onclick="redownloadAllFromCloud()" title="Descarga todas las colecciones completas desde cero (usa lecturas adicionales)">☁️ Re-descargar todo desde la nube</button>
               <button type="button" class="btn-ghost" onclick="firebaseSignOutClick()">🚪 Desconectar cuenta</button>
             </div>
           </div>

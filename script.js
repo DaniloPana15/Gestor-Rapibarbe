@@ -2574,7 +2574,7 @@ function smartCloudSyncTick(fromFocus = false) {
 function armCloudAutoSaveTimer() {
   if (!isFirebaseSignedIn()) return;
   setPendingCloudSyncFlag(true);
-  if (cloudSyncPaused && ['quota', 'auth'].includes(lastSyncErrorKind)) {
+  if (cloudSyncPaused && ['quota', 'auth', 'permission'].includes(lastSyncErrorKind)) {
     renderCloudStatusPanel();
     return;
   }
@@ -2665,6 +2665,39 @@ async function syncFromCloud(silent = false) {
     showToast('☁️ Datos sincronizados en tiempo real con Firebase ✓');
   }
   return ok;
+}
+
+async function redownloadAllFromCloud() {
+  if (!isFirebaseSignedIn() || !window.RapibarbeFirebase || typeof window.RapibarbeFirebase.redownloadAllFromCloud !== 'function') {
+    cloudConnectionState = 'disconnected';
+    renderCloudStatusPanel();
+    showToast('Conectá tu cuenta Google para re-descargar desde la nube.');
+    switchTab('nube');
+    return false;
+  }
+
+  const btn = document.getElementById('fb-redownload-all-btn');
+  const origHtml = btn ? btn.innerHTML : '☁️ Re-descargar todo desde la nube';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '⏳ Descargando todo...';
+  }
+  setSyncStatus('Re-descargando todo desde Firebase...', 'syncing');
+
+  try {
+    const ok = await window.RapibarbeFirebase.redownloadAllFromCloud();
+    if (ok) {
+      showToast('☁️ Todas las colecciones se re-descargaron desde la nube ✓');
+    } else {
+      showToast('⚠️ No se pudo completar la re-descarga completa. Revisá tu conexión o cuota.');
+    }
+    return ok;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+    }
+  }
 }
 
 async function firebaseSignInClick() {
@@ -5121,7 +5154,10 @@ function findProductSuggestions(rawQuery, limit = 8, opts = {}) {
   const raw = String(rawQuery || '').trim();
   const qNorm = stripAccents(raw).toUpperCase().replace(/\s+/g, ' ').trim();
   if (!qNorm) return [];
-  const tokens = qNorm.split(/\s+/).filter(Boolean);
+  const aliasedNorm = typeof normalizeWhatsAppProductAlias === 'function'
+    ? normalizeWhatsAppProductAlias(raw)
+    : qNorm;
+  const searchTerms = aliasedNorm && aliasedNorm !== qNorm ? [aliasedNorm, qNorm] : [qNorm];
   const excludeCombos = Boolean(opts && opts.excludeCombos);
 
   const scored = [];
@@ -5136,23 +5172,28 @@ function findProductSuggestions(rawQuery, limit = 8, opts = {}) {
     const cat = stripAccents(String(p.categoria || '')).toUpperCase().replace(/\s+/g, ' ').trim();
     const words = `${nombre} ${cat}`.split(/\s+/).filter(Boolean);
 
-    let score = 0;
-    if (codigo === qNorm) score = 1200;
-    else if (codigo.startsWith(qNorm)) score = 960;
-    else if (nombre === qNorm) score = 940;
-    else if (nombre.startsWith(qNorm)) score = 780;
-    else if (words.some(w => w.startsWith(qNorm))) score = 640;
-    else if (nombre.includes(qNorm) || codigo.includes(qNorm) || cat.includes(qNorm)) score = 500;
-    else if (tokens.length > 1) {
-      const hay = `${codigo} ${nombre} ${cat}`;
-      const matchedCount = tokens.filter(t => hay.includes(t)).length;
-      if (matchedCount === tokens.length) score = 420;
-      else if (matchedCount > 0 && matchedCount >= Math.ceil(tokens.length * 0.6)) score = 260 + matchedCount * 40;
+    let bestItemScore = 0;
+    for (const term of searchTerms) {
+      const tokens = term.split(/\s+/).filter(Boolean);
+      let score = 0;
+      if (codigo === term) score = 1200;
+      else if (codigo.startsWith(term)) score = 960;
+      else if (nombre === term) score = 940;
+      else if (nombre.startsWith(term)) score = 780;
+      else if (words.some(w => w.startsWith(term))) score = 640;
+      else if (nombre.includes(term) || codigo.includes(term) || cat.includes(term)) score = 500;
+      else if (tokens.length > 1) {
+        const hay = `${codigo} ${nombre} ${cat}`;
+        const matchedCount = tokens.filter(t => hay.includes(t)).length;
+        if (matchedCount === tokens.length) score = 420;
+        else if (matchedCount > 0 && matchedCount >= Math.ceil(tokens.length * 0.6)) score = 260 + matchedCount * 40;
+      }
+      if (score > bestItemScore) bestItemScore = score;
     }
 
-    if (score > 0) {
+    if (bestItemScore > 0) {
       seenCodes.add(codigo);
-      scored.push({ product: p, codigo, score });
+      scored.push({ product: p, codigo, score: bestItemScore });
     }
   });
 
@@ -6035,6 +6076,7 @@ ${extraText ? `"""\n${extraText}\n"""` : ''}
 
 Clientes existentes (con su deuda actual): [${cliList}]
 Productos en stock: [${invList}]
+Alias frecuentes de WhatsApp/audio a considerar: "aster shei"/"after shei" = AFTER SHAVE ORIGINAL BLACK; "cuchilla seniur" = CUCHILLA PARA MAQUINA SENIOR WAHL; "pistola wmark" = SOPLADOR DE AIRE WMARK; "sacapelos" = QUITAPELO; "porta alsas" = PORTA ALZAS; "cliper" = CLIPPER; "cuello" = PAPEL DE CUELLO WMARK.
 
 REGLAS CRÍTICAS DE DESGLOSE:
 1. IDENTIFICACIÓN DE CLIENTE, DEUDA ACTUAL Y FECHA:
@@ -6175,6 +6217,67 @@ function parseArsAmount(str) {
   return m ? Math.round(Number(m[0])) : 0;
 }
 
+/* MAPA DE NORMALIZACIÓN DE ALIAS HABITUALES DE WHATSAPP ANTES DE BUSCAR EN db.inv */
+const WHATSAPP_PRODUCT_ALIASES = [
+  {
+    pattern: /\b(?:aster\s*shei|after\s*shei|aftershave)\b/gi,
+    replacement: 'AFTER SHAVE ORIGINAL BLACK'
+  },
+  {
+    pattern: /\bafter\s+shave\b/gi,
+    replacement: (match, offset, fullStr) => {
+      const after = fullStr.slice(offset + match.length);
+      return /^\s+ORIGINAL\b/i.test(after) ? match : 'AFTER SHAVE ORIGINAL BLACK';
+    }
+  },
+  {
+    pattern: /\bcuchillas?\s+seni[uo]r\b/gi,
+    replacement: 'CUCHILLA PARA MAQUINA SENIOR WAHL'
+  },
+  {
+    pattern: /\bpistolas?\s+wmark\b/gi,
+    replacement: 'SOPLADOR DE AIRE WMARK'
+  },
+  {
+    pattern: /\bsaca\s*pelos?\b/gi,
+    replacement: 'QUITAPELO'
+  },
+  {
+    pattern: /\bporta\s*alsas?\b/gi,
+    replacement: 'PORTA ALZAS'
+  },
+  {
+    pattern: /\bcliper\b/gi,
+    replacement: 'CLIPPER'
+  },
+  {
+    pattern: /\bcuellos?\b/gi,
+    replacement: (match, offset, fullStr) => {
+      const before = fullStr.slice(Math.max(0, offset - 16), offset);
+      const after = fullStr.slice(offset + match.length);
+      if (/\bPAPEL\s*(?:DE\s*)?$/i.test(before) || /^\s*WMARK\b/i.test(after)) {
+        return match;
+      }
+      return 'PAPEL DE CUELLO WMARK';
+    }
+  }
+];
+
+function normalizeWhatsAppProductAlias(rawText) {
+  let out = stripAccents(String(rawText || ''))
+    .replace(/[-–=:|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+  if (!out) return '';
+
+  for (const entry of WHATSAPP_PRODUCT_ALIASES) {
+    out = out.replace(entry.pattern, entry.replacement);
+  }
+
+  return out.replace(/\s+/g, ' ').trim().toUpperCase();
+}
+
 function matchInventoryItemsFromLine(descLine) {
   const cleanLine = (descLine || '')
     .replace(/\$\s*[\d.,]+(?:\s*(?:mil|k))?/gi, '')
@@ -6190,13 +6293,14 @@ function matchInventoryItemsFromLine(descLine) {
   for (const chunk of chunks) {
     const qtyMatch = chunk.match(/^(\d+)\s*(?:x\s*)?(.+)$/i);
     const qty = qtyMatch ? Math.max(1, Number(qtyMatch[1])) : 1;
-    const prodName = stripAccents((qtyMatch ? qtyMatch[2] : chunk).replace(/[-–=:|]/g, ' ').trim()).toUpperCase();
+    const rawProdPart = qtyMatch ? qtyMatch[2] : chunk;
+    const prodName = normalizeWhatsAppProductAlias(rawProdPart);
 
     if (prodName.length < 3) continue;
     const words = prodName.split(/\s+/).filter(w => w.length >= 3);
     if (!words.length) continue;
 
-    const found = db.inv.find(p => {
+    let found = db.inv.find(p => {
       const invUpper = stripAccents((p.producto || '').toUpperCase());
       return invUpper.includes(prodName) || words.every(w => {
         if (invUpper.includes(w)) return true;
@@ -6205,6 +6309,10 @@ function matchInventoryItemsFromLine(descLine) {
         return false;
       });
     });
+
+    if (!found && typeof findBestInventoryMatch === 'function') {
+      found = findBestInventoryMatch(prodName);
+    }
 
     if (found) {
       const prev = foundMap.get(found.codigo);
@@ -7044,11 +7152,18 @@ function showQuickSinglePreview(op) {
   const resolvedItems = Array.isArray(op.resolvedItems) ? [...op.resolvedItems] : [];
   if (!resolvedItems.length && Array.isArray(op.items) && op.items.length) {
     op.items.forEach(it => {
-      const prod = db.inv.find(p => p.codigo === it.codigo);
+      const prod = db.inv.find(p => p.codigo === it.codigo) || findBestInventoryMatch(it.codigo || it.producto || it.name || '');
       if (prod) {
         resolvedItems.push({ codigo: prod.codigo, producto: prod.producto, qty: Number(it.qty) || 1, precio: Number(prod.venta) || 0 });
       }
     });
+  }
+  if (!resolvedItems.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'TAREA' && normTipo !== 'PAGO FACTURA') {
+    const rawDetailText = (op.notas || op.detalle || '').trim();
+    if (rawDetailText) {
+      const aliasMatched = matchInventoryItemsFromLine(rawDetailText);
+      aliasMatched.forEach(it => resolvedItems.push(it));
+    }
   }
 
   let monto = Number(op.montoManual ?? op.totalCalculado) || 0;
@@ -7778,10 +7893,11 @@ function renderBatchReview(ops) {
   dismissQuickSinglePreview();
   pendingBatchOps = ops.map(op => {
     let total = Number(op.montoManual ?? op.totalCalculado) || 0;
+    const normTipo = normalizeOpType(op.tipo);
     const resolvedItems = Array.isArray(op.resolvedItems) ? [...op.resolvedItems] : [];
     if (!resolvedItems.length && op.items && op.items.length) {
       op.items.forEach(it => {
-        const prod = db.inv.find(p => p.codigo === it.codigo);
+        const prod = db.inv.find(p => p.codigo === it.codigo) || findBestInventoryMatch(it.codigo || it.producto || it.name || '');
         if (prod) {
           const qty = Number(it.qty) || 1;
           const precio = Number(prod.venta) || 0;
@@ -7792,7 +7908,16 @@ function renderBatchReview(ops) {
         total = resolvedItems.reduce((acc, it) => acc + (it.qty * it.precio), 0);
       }
     }
-    const normTipo = normalizeOpType(op.tipo);
+    if (!resolvedItems.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'TAREA' && normTipo !== 'PAGO FACTURA') {
+      const rawDetailText = (op.notas || op.detalle || '').trim();
+      if (rawDetailText) {
+        const aliasMatched = matchInventoryItemsFromLine(rawDetailText);
+        aliasMatched.forEach(it => resolvedItems.push(it));
+        if (!total && resolvedItems.length) {
+          total = resolvedItems.reduce((acc, it) => acc + (it.qty * it.precio), 0);
+        }
+      }
+    }
     const rawCli = (op.cliente || '').trim();
     const finalCli = isAnonymousClientName(rawCli)
       ? CONSUMIDOR_FINAL_COMPOSITE
@@ -10487,10 +10612,14 @@ function findBestInventoryMatch(queryOrCode) {
     if (byCode) return byCode;
   }
 
-  const exact = findExactInventoryMatch(raw, raw);
+  const aliasedRaw = typeof normalizeWhatsAppProductAlias === 'function'
+    ? normalizeWhatsAppProductAlias(raw)
+    : raw;
+
+  const exact = findExactInventoryMatch(aliasedRaw, raw) || findExactInventoryMatch(raw, raw);
   if (exact) return exact;
 
-  const normQ = normalizeProductName(raw);
+  const normQ = normalizeProductName(aliasedRaw || raw);
   if (!normQ || normQ.length < 2) return null;
 
   const words = normQ.split(/\s+/).filter(w => w.length >= 2);
@@ -11440,6 +11569,97 @@ function renderInventory() {
   }
 
   renderInventorySummary(items);
+}
+
+const QUICK_PRICE_CATEGORY_ORDER = [
+  '🎁 COMBOS Y PACKS',
+  '✂️ MÁQUINAS Y CORTADORAS',
+  '💨 SECADORES Y SOPLADORES',
+  '🔪 CUCHILLAS, ALZAS Y REPUESTOS',
+  '🪒 TIJERAS, NAVAJAS Y FILOS',
+  '🧴 COSMÉTICA Y BARBERÍA',
+  '🧰 CAPAS, ACCESORIOS E INSUMOS',
+  '📦 OTROS ARTÍCULOS'
+];
+
+function inferInventoryCategory(item) {
+  const explicitCat = String(item && item.categoria || '').trim().toUpperCase();
+  if (explicitCat) return explicitCat;
+  if (item && isInvCombo(item)) return '🎁 COMBOS Y PACKS';
+
+  const name = stripAccents(String(item && item.producto || '')).toUpperCase();
+  if (/\b(?:CUCHILLA|PEINE|ALZA|PORTA\s*ALZA|REPUESTO|GUIA|RESORTE|CARGADOR|BATERIA|TORNILLO)\b/i.test(name)) {
+    return '🔪 CUCHILLAS, ALZAS Y REPUESTOS';
+  }
+  if (/\b(?:TIJERA|NAVAJA|PORTA\s*NAVAJA|FILO|HOJA|GILLETTE|ENTRESACADORA|PULIDORA)\b/i.test(name)) {
+    return '🪒 TIJERAS, NAVAJAS Y FILOS';
+  }
+  if (/\b(?:SOPLADOR|SECADOR|DIFUSOR|PLANCHITA|PISTOLA)\b/i.test(name)) {
+    return '💨 SECADORES Y SOPLADORES';
+  }
+  if (/\b(?:MAQUINA|CLIPPER|TRIMMER|SHAVER|PATILLERA|CORTADORA|WAHL|WMARK|VGR|KEMEI|BABYLISS|JRL)\b/i.test(name) &&
+      !/\b(?:CAPA|PAPEL|CUELLO|ACEITE|CEPILLO|PULVERIZADOR|ESPEJO)\b/i.test(name)) {
+    return '✂️ MÁQUINAS Y CORTADORAS';
+  }
+  if (/\b(?:AFTER\s*SHAVE|GEL|CERA|POMADA|POLVO|TEXTURIZADOR|TALCO|SHAMPOO|ACONDICIONADOR|LOCION|COLONIA|ACEITE|LUBRICANTE|COOL\s*CARE|DESINFECTANTE|ALCOHOL|ESPUMA|CREMA|TINTE|COLOR|DECOLORANTE)\b/i.test(name)) {
+    return '🧴 COSMÉTICA Y BARBERÍA';
+  }
+  if (/\b(?:CAPA|PAPEL|CUELLO|QUITAPELO|CEPILLO|BROCHA|PEINETA|PULVERIZADOR|ROCIADOR|ESPEJO|MALETIN|ESTUCHE|BOLSO|DELANTAL|TOALLA|COLLAR|BANDA|GUANTE)\b/i.test(name)) {
+    return '🧰 CAPAS, ACCESORIOS E INSUMOS';
+  }
+  return '📦 OTROS ARTÍCULOS';
+}
+
+function buildQuickWhatsAppPriceListText() {
+  syncComboDerivedFields();
+  const available = (db.inv || []).filter(item => getEffectiveInvStock(item) > 0);
+  if (!available.length) return { text: '', count: 0 };
+
+  const grouped = new Map();
+  available.forEach(item => {
+    const cat = inferInventoryCategory(item);
+    if (!grouped.has(cat)) grouped.set(cat, []);
+    grouped.get(cat).push(item);
+  });
+
+  const sortedCategories = Array.from(grouped.keys()).sort((a, b) => {
+    const idxA = QUICK_PRICE_CATEGORY_ORDER.indexOf(a);
+    const idxB = QUICK_PRICE_CATEGORY_ORDER.indexOf(b);
+    if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+    if (idxA !== -1) return -1;
+    if (idxB !== -1) return 1;
+    return a.localeCompare(b, 'es');
+  });
+
+  const sections = sortedCategories.map(cat => {
+    const list = grouped.get(cat)
+      .slice()
+      .sort((a, b) => String(a.producto || '').localeCompare(String(b.producto || ''), 'es'));
+    const lines = list.map(it => `${String(it.producto || '').trim()} — ${fmtMoney(Math.max(0, Number(it.venta) || 0))}`);
+    return `*${cat}*\n${lines.join('\n')}`;
+  });
+
+  return {
+    text: `📋 *LISTA DE PRECIOS RAPIBARBE*\n\n${sections.join('\n\n')}`,
+    count: available.length
+  };
+}
+
+function copyQuickWhatsAppPriceList() {
+  const { text, count } = buildQuickWhatsAppPriceListText();
+  if (!count || !text) {
+    showToast('No hay productos con stock disponible (stock > 0) para copiar');
+    return;
+  }
+
+  const label = `Lista rápida WhatsApp (${count} productos)`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text)
+      .then(() => showToast(`📋 ${label} copiada al portapapeles`))
+      .catch(() => fallbackCopyText(text, label));
+  } else {
+    fallbackCopyText(text, label);
+  }
 }
 
 function setExactStock(codigo, nextStock) {

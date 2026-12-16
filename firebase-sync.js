@@ -17,6 +17,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   getDocFromServer,
   setDoc,
   updateDoc,
@@ -40,6 +41,7 @@ export const OperationType = Object.freeze({
 const COLLECTION_NAMES = ['clients', 'movs', 'inv', 'orders', 'tasks', 'invoices', 'trash'];
 const FIREBASE_UID_KEY = 'rapibarbe_fb_uid_v1';
 const FIREBASE_BOOTSTRAP_KEY = 'rapibarbe_fb_bootstrapped_v1';
+const DELTA_SYNC_PREFIX = 'rapibarbe_last_delta_sync_';
 const MAX_BATCH_OPS = 380;
 
 let firebaseConfig = null;
@@ -50,6 +52,8 @@ let initPromise = null;
 let currentUser = null;
 let workspaceReady = false;
 let unsubscribers = [];
+let metaUnsubscriber = null;
+let collectionUnsubscribers = [];
 let hasReconciledSession = false;
 let isPushingBatch = false;
 let queuedPushAfterFinish = false;
@@ -61,6 +65,9 @@ let lastQuotaErrorLink = '';
 let remoteApplyDebounceTimer = null;
 let lastAppliedRemoteRev = 0;
 let permanentErrorRetryCount = 0;
+let syncListenMode = 'full';
+let isDeltaPulling = false;
+let pendingFullCompleteCallback = null;
 const MAX_PERMANENT_ERROR_RETRIES = 2;
 
 function getMyDeviceId() {
@@ -193,6 +200,21 @@ export function handleFirestoreError(error, operationType, path) {
   console.error('Firestore Error: ', JSON.stringify(errInfo));
 
   const classified = classifyFirestoreError(error);
+  if (classified.kind === 'quota' || classified.kind === 'permission' || classified.kind === 'auth') {
+    if (retryPushTimer) {
+      clearTimeout(retryPushTimer);
+      retryPushTimer = null;
+    }
+    if (pushDebounceTimer) {
+      clearTimeout(pushDebounceTimer);
+      pushDebounceTimer = null;
+    }
+    if (pendingFullCompleteCallback) {
+      const cb = pendingFullCompleteCallback;
+      pendingFullCompleteCallback = null;
+      try { cb(false); } catch (e) {}
+    }
+  }
   if (classified.kind === 'quota' && firebaseConfig) {
     if (errMsg.includes('Free daily read units per project') || errMsg.includes('Free daily')) {
       lastQuotaErrorLink = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
@@ -760,6 +782,108 @@ function buildRemoteDbObject() {
   return out;
 }
 
+function getDeltaSyncKey(uid) {
+  return `${DELTA_SYNC_PREFIX}${uid}`;
+}
+
+function getLastDeltaSync(uid) {
+  if (!uid) return 0;
+  try {
+    const raw = Number(localStorage.getItem(getDeltaSyncKey(uid)));
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function setLastDeltaSync(uid, ts) {
+  if (!uid) return 0;
+  const n = Math.floor(Number(ts) || 0);
+  if (!Number.isFinite(n) || n <= 0) return getLastDeltaSync(uid);
+  const prev = getLastDeltaSync(uid);
+  const next = Math.max(prev, n);
+  try {
+    localStorage.setItem(getDeltaSyncKey(uid), String(next));
+  } catch (e) {}
+  return next;
+}
+
+function clearLastDeltaSync(uid) {
+  if (!uid) return;
+  try {
+    localStorage.removeItem(getDeltaSyncKey(uid));
+  } catch (e) {}
+}
+
+function computeMaxSyncedTimestampFromRemoteOrDb(localDb = null) {
+  let maxTs = 0;
+  for (const colName of COLLECTION_NAMES) {
+    const tsField = colName === 'trash' ? 'deletedAt' : 'updatedAt';
+    remoteDocs[colName].forEach((docData) => {
+      const val = Number(docData && docData[tsField]) || Number(docData && docData.createdAt) || 0;
+      if (Number.isFinite(val) && val > maxTs) maxTs = val;
+    });
+    if (localDb && Array.isArray(localDb[colName])) {
+      for (const item of localDb[colName]) {
+        const val = Number(item && item[tsField]) || Number(item && item.createdAt) || 0;
+        if (Number.isFinite(val) && val > maxTs) maxTs = val;
+      }
+    }
+  }
+  return maxTs;
+}
+
+function seedRemoteMirrorFromLocalDb(localDb, uid) {
+  if (!localDb || !uid) return;
+  for (const colName of COLLECTION_NAMES) {
+    const map = remoteDocs[colName];
+    map.clear();
+    lastSyncedIds[colName].clear();
+    const arr = Array.isArray(localDb[colName]) ? localDb[colName] : [];
+    for (const item of arr) {
+      const docId = getLocalItemDocId(colName, item);
+      if (!docId) continue;
+      const serialized = serializeEntity(colName, item, uid, docId);
+      if (serialized) {
+        map.set(docId, serialized);
+        lastSyncedIds[colName].add(docId);
+      }
+    }
+  }
+}
+
+function pruneRemoteDocFromTrashEntry(trashEntry) {
+  if (!trashEntry || typeof trashEntry !== 'object') return;
+  const typeToCol = {
+    CLIENT: 'clients',
+    PRODUCT: 'inv',
+    TASK: 'tasks',
+    MOVEMENT: 'movs',
+    ORDER: 'orders',
+    INVOICE: 'invoices'
+  };
+  const targetCol = typeToCol[String(trashEntry.type || '').toUpperCase()];
+  if (!targetCol || !trashEntry.data || typeof trashEntry.data !== 'object') return;
+  const targetId = getLocalItemDocId(targetCol, trashEntry.data);
+  if (!targetId) return;
+  const existing = remoteDocs[targetCol].get(targetId);
+  if (!existing) return;
+  const existingTs = Number(existing.updatedAt) || Number(existing.createdAt) || 0;
+  const deletedAt = Number(trashEntry.deletedAt) || 0;
+  if (deletedAt >= existingTs) {
+    remoteDocs[targetCol].delete(targetId);
+  }
+}
+
+function detachCollectionListenersOnly() {
+  collectionUnsubscribers.forEach(unsub => {
+    try { unsub(); } catch (e) {}
+  });
+  collectionUnsubscribers = [];
+  unsubscribers = metaUnsubscriber ? [metaUnsubscriber] : [];
+  syncListenMode = 'delta';
+}
+
 function clearSubscriptions() {
   if (remoteApplyDebounceTimer) {
     clearTimeout(remoteApplyDebounceTimer);
@@ -770,6 +894,15 @@ function clearSubscriptions() {
     try { unsub(); } catch (e) {}
   });
   unsubscribers = [];
+  metaUnsubscriber = null;
+  collectionUnsubscribers = [];
+  syncListenMode = 'full';
+  isDeltaPulling = false;
+  if (pendingFullCompleteCallback) {
+    const cb = pendingFullCompleteCallback;
+    pendingFullCompleteCallback = null;
+    try { cb(false); } catch (e) {}
+  }
   hasReconciledSession = false;
   workspaceReady = false;
   for (const k of Object.keys(initialLoaded)) initialLoaded[k] = false;
@@ -799,14 +932,153 @@ function scheduleDebouncedRemoteApply(revToApply, delayMs = 350) {
     }
 
     lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, revToApply);
-    await applyRemoteToLocalApp();
+    if (syncListenMode === 'delta' && currentUser && currentUser.emailVerified) {
+      await pullIncrementalDeltas(currentUser.uid, getLastDeltaSync(currentUser.uid), {
+        targetRev: revToApply,
+        applyUi: true
+      });
+    } else {
+      await applyRemoteToLocalApp();
+    }
   }, delayMs);
 }
 
-async function onInitialSnapshotsComplete() {
+async function pullIncrementalDeltas(uid, sinceTs, opts = {}) {
+  if (!firestoreDb || !uid || isDeltaPulling) return { changedCount: 0, maxTs: Number(sinceTs) || 0 };
+  isDeltaPulling = true;
+  const baseSince = Math.max(0, Math.floor(Number(sinceTs) || 0));
+  let maxSeenTs = baseSince;
+  let changedCount = 0;
+
+  try {
+    for (const colName of COLLECTION_NAMES) {
+      const colPath = `users/${uid}/${colName}`;
+      const tsField = colName === 'trash' ? 'deletedAt' : 'updatedAt';
+      const colRef = collection(firestoreDb, 'users', uid, colName);
+      let snap = null;
+
+      try {
+        const deltaQ = query(colRef, where('ownerId', '==', uid), where(tsField, '>', baseSince));
+        snap = await getDocs(deltaQ);
+      } catch (err) {
+        const code = err && err.code ? String(err.code).toLowerCase() : '';
+        const msg = err && err.message ? String(err.message).toLowerCase() : '';
+        if (code.includes('failed-precondition') || msg.includes('requires an index')) {
+          console.warn('Índice compuesto requerido para consulta incremental en', colPath, '- usando lectura de respaldo:', err.message);
+          snap = await getDocs(query(colRef, where('ownerId', '==', uid)));
+        } else {
+          handleFirestoreError(err, OperationType.LIST, colPath);
+          throw err;
+        }
+      }
+
+      if (snap) {
+        snap.forEach((d) => {
+          const data = d.data();
+          remoteDocs[colName].set(d.id, data);
+          changedCount++;
+          const docTs = Number(data && data[tsField]) || Number(data && data.createdAt) || 0;
+          if (Number.isFinite(docTs) && docTs > maxSeenTs) {
+            maxSeenTs = docTs;
+          }
+          if (colName === 'trash') {
+            pruneRemoteDocFromTrashEntry(data);
+          }
+        });
+      }
+    }
+
+    if (maxSeenTs > baseSince) {
+      setLastDeltaSync(uid, maxSeenTs);
+    }
+
+    const targetRev = Number(opts.targetRev) || Number(remoteDocs.meta && remoteDocs.meta.rev) || 0;
+    if (targetRev > 0) {
+      lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, targetRev);
+    }
+
+    if (opts.applyUi !== false) {
+      if (targetRev > 0 && typeof window.clearStaleLocalDirtyFlag === 'function') {
+        window.clearStaleLocalDirtyFlag(targetRev);
+      }
+      await applyRemoteToLocalApp();
+    }
+
+    return { changedCount, maxTs: maxSeenTs };
+  } catch (err) {
+    console.warn('Error en descarga incremental Firestore:', err);
+    return { changedCount, maxTs: maxSeenTs, error: err };
+  } finally {
+    isDeltaPulling = false;
+  }
+}
+
+async function onInitialDeltaSyncReady(user, metaData, remoteRev, localRev) {
+  const uid = user.uid;
+  const localDb = getLocalDbSnapshot();
+  localStorage.setItem(FIREBASE_UID_KEY, uid);
+  localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+
+  if (!metaData) {
+    if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
+      await window.autoEnqueueUnsyncedLocalMedia();
+    }
+    await pushLocalDbToFirestore(false);
+    return;
+  }
+
+  if (remoteRev > localRev) {
+    if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+      window.clearStaleLocalDirtyFlag(remoteRev);
+    }
+    await pullIncrementalDeltas(uid, getLastDeltaSync(uid), {
+      targetRev: remoteRev,
+      applyUi: true
+    });
+    return;
+  }
+
+  if (localRev > remoteRev) {
+    if (remoteRev > 0) {
+      await pullIncrementalDeltas(uid, getLastDeltaSync(uid), {
+        targetRev: remoteRev,
+        applyUi: false
+      });
+      mergeLocalAndRemoteIntoLocalDb(localDb);
+      snapshotKnownIdsFromDb(localDb);
+    }
+    if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
+      await window.autoEnqueueUnsyncedLocalMedia();
+    }
+    await pushLocalDbToFirestore(false);
+    return;
+  }
+
+  // remoteRev === localRev: sin lecturas de colecciones
+  lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, remoteRev);
+  const hasRealUnsyncedMedia = typeof window.hasRealUnsyncedMediaForFirebase === 'function'
+    ? window.hasRealUnsyncedMediaForFirebase()
+    : false;
+
+  if (hasRealUnsyncedMedia) {
+    await pushLocalDbToFirestore(false);
+    return;
+  }
+
+  if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+    window.clearStaleLocalDirtyFlag(remoteRev);
+  }
+  if (typeof window.onFirebaseSyncComplete === 'function') {
+    window.onFirebaseSyncComplete(remoteRev);
+  }
+  notifyAppUi();
+}
+
+async function onInitialSnapshotsComplete(options = {}) {
   if (hasReconciledSession || !currentUser || !currentUser.emailVerified) return;
   hasReconciledSession = true;
 
+  const forceFull = Boolean(options && options.forceFull);
   const uid = currentUser.uid;
   const localDb = getLocalDbSnapshot();
   const localHasData = hasAnyRecordsInDb(localDb);
@@ -819,17 +1091,40 @@ async function onInitialSnapshotsComplete() {
 
   lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, remoteRev);
 
+  const finishFullSession = (ok = true) => {
+    const maxTs = computeMaxSyncedTimestampFromRemoteOrDb(getLocalDbSnapshot());
+    setLastDeltaSync(uid, maxTs > 0 ? maxTs : Date.now());
+    detachCollectionListenersOnly();
+    if (pendingFullCompleteCallback) {
+      const cb = pendingFullCompleteCallback;
+      pendingFullCompleteCallback = null;
+      try { cb(ok); } catch (e) {}
+    }
+  };
+
+  if (forceFull && remoteHasData) {
+    if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+      window.clearStaleLocalDirtyFlag(remoteRev);
+    }
+    await applyRemoteToLocalApp();
+    localStorage.setItem(FIREBASE_UID_KEY, uid);
+    localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+    finishFullSession(true);
+    return;
+  }
+
   // 1. Migración inicial si la nube está vacía y el cliente tiene datos locales
   if (!remoteHasData && localHasData) {
     if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
       await window.autoEnqueueUnsyncedLocalMedia();
     }
-    await pushLocalDbToFirestore(false);
+    const pushedOk = await pushLocalDbToFirestore(false);
     localStorage.setItem(FIREBASE_UID_KEY, uid);
     localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
-    if (typeof window.showToast === 'function') {
+    if (pushedOk && typeof window.showToast === 'function') {
       window.showToast('☁️ ¡Tus datos y fotos se migraron a Firebase en tiempo real!');
     }
+    finishFullSession(pushedOk);
     return;
   }
 
@@ -841,6 +1136,7 @@ async function onInitialSnapshotsComplete() {
     await applyRemoteToLocalApp();
     localStorage.setItem(FIREBASE_UID_KEY, uid);
     localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+    finishFullSession(true);
     return;
   }
 
@@ -854,6 +1150,7 @@ async function onInitialSnapshotsComplete() {
       await applyRemoteToLocalApp();
       localStorage.setItem(FIREBASE_UID_KEY, uid);
       localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+      finishFullSession(true);
       return;
     }
 
@@ -864,9 +1161,10 @@ async function onInitialSnapshotsComplete() {
         : false;
 
       if (hasRealUnsyncedMedia) {
-        await pushLocalDbToFirestore(false);
+        const pushedOk = await pushLocalDbToFirestore(false);
         localStorage.setItem(FIREBASE_UID_KEY, uid);
         localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+        finishFullSession(pushedOk);
         return;
       }
 
@@ -876,6 +1174,7 @@ async function onInitialSnapshotsComplete() {
       await applyRemoteToLocalApp();
       localStorage.setItem(FIREBASE_UID_KEY, uid);
       localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+      finishFullSession(true);
       return;
     }
 
@@ -885,12 +1184,13 @@ async function onInitialSnapshotsComplete() {
     if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
       await window.autoEnqueueUnsyncedLocalMedia();
     }
-    await pushLocalDbToFirestore(false);
+    const pushedOk = await pushLocalDbToFirestore(false);
     localStorage.setItem(FIREBASE_UID_KEY, uid);
     localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
-    if (!alreadyBootstrapped && typeof window.showToast === 'function') {
+    if (pushedOk && !alreadyBootstrapped && typeof window.showToast === 'function') {
       window.showToast('☁️ Datos combinados y sincronizados con Firebase ✓');
     }
+    finishFullSession(pushedOk);
     return;
   }
 
@@ -904,6 +1204,7 @@ async function onInitialSnapshotsComplete() {
     window.onFirebaseSyncComplete(0);
   }
   notifyAppUi();
+  finishFullSession(true);
 }
 
 function mergeLocalAndRemoteIntoLocalDb(localDb) {
@@ -945,27 +1246,55 @@ async function applyRemoteToLocalApp() {
   notifyAppUi();
 }
 
-function attachRealtimeListeners(user) {
+function attachRealtimeListeners(user, options = {}) {
   clearSubscriptions();
   if (!firestoreDb || !user || !user.uid || !user.emailVerified) {
+    if (options && typeof options.onComplete === 'function') {
+      try { options.onComplete(false); } catch (e) {}
+    }
     notifyAppUi();
     return;
   }
 
-  const uid = user.uid;
+  const forceFull = Boolean(options && options.forceFull);
+  if (options && typeof options.onComplete === 'function') {
+    pendingFullCompleteCallback = options.onComplete;
+  }
 
-  // 1. Escuchar meta/syncState: orquesta las actualizaciones de UI entre dispositivos
+  const uid = user.uid;
+  const localDb = getLocalDbSnapshot();
+  const localHasData = hasAnyRecordsInDb(localDb);
+  const lastDeltaSync = getLastDeltaSync(uid);
+  const useDeltaMode = !forceFull && localHasData && lastDeltaSync > 0;
+
+  syncListenMode = useDeltaMode ? 'delta' : 'full';
+  if (useDeltaMode) {
+    seedRemoteMirrorFromLocalDb(localDb, uid);
+  }
+
+  // 1. Escuchar meta/syncState en tiempo real: coordina cambios entre dispositivos con mínimo consumo de lecturas
   const metaPath = `users/${uid}/meta/syncState`;
   const metaUnsub = onSnapshot(
     doc(firestoreDb, 'users', uid, 'meta', 'syncState'),
     (snap) => {
       const metaData = snap.exists() ? snap.data() : null;
       remoteDocs.meta = metaData;
+
+      if (syncListenMode === 'delta' && !hasReconciledSession) {
+        hasReconciledSession = true;
+        initialLoaded.meta = true;
+        for (const col of COLLECTION_NAMES) initialLoaded[col] = true;
+        const remoteRev = Number(metaData && metaData.rev) || 0;
+        const localRev = Number(getLocalDbSnapshot()?._sync?.rev) || 0;
+        onInitialDeltaSyncReady(user, metaData, remoteRev, localRev);
+        return;
+      }
+
       const wasReady = allInitialSnapshotsReady();
       initialLoaded.meta = true;
 
       if (!wasReady && allInitialSnapshotsReady()) {
-        onInitialSnapshotsComplete();
+        onInitialSnapshotsComplete({ forceFull });
         return;
       }
 
@@ -979,7 +1308,7 @@ function attachRealtimeListeners(user) {
       const localRev = Number(getLocalDbSnapshot()?._sync?.rev) || 0;
       const isFromAnotherDevice = (remoteDevice && remoteDevice !== myDevice) || (!remoteDevice && remoteRev > localRev);
 
-      // Solo aplicamos/redibujamos la UI cuando cambie meta/syncState.rev originado por OTRO deviceId
+      // Solo consultamos deltas / redibujamos la UI cuando cambie meta/syncState.rev originado por OTRO deviceId
       if (remoteRev > 0 && isFromAnotherDevice && remoteRev > lastAppliedRemoteRev) {
         scheduleDebouncedRemoteApply(remoteRev, 350);
       }
@@ -988,9 +1317,14 @@ function attachRealtimeListeners(user) {
       handleFirestoreError(error, OperationType.GET, metaPath);
     }
   );
+  metaUnsubscriber = metaUnsub;
   unsubscribers.push(metaUnsub);
 
-  // 2. Escuchar cada colección de datos: actualiza snapshots en memoria SIN redibujados constantes
+  if (useDeltaMode) {
+    return;
+  }
+
+  // 2. Descarga completa inicial ÚNICAMENTE cuando localDb está vacío, falta lastDeltaSync o se pidió re-descarga manual
   for (const colName of COLLECTION_NAMES) {
     const colPath = `users/${uid}/${colName}`;
     const q = query(collection(firestoreDb, 'users', uid, colName), where('ownerId', '==', uid));
@@ -1005,15 +1339,14 @@ function attachRealtimeListeners(user) {
         const wasReady = allInitialSnapshotsReady();
         initialLoaded[colName] = true;
         if (!wasReady && allInitialSnapshotsReady()) {
-          onInitialSnapshotsComplete();
+          onInitialSnapshotsComplete({ forceFull });
         }
-        // Nota: en ejecución normal no se llama a applyRemoteToLocalApp() por cada colección,
-        // evitando redibujados en cascada. La aplicación global es coordinada por meta/syncState.
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, colPath);
       }
     );
+    collectionUnsubscribers.push(unsub);
     unsubscribers.push(unsub);
   }
 }
@@ -1239,16 +1572,23 @@ export async function pushLocalDbToFirestore(isAuto = true) {
       localDb._media.items = sanitizeMediaItemsMap(currentMediaItems);
     }
 
+    const pushNowTs = Date.now();
+    const lastKnownDeltaTs = getLastDeltaSync(uid);
+
     // 2. Differential batch ops across all 7 collections
     const batchOps = [];
     for (const colName of COLLECTION_NAMES) {
       const localArr = Array.isArray(localDb[colName]) ? localDb[colName] : [];
       const localById = new Map();
+      const rawItemById = new Map();
       for (const item of localArr) {
         const docId = getLocalItemDocId(colName, item);
         if (!docId) continue;
         const serialized = serializeEntity(colName, item, uid, docId);
-        if (serialized) localById.set(docId, serialized);
+        if (serialized) {
+          localById.set(docId, serialized);
+          rawItemById.set(docId, item);
+        }
       }
 
       const remoteMap = remoteDocs[colName];
@@ -1260,6 +1600,17 @@ export async function pushLocalDbToFirestore(isAuto = true) {
         const ref = doc(firestoreDb, 'users', uid, colName, docId);
 
         if (!existingRemote) {
+          if (colName === 'trash') {
+            if ((Number(serialized.deletedAt) || 0) <= lastKnownDeltaTs) {
+              serialized.deletedAt = Math.max(Number(serialized.deletedAt) || 0, pushNowTs);
+              const rawIt = rawItemById.get(docId);
+              if (rawIt) rawIt.deletedAt = serialized.deletedAt;
+            }
+          } else if ((Number(serialized.updatedAt) || 0) <= lastKnownDeltaTs) {
+            serialized.updatedAt = Math.max(Number(serialized.updatedAt) || 0, pushNowTs);
+            const rawIt = rawItemById.get(docId);
+            if (rawIt) rawIt.updatedAt = serialized.updatedAt;
+          }
           batchOps.push({
             type: 'set',
             merge: false,
@@ -1288,6 +1639,12 @@ export async function pushLocalDbToFirestore(isAuto = true) {
 
           const cleanRemote = stripTsFieldsForComparison(existingRemote);
           if (!stableEqual(serialized, cleanRemote)) {
+            const minNextTs = Math.max(Number(existingRemote.updatedAt) || 0, lastKnownDeltaTs);
+            if ((Number(serialized.updatedAt) || 0) <= minNextTs) {
+              serialized.updatedAt = Math.max(pushNowTs, minNextTs + 1);
+              const rawIt = rawItemById.get(docId);
+              if (rawIt) rawIt.updatedAt = serialized.updatedAt;
+            }
             const hasRealFsCreatedAt = Boolean(
               existingRemote.fsCreatedAt &&
               typeof existingRemote.fsCreatedAt === 'object' &&
@@ -1437,6 +1794,10 @@ export async function pushLocalDbToFirestore(isAuto = true) {
     }
 
     lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, revBeforeSend);
+    const maxSyncedTs = computeMaxSyncedTimestampFromRemoteOrDb(localDb);
+    if (maxSyncedTs > 0) {
+      setLastDeltaSync(uid, maxSyncedTs);
+    }
     if (typeof window.onFirebaseSyncComplete === 'function') {
       window.onFirebaseSyncComplete(revBeforeSend);
     }
@@ -1444,9 +1805,14 @@ export async function pushLocalDbToFirestore(isAuto = true) {
   } catch (err) {
     console.warn('Firebase push paused/failed:', err);
     const classified = classifyFirestoreError(err);
-    const isPermanent = ['permission', 'quota', 'schema', 'auth'].includes(classified.kind);
+    const isImmediateStop = ['quota', 'permission', 'auth'].includes(classified.kind);
+    const isSchemaPermanent = classified.kind === 'schema';
 
-    if (isPermanent && permanentErrorRetryCount >= MAX_PERMANENT_ERROR_RETRIES) {
+    if (isImmediateStop || (isSchemaPermanent && permanentErrorRetryCount >= MAX_PERMANENT_ERROR_RETRIES)) {
+      if (retryPushTimer) {
+        clearTimeout(retryPushTimer);
+        retryPushTimer = null;
+      }
       if (typeof window.onFirebasePushPaused === 'function') {
         window.onFirebasePushPaused({
           kind: classified.kind,
@@ -1481,9 +1847,40 @@ export async function pushLocalDbToFirestore(isAuto = true) {
 }
 
 function scheduleRetryPush(classified = null) {
-  if (!currentUser || !currentUser.emailVerified || retryPushTimer) return;
-  const isPermanent = classified && ['permission', 'quota', 'schema', 'auth'].includes(classified.kind);
-  if (isPermanent) {
+  if (!currentUser || !currentUser.emailVerified) return;
+
+  // Detención inmediata sin reintentos en bucle ante resource-exhausted o permission-denied (o auth)
+  const isImmediateStop = classified && (
+    classified.kind === 'quota' ||
+    classified.kind === 'permission' ||
+    classified.kind === 'auth' ||
+    classified.code === 'resource-exhausted' ||
+    classified.code === 'permission-denied'
+  );
+  if (isImmediateStop) {
+    if (retryPushTimer) {
+      clearTimeout(retryPushTimer);
+      retryPushTimer = null;
+    }
+    if (pushDebounceTimer) {
+      clearTimeout(pushDebounceTimer);
+      pushDebounceTimer = null;
+    }
+    if (typeof window.onFirebasePushPaused === 'function') {
+      window.onFirebasePushPaused({
+        kind: classified.kind,
+        code: classified.code,
+        message: classified.userMessage,
+        retriesExhausted: true
+      });
+    }
+    return;
+  }
+
+  if (retryPushTimer) return;
+
+  const isSchemaPermanent = classified && classified.kind === 'schema';
+  if (isSchemaPermanent) {
     if (permanentErrorRetryCount >= MAX_PERMANENT_ERROR_RETRIES) {
       if (typeof window.onFirebasePushPaused === 'function') {
         window.onFirebasePushPaused({
@@ -1611,10 +2008,42 @@ export async function forceSyncNow() {
   if (!currentUser || !currentUser.emailVerified) {
     return false;
   }
+  const uid = currentUser.uid;
   const localDb = getLocalDbSnapshot();
+  const localRev = Number(localDb && localDb._sync && localDb._sync.rev) || 0;
+
+  if (syncListenMode === 'delta') {
+    try {
+      const metaSnap = await getDoc(doc(firestoreDb, 'users', uid, 'meta', 'syncState'));
+      const metaData = metaSnap.exists() ? metaSnap.data() : null;
+      remoteDocs.meta = metaData;
+      const remoteRev = Number(metaData && metaData.rev) || 0;
+
+      if (metaData && remoteRev > localRev) {
+        await pullIncrementalDeltas(uid, getLastDeltaSync(uid), { targetRev: remoteRev, applyUi: true });
+        return true;
+      }
+      if (localRev > remoteRev || (typeof window.hasPendingFirebaseOrMediaSync === 'function' && window.hasPendingFirebaseOrMediaSync())) {
+        return await pushLocalDbToFirestore(false);
+      }
+      if (metaData && remoteRev === localRev) {
+        if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+          window.clearStaleLocalDirtyFlag(remoteRev);
+        }
+        if (typeof window.onFirebaseSyncComplete === 'function') {
+          window.onFirebaseSyncComplete(remoteRev);
+        }
+        notifyAppUi();
+        return true;
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `users/${uid}/meta/syncState`);
+      return false;
+    }
+  }
+
   const remoteHasData = hasAnyRecordsInRemote();
   const remoteRev = Number(remoteDocs.meta && remoteDocs.meta.rev) || 0;
-  const localRev = Number(localDb && localDb._sync && localDb._sync.rev) || 0;
 
   // Si la nube tiene datos y es igual o más reciente, descargamos limpiamente
   // evitando que flags viejos bloqueen la aplicación de los datos más recientes
@@ -1628,6 +2057,31 @@ export async function forceSyncNow() {
 
   // Si este dispositivo tiene cambios locales estrictamente más recientes o la nube está vacía, subimos
   return await pushLocalDbToFirestore(false);
+}
+
+export async function redownloadAllFromCloud() {
+  await init();
+  if (!currentUser || !currentUser.emailVerified) {
+    return false;
+  }
+  const uid = currentUser.uid;
+  clearLastDeltaSync(uid);
+  if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+    window.clearStaleLocalDirtyFlag(0);
+  }
+  return await new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(Boolean(ok));
+    };
+    setTimeout(() => done(false), 30000);
+    attachRealtimeListeners(currentUser, {
+      forceFull: true,
+      onComplete: done
+    });
+  });
 }
 
 export function getPublicStatus() {
@@ -1744,6 +2198,7 @@ window.RapibarbeFirebase = {
   pushNow: pushLocalDbToFirestore,
   retryNow,
   forceSyncNow,
+  redownloadAllFromCloud,
   fetchMediaDocFromFirestore,
   mediaKeyToDocId,
   getStatus: getPublicStatus
