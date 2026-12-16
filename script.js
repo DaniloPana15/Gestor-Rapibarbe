@@ -55,6 +55,7 @@ let activePreviewBlobUrls = [];
 let currentViewedInvoiceFileId = '';
 
 const RAPIBARBE_PRE_IMPORT_BACKUP_KEY = 'rapibarbe_pre_import_backup_v1';
+const RAPIBARBE_INV_ALIASES_KEY = 'rapibarbe_inv_aliases_v1';
 const TASK_CATEGORIES = {
   GENERAL:   { key: 'GENERAL',   label: '📌 General' },
   COMPRAS:   { key: 'COMPRAS',   label: '🛒 Compras / Proveedores' },
@@ -88,6 +89,7 @@ let activeInvSummaryScope = 'ALL';
 let activeInvSummaryBasis = 'STOCK';
 let lastEditedInvFlash = null;
 let currentProductModalFoto = '';
+let currentProductModalAliases = [];
 let currentComboComponents = [];
 let invQuickSingleDraft = null;
 let invPendingBatchOps = [];
@@ -98,6 +100,7 @@ let returnEditedClientContext = null;
 let returnProductModalContext = null;
 let allowDuplicateClientConfirm = false;
 let allowDuplicateProductConfirm = false;
+let pendingBulkImportPlan = null;
 let lastEditedClientFlash = null;
 let currentCart = [];
 let editOpCart = [];
@@ -798,6 +801,7 @@ function ensureDbArrays() {
         p.venta = Math.max(0, Number(p.venta) || 0);
       }
     });
+    hydrateInvAliasesIntoDb(db);
     syncComboDerivedFields(db.inv);
   }
   if (!Array.isArray(db.orders)) db.orders = [];
@@ -1154,6 +1158,7 @@ function formatSyncErrorUi(info) {
 }
 
 function saveLocalDbSnapshot() {
+  syncInvAliasesToLocalStorage(db.inv);
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
     return true;
@@ -2891,6 +2896,7 @@ window.applyRemoteDbFromFirebase = async (remoteRecord) => {
   if (!remoteRecord || typeof remoteRecord !== 'object') return;
   db = remoteRecord;
   ensureDbArrays();
+  hydrateInvAliasesIntoDb(db);
   const purgedRemote = purgeExpiredTrashItemsCore(Date.now(), false);
   stripHeavyMediaFromDb(db);
   await hydrateMediaFromIdb();
@@ -5149,15 +5155,318 @@ function selectMovFormClient(composite) {
   hideSuggestionBox('mov-client-suggestions');
 }
 
-/* --- MOTOR UNIFICADO DE AUTOCOMPLETADO AZUL DE PRODUCTOS --- */
+/* --- MOTOR INTELIGENTE DE NORMALIZACIÓN, ETIQUETAS Y BÚSQUEDA TIPO YOUTUBE --- */
+const SEARCH_CONNECTOR_WORDS = new Set([
+  'de', 'para', 'y', 'con', 'el', 'la', 'los', 'las', 'del', 'al', 'en'
+]);
+
+const SEARCH_TYPO_CORRECTIONS = {
+  trimer: 'trimmer',
+  trimers: 'trimmer',
+  trimmmer: 'trimmer',
+  cchilla: 'cuchilla',
+  cuchila: 'cuchilla',
+  cuchilas: 'cuchillas',
+  guecos: 'huecos',
+  gueco: 'hueco',
+  huekos: 'huecos',
+  sanitisante: 'sanitizante',
+  sanitizant: 'sanitizante',
+  sanitisant: 'sanitizante',
+  seniur: 'senior',
+  cliper: 'clipper',
+  clipers: 'clipper',
+  clippers: 'clipper',
+  alsas: 'alzas',
+  alsa: 'alza',
+  shaber: 'shaver',
+  cheiver: 'shaver',
+  tezturizador: 'texturizador',
+  texturisador: 'texturizador',
+  antideslisante: 'antideslizante',
+  antideslizant: 'antideslizante',
+  swich: 'switch',
+  suich: 'switch',
+  patiyera: 'patillera',
+  tijeras: 'tijera',
+  navajas: 'navaja',
+  capas: 'capa',
+  maquinas: 'maquina',
+  cuchillas: 'cuchilla',
+  cepillos: 'cepillo',
+  filos: 'filo',
+  peines: 'peine',
+  alzas: 'alza',
+  sopladores: 'soplador',
+  secadores: 'secador',
+  cables: 'cable',
+  baterias: 'bateria',
+  cargadores: 'cargador'
+};
+
+function normalizarTexto(str, opts = {}) {
+  const removeConnectors = opts.removeConnectors !== false;
+  let s = stripAccents(String(str || ''))
+    .toLowerCase()
+    .replace(/([a-z])([0-9])/g, '$1 $2')
+    .replace(/([0-9])([a-z])/g, '$1 $2')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!s) return '';
+
+  const tokens = s.split(' ').filter(Boolean).map(tok => SEARCH_TYPO_CORRECTIONS[tok] || tok);
+  const filtered = removeConnectors
+    ? tokens.filter(tok => !SEARCH_CONNECTOR_WORDS.has(tok))
+    : tokens;
+
+  return (filtered.length ? filtered : tokens).join(' ').trim();
+}
+
+function tokenizeNormalizedSearch(str) {
+  const norm = normalizarTexto(str, { removeConnectors: true });
+  return norm ? norm.split(/\s+/).filter(Boolean) : [];
+}
+
+function levenshteinBounded(a, b, maxDist = 1) {
+  if (a === b) return 0;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > maxDist) return maxDist + 1;
+  let prev = new Array(lb + 1);
+  let curr = new Array(lb + 1);
+  for (let j = 0; j <= lb; j++) prev[j] = j;
+  for (let i = 1; i <= la; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    for (let j = 1; j <= lb; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (curr[j] < rowMin) rowMin = curr[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev; prev = curr; curr = tmp;
+  }
+  return prev[lb];
+}
+
+function normalizeAliasList(input, excludeProductName = '') {
+  const arr = Array.isArray(input)
+    ? input
+    : (typeof input === 'string' ? input.split(/[,;\n]+/) : []);
+  const excludeNorm = normalizarTexto(excludeProductName || '');
+  const seen = new Set();
+  const out = [];
+
+  for (const raw of arr) {
+    const clean = String(raw || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    if (!clean) continue;
+    const norm = normalizarTexto(clean);
+    if (!norm) continue;
+    if (excludeNorm && norm === excludeNorm) continue;
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(clean);
+  }
+  return out;
+}
+
+function loadInvAliasesMapFromStorage() {
+  try {
+    const raw = localStorage.getItem(RAPIBARBE_INV_ALIASES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function syncInvAliasesToLocalStorage(invList = db.inv) {
+  try {
+    const existing = loadInvAliasesMapFromStorage();
+    const next = { ...existing };
+    const seenInInv = new Set();
+    (invList || []).forEach(p => {
+      if (!p || typeof p !== 'object') return;
+      const code = String(p.codigo || '').trim().toUpperCase();
+      if (!code) return;
+      seenInInv.add(code);
+      const cleanAliases = normalizeAliasList(p.aliases || [], p.producto);
+      p.aliases = cleanAliases;
+      if (cleanAliases.length) next[code] = cleanAliases;
+      else delete next[code];
+    });
+    if (Object.keys(next).length > 0) {
+      localStorage.setItem(RAPIBARBE_INV_ALIASES_KEY, JSON.stringify(next));
+    } else {
+      localStorage.removeItem(RAPIBARBE_INV_ALIASES_KEY);
+    }
+  } catch (e) {}
+}
+
+function hydrateInvAliasesIntoDb(targetDb = db, preferExistingItemAliases = false) {
+  if (!targetDb || !Array.isArray(targetDb.inv)) return;
+  const storedMap = loadInvAliasesMapFromStorage();
+  targetDb.inv.forEach(p => {
+    if (!p || typeof p !== 'object') return;
+    const code = String(p.codigo || '').trim().toUpperCase();
+    const stored = (code && Array.isArray(storedMap[code])) ? storedMap[code] : [];
+    const onItem = Array.isArray(p.aliases) ? p.aliases : [];
+    const combined = preferExistingItemAliases
+      ? [...onItem, ...stored]
+      : [...stored, ...onItem];
+    p.aliases = normalizeAliasList(combined, p.producto);
+  });
+}
+
+function mergeAliasesIntoProduct(targetProd, extraAliases = []) {
+  if (!targetProd || typeof targetProd !== 'object') return [];
+  targetProd.aliases = normalizeAliasList([...(targetProd.aliases || []), ...extraAliases], targetProd.producto);
+  return targetProd.aliases;
+}
+
+function tokenMatchesFieldTokens(qTok, fieldTokens, fieldJoined) {
+  if (!qTok) return 0;
+  if (fieldTokens.includes(qTok)) return 1.0;
+  if (fieldTokens.some(ft => ft.startsWith(qTok) || (qTok.length >= 3 && qTok.startsWith(ft)))) return 0.85;
+  if (fieldJoined && fieldJoined.includes(qTok)) return 0.78;
+  if (qTok.length >= 4 && fieldTokens.some(ft => ft.length >= 4 && levenshteinBounded(qTok, ft, 1) <= 1)) return 0.72;
+  return 0;
+}
+
+function computeProductSearchScore(rawQuery, prod) {
+  if (!prod) return { score: 0, matchedAlias: '' };
+  const raw = String(rawQuery || '').trim();
+  if (!raw) return { score: 0, matchedAlias: '' };
+
+  const rawUpper = stripAccents(raw).toUpperCase().replace(/\s+/g, ' ').trim();
+  const aliasedRaw = typeof normalizeWhatsAppProductAlias === 'function' ? normalizeWhatsAppProductAlias(raw) : raw;
+  const qVariants = [normalizarTexto(raw)];
+  if (aliasedRaw) {
+    const aNorm = normalizarTexto(aliasedRaw);
+    if (aNorm && !qVariants.includes(aNorm)) qVariants.push(aNorm);
+  }
+  const primaryNorm = qVariants[0];
+  if (!primaryNorm && !rawUpper) return { score: 0, matchedAlias: '' };
+
+  const codeUpper = stripAccents(String(prod.codigo || '')).trim().toUpperCase();
+  const codeNorm = normalizarTexto(codeUpper, { removeConnectors: false });
+  const nameNorm = normalizarTexto(prod.producto || '');
+  const catNorm = normalizarTexto(prod.categoria || '');
+  const compNorm = isInvCombo(prod)
+    ? normalizarTexto((prod.components || []).map(c => c.producto).join(' '))
+    : '';
+  const aliasList = Array.isArray(prod.aliases) ? prod.aliases : [];
+  const aliasEntries = aliasList.map(a => ({ raw: a, norm: normalizarTexto(a) })).filter(x => x.norm);
+
+  const nameTokens = nameNorm ? nameNorm.split(' ') : [];
+  const codeTokens = codeNorm ? codeNorm.split(' ') : [];
+  const allTokensSet = new Set([
+    ...codeTokens,
+    ...nameTokens,
+    ...(catNorm ? catNorm.split(' ') : []),
+    ...(compNorm ? compNorm.split(' ') : []),
+    ...aliasEntries.flatMap(a => a.norm.split(' '))
+  ]);
+  const allTokens = Array.from(allTokensSet);
+  const allJoined = [codeNorm, nameNorm, ...aliasEntries.map(a => a.norm), catNorm, compNorm].filter(Boolean).join(' ');
+
+  let bestScore = 0;
+  let matchedAlias = '';
+
+  for (const qNorm of qVariants) {
+    if (!qNorm) continue;
+    const qTokens = qNorm.split(' ').filter(Boolean);
+    if (!qTokens.length) continue;
+
+    let score = 0;
+    let aliasHit = '';
+
+    if (codeUpper === rawUpper || codeNorm === qNorm) {
+      score = 2000;
+    } else if (codeUpper.startsWith(rawUpper) || codeNorm.startsWith(qNorm)) {
+      score = 1650;
+    } else if (nameNorm === qNorm) {
+      score = 1600;
+    } else {
+      const exactAlias = aliasEntries.find(a => a.norm === qNorm);
+      if (exactAlias) {
+        score = 1520;
+        aliasHit = exactAlias.raw;
+      } else if (nameNorm.startsWith(qNorm)) {
+        score = 1350;
+      } else {
+        const prefixAlias = aliasEntries.find(a => a.norm.startsWith(qNorm));
+        if (prefixAlias) {
+          score = 1260;
+          aliasHit = prefixAlias.raw;
+        }
+      }
+    }
+
+    if (score === 0) {
+      // Evaluación por palabras sin importar el orden en Producto, Código y Aliases
+      let nameWeightSum = 0;
+      qTokens.forEach(qt => { nameWeightSum += tokenMatchesFieldTokens(qt, nameTokens, nameNorm); });
+      const nameRatio = nameWeightSum / qTokens.length;
+
+      let bestAliasRatio = 0;
+      let bestAliasRaw = '';
+      for (const ae of aliasEntries) {
+        const aeTokens = ae.norm.split(' ');
+        let sum = 0;
+        qTokens.forEach(qt => { sum += tokenMatchesFieldTokens(qt, aeTokens, ae.norm); });
+        const r = sum / qTokens.length;
+        if (r > bestAliasRatio) {
+          bestAliasRatio = r;
+          bestAliasRaw = ae.raw;
+        }
+      }
+
+      let combinedSum = 0;
+      let exactCount = 0;
+      qTokens.forEach(qt => {
+        const w = tokenMatchesFieldTokens(qt, allTokens, allJoined);
+        combinedSum += w;
+        if (w >= 0.99) exactCount++;
+      });
+      const combinedRatio = combinedSum / qTokens.length;
+
+      if (nameRatio >= 0.99) {
+        score = 1120 + Math.min(80, qTokens.length * 15);
+      } else if (bestAliasRatio >= 0.99) {
+        score = 1060 + Math.min(80, qTokens.length * 15);
+        aliasHit = bestAliasRaw;
+      } else if (combinedRatio >= 0.99) {
+        score = 960 + exactCount * 15;
+        if (bestAliasRatio > nameRatio) aliasHit = bestAliasRaw;
+      } else if (nameRatio >= 0.72 || bestAliasRatio >= 0.72) {
+        const topRatio = Math.max(nameRatio, bestAliasRatio);
+        score = 620 + Math.round(topRatio * 280);
+        if (bestAliasRatio > nameRatio) aliasHit = bestAliasRaw;
+      } else if (qTokens.length > 1 && combinedRatio >= 0.6) {
+        score = 440 + Math.round(combinedRatio * 240);
+        if (bestAliasRatio > nameRatio) aliasHit = bestAliasRaw;
+      } else if (qTokens.length === 1 && combinedRatio >= 0.7) {
+        score = 520 + Math.round(combinedRatio * 200);
+        if (bestAliasRatio > nameRatio) aliasHit = bestAliasRaw;
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      matchedAlias = aliasHit;
+    }
+  }
+
+  return { score: bestScore, matchedAlias };
+}
+
 function findProductSuggestions(rawQuery, limit = 8, opts = {}) {
   const raw = String(rawQuery || '').trim();
-  const qNorm = stripAccents(raw).toUpperCase().replace(/\s+/g, ' ').trim();
-  if (!qNorm) return [];
-  const aliasedNorm = typeof normalizeWhatsAppProductAlias === 'function'
-    ? normalizeWhatsAppProductAlias(raw)
-    : qNorm;
-  const searchTerms = aliasedNorm && aliasedNorm !== qNorm ? [aliasedNorm, qNorm] : [qNorm];
+  if (!raw) return [];
   const excludeCombos = Boolean(opts && opts.excludeCombos);
 
   const scored = [];
@@ -5168,32 +5477,10 @@ function findProductSuggestions(rawQuery, limit = 8, opts = {}) {
     const codigo = String(p.codigo || '').trim().toUpperCase();
     if (!codigo || seenCodes.has(codigo)) return;
 
-    const nombre = stripAccents(String(p.producto || '')).toUpperCase().replace(/\s+/g, ' ').trim();
-    const cat = stripAccents(String(p.categoria || '')).toUpperCase().replace(/\s+/g, ' ').trim();
-    const words = `${nombre} ${cat}`.split(/\s+/).filter(Boolean);
-
-    let bestItemScore = 0;
-    for (const term of searchTerms) {
-      const tokens = term.split(/\s+/).filter(Boolean);
-      let score = 0;
-      if (codigo === term) score = 1200;
-      else if (codigo.startsWith(term)) score = 960;
-      else if (nombre === term) score = 940;
-      else if (nombre.startsWith(term)) score = 780;
-      else if (words.some(w => w.startsWith(term))) score = 640;
-      else if (nombre.includes(term) || codigo.includes(term) || cat.includes(term)) score = 500;
-      else if (tokens.length > 1) {
-        const hay = `${codigo} ${nombre} ${cat}`;
-        const matchedCount = tokens.filter(t => hay.includes(t)).length;
-        if (matchedCount === tokens.length) score = 420;
-        else if (matchedCount > 0 && matchedCount >= Math.ceil(tokens.length * 0.6)) score = 260 + matchedCount * 40;
-      }
-      if (score > bestItemScore) bestItemScore = score;
-    }
-
-    if (bestItemScore > 0) {
+    const { score, matchedAlias } = computeProductSearchScore(raw, p);
+    if (score > 0) {
       seenCodes.add(codigo);
-      scored.push({ product: p, codigo, score: bestItemScore });
+      scored.push({ product: p, codigo, score, matchedAlias });
     }
   });
 
@@ -5219,11 +5506,12 @@ function renderProductSuggestions(inputId, boxId, selectFnName, opts = {}) {
 
   const allowInlineEdit = selectFnName !== 'selectComboProductChip';
   const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-  box.innerHTML = matches.map(({ product: p }) => {
+  box.innerHTML = matches.map(({ product: p, matchedAlias }) => {
     const st = getEffectiveInvStock(p);
     const isCombo = isInvCombo(p);
     const stockMeta = isCombo ? `🎁 Combo · ${st} disp.` : `Stock: ${st} u.`;
     const priceMeta = fmtMoney(p.venta);
+    const aliasMeta = matchedAlias ? ` · 🏷️ ${matchedAlias}` : '';
     const thumbSrc = getInvThumbSrc(p);
     const jsCode = escJs(p.codigo);
     const jsInputId = escJs(inputId);
@@ -5237,7 +5525,7 @@ function renderProductSuggestions(inputId, boxId, selectFnName, opts = {}) {
           }
           <span class="prod-suggest-info">
             <span class="prod-suggest-title">${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)}</span>
-            <span class="prod-suggest-meta">${escapeAttr(stockMeta)} · ${escapeAttr(priceMeta)}</span>
+            <span class="prod-suggest-meta">${escapeAttr(stockMeta)} · ${escapeAttr(priceMeta)}${escapeAttr(aliasMeta)}</span>
           </span>
         </button>
         ${allowInlineEdit ? `<button type="button" class="prod-suggest-edit-btn" onclick="event.stopPropagation(); openProductModalFromOp('${jsInputId}', '${jsCode}')" title="Editar este producto en Stock">✏️</button>` : ''}
@@ -10588,18 +10876,140 @@ function getNextProductCode(list = db.inv) {
   return candidate;
 }
 
-function findExactInventoryMatch(name, codigo = '') {
+function findExactInventoryMatch(name, codigo = '', invList = db.inv) {
+  const list = Array.isArray(invList) ? invList : (db.inv || []);
   const cleanCode = String(codigo || '').trim().toUpperCase();
-  const normName = normalizeProductName(name);
   if (cleanCode) {
-    const byCode = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === cleanCode);
+    const byCode = list.find(p => String(p.codigo || '').trim().toUpperCase() === cleanCode);
     if (byCode) return byCode;
   }
-  if (normName) {
-    const byName = (db.inv || []).find(p => normalizeProductName(p.producto) === normName);
+  const rawName = String(name || '').trim();
+  const normBasic = normalizeProductName(rawName);
+  const normSmart = normalizarTexto(rawName);
+  if (normBasic || normSmart) {
+    const byName = list.find(p => {
+      if (normBasic && normalizeProductName(p.producto) === normBasic) return true;
+      if (normSmart && normalizarTexto(p.producto) === normSmart) return true;
+      return false;
+    });
     if (byName) return byName;
+
+    const byAlias = list.find(p => Array.isArray(p.aliases) && p.aliases.some(a =>
+      (normBasic && normalizeProductName(a) === normBasic) ||
+      (normSmart && normalizarTexto(a) === normSmart)
+    ));
+    if (byAlias) return byAlias;
   }
   return null;
+}
+
+function extractModelCodeTokens(str) {
+  const raw = stripAccents(String(str || '')).toLowerCase();
+  const modelCodes = new Set();
+  const modelNumbers = new Set();
+
+  // Códigos alfanuméricos tipo V-377, NG108, KM-1986, K32S
+  const alphaNumMatches = raw.match(/\b[a-z]{1,4}[-_\s]?\d{2,5}[a-z]?\b/g) || [];
+  alphaNumMatches.forEach(m => {
+    const compact = m.replace(/[-_\s]+/g, '');
+    if (/(?:ml|gr|kg|cm|mm|oz|hs)$/.test(compact)) return;
+    modelCodes.add(compact);
+    const numPart = compact.match(/\d{2,5}/);
+    if (numPart) modelNumbers.add(numPart[0].replace(/^0+/, '') || numPart[0]);
+  });
+
+  // Números sueltos >= 2 dígitos que pueden ser modelo (ej: "377", "108") ignorando medidas/precios comunes
+  const tokens = raw.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const next = tokens[i + 1] || '';
+    if (/^\d{2,5}$/.test(tok) && !['ml', 'gr', 'g', 'kg', 'cm', 'mm', 'oz', 'u', 'x', 'hs'].includes(next)) {
+      modelNumbers.add(tok.replace(/^0+/, '') || tok);
+    }
+  }
+
+  return { modelCodes, modelNumbers };
+}
+
+function detectInventoryImportMatch(importedName, importedCode = '', invList = db.inv) {
+  const list = Array.isArray(invList) ? invList : (db.inv || []);
+  const exact = findExactInventoryMatch(importedName, importedCode, list);
+  if (exact) {
+    const cleanCode = String(importedCode || '').trim().toUpperCase();
+    const byCode = cleanCode && String(exact.codigo || '').trim().toUpperCase() === cleanCode;
+    return {
+      status: 'EXACT',
+      target: exact,
+      scorePct: 100,
+      reason: byCode ? `Mismo código (${exact.codigo})` : 'Coincidencia exacta en nombre o etiqueta'
+    };
+  }
+
+  const qTokens = tokenizeNormalizedSearch(importedName);
+  const { modelCodes: qModelCodes, modelNumbers: qModelNums } = extractModelCodeTokens(importedName);
+  let bestMatch = null;
+
+  list.forEach(p => {
+    if (!p || !p.producto) return;
+    const candidateNames = [p.producto, ...(Array.isArray(p.aliases) ? p.aliases : [])];
+    let itemBestPct = 0;
+    let itemReason = '';
+
+    for (const cName of candidateNames) {
+      const pTokens = tokenizeNormalizedSearch(cName);
+      if (qTokens.length && pTokens.length) {
+        let matched = 0;
+        for (const qt of qTokens) {
+          const hit = pTokens.some(pt =>
+            pt === qt ||
+            (qt.length >= 4 && pt.length >= 4 && levenshteinBounded(qt, pt, 1) <= 1) ||
+            (qt.length >= 4 && (pt.startsWith(qt) || qt.startsWith(pt)))
+          );
+          if (hit) matched++;
+        }
+        const dicePct = Math.round(((2 * matched) / (qTokens.length + pTokens.length)) * 100);
+        const minCovPct = Math.round((matched / Math.min(qTokens.length, pTokens.length)) * 100);
+        const simPct = (matched >= 2 && minCovPct >= 75) ? Math.max(dicePct, Math.min(95, Math.round((dicePct + minCovPct) / 2))) : dicePct;
+        if (simPct > itemBestPct) {
+          itemBestPct = simPct;
+          itemReason = `Similitud del ${simPct}% en palabras clave`;
+        }
+      }
+
+      const { modelCodes: pModelCodes, modelNumbers: pModelNums } = extractModelCodeTokens(cName);
+      let modelHit = '';
+      for (const mc of qModelCodes) {
+        if (pModelCodes.has(mc)) {
+          modelHit = mc.toUpperCase();
+          break;
+        }
+      }
+      if (!modelHit) {
+        for (const mn of qModelNums) {
+          if (pModelNums.has(mn) && (mn.length >= 3 || qModelCodes.size > 0 || pModelCodes.size > 0)) {
+            modelHit = mn;
+            break;
+          }
+        }
+      }
+      if (modelHit) {
+        const modelPct = Math.max(itemBestPct, 85);
+        itemBestPct = modelPct;
+        itemReason = `Mismo modelo / número (${modelHit})`;
+      }
+    }
+
+    if (itemBestPct >= 70 && (!bestMatch || itemBestPct > bestMatch.scorePct)) {
+      bestMatch = {
+        status: 'SIMILAR',
+        target: p,
+        scorePct: itemBestPct,
+        reason: itemReason
+      };
+    }
+  });
+
+  return bestMatch || { status: 'NEW', target: null, scorePct: 0, reason: '' };
 }
 
 function findBestInventoryMatch(queryOrCode) {
@@ -10619,40 +11029,11 @@ function findBestInventoryMatch(queryOrCode) {
   const exact = findExactInventoryMatch(aliasedRaw, raw) || findExactInventoryMatch(raw, raw);
   if (exact) return exact;
 
-  const normQ = normalizeProductName(aliasedRaw || raw);
-  if (!normQ || normQ.length < 2) return null;
-
-  const words = normQ.split(/\s+/).filter(w => w.length >= 2);
-  let best = null;
-  let bestScore = 0;
-
-  (db.inv || []).forEach(p => {
-    const invNorm = normalizeProductName(p.producto);
-    if (!invNorm) return;
-    let score = 0;
-    if (invNorm === normQ) score = 1000;
-    else if (invNorm.includes(normQ)) score = 600 + normQ.length;
-    else if (normQ.includes(invNorm) && invNorm.length >= 4) score = 500 + invNorm.length;
-    else if (words.length) {
-      let matchedWords = 0;
-      words.forEach(w => {
-        if (invNorm.includes(w)) matchedWords++;
-        else if (w.endsWith('ES') && w.length > 4 && invNorm.includes(w.slice(0, -2))) matchedWords++;
-        else if (w.endsWith('S') && w.length > 3 && invNorm.includes(w.slice(0, -1))) matchedWords++;
-      });
-      if (matchedWords > 0) {
-        const ratio = matchedWords / words.length;
-        if (matchedWords === words.length) score = 400 + matchedWords * 20;
-        else if (ratio >= 0.6) score = 200 + matchedWords * 20;
-      }
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      best = p;
-    }
-  });
-
-  return bestScore >= 200 ? best : null;
+  const topSuggestions = findProductSuggestions(raw, 1);
+  if (topSuggestions.length && topSuggestions[0].score >= 520) {
+    return topSuggestions[0].product;
+  }
+  return null;
 }
 
 function getInvThumbSrc(item) {
@@ -11097,24 +11478,30 @@ function showInvStockFeedback(msg) {
 function getFilteredInventoryItems() {
   const searchEl = document.getElementById('inv-search');
   const rawQ = (searchEl ? searchEl.value : '').trim();
-  const normQ = stripAccents(rawQ).toUpperCase();
   toggleSearchClearBtn('inv-search');
 
-  return (db.inv || []).filter(i => {
-    const prodNorm = stripAccents(i.producto || '').toUpperCase();
-    const codNorm = stripAccents(i.codigo || '').toUpperCase();
-    const catNorm = stripAccents(i.categoria || '').toUpperCase();
-    const compNorm = isInvCombo(i)
-      ? stripAccents((i.components || []).map(c => c.producto).join(' ')).toUpperCase()
-      : '';
-    const matchText = !normQ || prodNorm.includes(normQ) || codNorm.includes(normQ) || catNorm.includes(normQ) || compNorm.includes(normQ);
-    if (!matchText) return false;
-
+  const statusMatches = (i) => {
     const st = getEffectiveInvStock(i);
     if (activeInvFilter === 'BAJO') return st > 0 && st <= 3;
     if (activeInvFilter === 'SIN_STOCK') return st <= 0;
     return true;
+  };
+
+  if (!rawQ) {
+    return (db.inv || []).filter(statusMatches);
+  }
+
+  const scored = [];
+  (db.inv || []).forEach((item, originalIdx) => {
+    if (!statusMatches(item)) return;
+    const { score } = computeProductSearchScore(rawQ, item);
+    if (score > 0) {
+      scored.push({ item, score, originalIdx });
+    }
   });
+
+  scored.sort((a, b) => (b.score - a.score) || (a.originalIdx - b.originalIdx));
+  return scored.map(entry => entry.item);
 }
 
 function pruneInvSelection() {
@@ -11458,6 +11845,10 @@ function renderInventory() {
       const flashProfitCls = (flashCostoCls || flashVentaCls) ? 'inv-cell-flash' : '';
       const comboSub = isCombo ? renderComboComponentsText(i) : '';
       const editAction = `openProductModal('${safeCode}')`;
+      const aliasesList = Array.isArray(i.aliases) ? i.aliases : [];
+      const aliasesHtml = aliasesList.length
+        ? `<div class="inv-aliases-inline">${aliasesList.slice(0, 3).map(a => `<span class="prod-alias-chip-sm">🏷️ ${escapeAttr(a)}</span>`).join('')}${aliasesList.length > 3 ? `<span class="prod-alias-chip-sm">+${aliasesList.length - 3}</span>` : ''}</div>`
+        : '';
 
       return `
         <tr class="inv-photo-drop-row ${isChecked ? 'inv-row-selected' : ''} ${isCombo ? 'inv-row-combo' : ''}" ondragenter="handleInvRowPhotoDragOver(event, this)" ondragover="handleInvRowPhotoDragOver(event, this)" ondragleave="handleInvRowPhotoDragLeave(event, this)" ondrop="handleQuickProductPhotoDrop(event, '${safeCode}', this)">
@@ -11474,6 +11865,7 @@ function renderInventory() {
                   ${isCombo ? `<span class="inv-combo-badge">COMBO</span>` : ''}
                 </div>
                 ${isCombo && comboSub ? `<div class="inv-combo-sub">${escapeAttr(comboSub)}</div>` : (i.categoria ? `<div class="muted" style="font-size:11px;">${escapeAttr(i.categoria)}</div>` : '')}
+                ${aliasesHtml}
                 <div class="inv-row-drop-pill">📷 Soltá aquí para guardar foto</div>
               </div>
             </div>
@@ -11493,6 +11885,7 @@ function renderInventory() {
           <td class="text-right" style="white-space:nowrap;">
             <div class="action-icon-group">
               <button type="button" class="btn-sm btn-pay" onclick="openOperationWithProduct('${safeCode}')" title="Cargar venta o pedido con este producto en Operaciones">📝 Operar</button>
+              <button type="button" class="btn-icon" onclick="openMergeProductModal('${safeCode}')" title="Unificar con otro artículo">🔀</button>
               <button type="button" class="btn-icon" onclick="${editAction}" title="${isCombo ? 'Editar combo' : 'Editar artículo'}">✏️</button>
               <button type="button" class="btn-icon btn-icon-del" onclick="deleteProduct('${safeCode}')" title="${isCombo ? 'Eliminar combo' : 'Eliminar artículo'}">🗑</button>
             </div>
@@ -11519,6 +11912,10 @@ function renderInventory() {
       const profitTileState = costoNum <= 0 ? '' : (gan > 0 ? 'is-positive' : (gan < 0 ? 'is-negative' : ''));
       const comboSub = isCombo ? renderComboComponentsText(i) : '';
       const editAction = `openProductModal('${safeCode}')`;
+      const aliasesList = Array.isArray(i.aliases) ? i.aliases : [];
+      const aliasesHtml = aliasesList.length
+        ? `<div class="inv-aliases-inline">${aliasesList.slice(0, 3).map(a => `<span class="prod-alias-chip-sm">🏷️ ${escapeAttr(a)}</span>`).join('')}${aliasesList.length > 3 ? `<span class="prod-alias-chip-sm">+${aliasesList.length - 3}</span>` : ''}</div>`
+        : '';
 
       return `
         <div class="inv-card inv-photo-drop-card ${isChecked ? 'inv-card-selected' : ''} ${isCombo ? 'inv-card-combo' : ''}" ondragenter="handleInvRowPhotoDragOver(event, this)" ondragover="handleInvRowPhotoDragOver(event, this)" ondragleave="handleInvRowPhotoDragLeave(event, this)" ondrop="handleQuickProductPhotoDrop(event, '${safeCode}', this)">
@@ -11535,6 +11932,7 @@ function renderInventory() {
                 </div>
                 <div class="inv-card-sub">${metaSub}</div>
                 ${isCombo && comboSub ? `<div class="inv-combo-sub">${escapeAttr(comboSub)}</div>` : ''}
+                ${aliasesHtml}
                 <div class="inv-row-drop-pill">📷 Soltá aquí para guardar foto</div>
               </div>
             </div>
@@ -11559,6 +11957,7 @@ function renderInventory() {
           <div class="inv-card-bottom">
             <div class="inv-card-actions" style="width:100%; justify-content:flex-end;">
               <button type="button" class="inv-touch-btn inv-touch-add" onclick="openOperationWithProduct('${safeCode}')" title="Operar con este producto">📝 Operar</button>
+              <button type="button" class="inv-touch-btn inv-touch-icon" onclick="openMergeProductModal('${safeCode}')" aria-label="Unificar con otro artículo" title="Unificar con otro artículo">🔀</button>
               <button type="button" class="inv-touch-btn inv-touch-icon" onclick="${editAction}" aria-label="${isCombo ? 'Editar combo' : 'Editar producto'}" title="${isCombo ? 'Editar combo' : 'Editar artículo'}">✏️</button>
               <button type="button" class="inv-touch-btn inv-touch-icon btn-icon-del" onclick="deleteProduct('${safeCode}')" aria-label="Eliminar producto" title="Eliminar artículo">🗑</button>
             </div>
@@ -11569,6 +11968,290 @@ function renderInventory() {
   }
 
   renderInventorySummary(items);
+}
+
+/* --- UNIFICAR ARTÍCULO DUPLICADO CON OTRO EXISTENTE --- */
+function getInventoryPhotoStatusBadgeHtml(prod) {
+  if (!prod) return '<span class="merge-photo-pill is-empty">Sin foto</span>';
+  const extUrl = normalizeExternalPhotoUrl(prod.photoUrl);
+  const code = String(prod.codigo || '').trim().toUpperCase();
+  if (extUrl) return '<span class="merge-photo-pill is-ok">🌐 URL foto</span>';
+  if (prod.hasPhoto || prod.thumb || invPhotoCache.has(code) || hasCloudMediaEntry('INV::' + code)) {
+    return '<span class="merge-photo-pill is-ok">📷 LOCAL_OK</span>';
+  }
+  return '<span class="merge-photo-pill is-empty">Sin foto</span>';
+}
+
+function openMergeProductModal(sourceCode) {
+  const cleanCode = String(sourceCode || '').trim().toUpperCase();
+  const origin = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === cleanCode);
+  if (!origin) {
+    showToast('No se encontró el artículo seleccionado');
+    return;
+  }
+
+  const sourceEl = document.getElementById('merge-source-code');
+  const targetEl = document.getElementById('merge-target-code');
+  const searchEl = document.getElementById('merge-target-search');
+  const summaryEl = document.getElementById('merge-source-summary');
+  const confirmBoxEl = document.getElementById('merge-confirm-box');
+  const confirmBtn = document.getElementById('merge-confirm-btn');
+
+  if (sourceEl) sourceEl.value = origin.codigo;
+  if (targetEl) targetEl.value = '';
+  if (searchEl) searchEl.value = '';
+  toggleSearchClearBtn('merge-target-search');
+  if (confirmBoxEl) {
+    confirmBoxEl.style.display = 'none';
+    confirmBoxEl.innerHTML = '';
+  }
+  if (confirmBtn) confirmBtn.disabled = true;
+
+  if (summaryEl) {
+    const thumbSrc = getInvThumbSrc(origin);
+    summaryEl.innerHTML = `
+      <div style="font-size:11.5px; font-weight:700; color:#fcd34d;">ARTÍCULO DUPLICADO A UNIFICAR Y ELIMINAR:</div>
+      <div style="display:flex; align-items:center; gap:10px; margin-top:4px;">
+        ${thumbSrc
+          ? `<img src="${escapeAttr(thumbSrc)}" class="merge-target-thumb" alt="${escapeAttr(origin.producto)}" />`
+          : `<span class="merge-target-placeholder">${isInvCombo(origin) ? '🎁' : '📦'}</span>`
+        }
+        <div style="min-width:0;">
+          <div style="font-size:13.5px; font-weight:700; color:#fff;">${escapeAttr(origin.codigo)} · ${escapeAttr(origin.producto)}</div>
+          <div class="merge-target-meta">
+            <span>Stock: <strong>${getEffectiveInvStock(origin)} u.</strong></span>
+            <span>· Costo: <strong>${fmtMoney(origin.costo || 0)}</strong></span>
+            <span>· Venta: <strong>${fmtMoney(origin.venta || 0)}</strong></span>
+            ${getInventoryPhotoStatusBadgeHtml(origin)}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  renderMergeProductTargets();
+  document.getElementById('merge-product-modal').style.display = 'flex';
+  setTimeout(() => searchEl?.focus(), 60);
+}
+
+function renderMergeProductTargets() {
+  const sourceCode = String(document.getElementById('merge-source-code')?.value || '').trim().toUpperCase();
+  const targetSelected = String(document.getElementById('merge-target-code')?.value || '').trim().toUpperCase();
+  const searchVal = String(document.getElementById('merge-target-search')?.value || '').trim();
+  toggleSearchClearBtn('merge-target-search');
+
+  const listEl = document.getElementById('merge-target-results');
+  if (!listEl) return;
+
+  const origin = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === sourceCode);
+  const candidates = (db.inv || []).filter(p => String(p.codigo || '').trim().toUpperCase() !== sourceCode);
+
+  const scored = candidates.map(p => {
+    let score = 0;
+    if (searchVal) {
+      score = computeProductSearchScore(searchVal, p).score;
+    } else if (origin) {
+      const sim = detectInventoryImportMatch(origin.producto, '', [p]);
+      const baseSearch = computeProductSearchScore(origin.producto, p).score;
+      score = (sim.status !== 'NEW' ? sim.scorePct * 12 : 0) + baseSearch;
+      if (getInvThumbSrc(p) || p.hasPhoto || p.photoUrl) score += 250;
+      if ((Number(p.costo) || 0) > 0) score += 120;
+    }
+    return { product: p, score };
+  });
+
+  const filtered = searchVal ? scored.filter(x => x.score > 0) : scored;
+  filtered.sort((a, b) => (b.score - a.score) || String(a.product.producto || '').localeCompare(String(b.product.producto || '')));
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="muted" style="padding:14px; text-align:center; font-size:12.5px;">No se encontraron artículos destino con esa búsqueda.</div>`;
+    return;
+  }
+
+  const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  listEl.innerHTML = filtered.slice(0, 30).map(({ product: p }) => {
+    const codeUpper = String(p.codigo || '').trim().toUpperCase();
+    const isSelected = Boolean(targetSelected && targetSelected === codeUpper);
+    const thumbSrc = getInvThumbSrc(p);
+    const aliases = Array.isArray(p.aliases) ? p.aliases : [];
+    return `
+      <button type="button" class="merge-target-card ${isSelected ? 'is-selected' : ''}" onclick="selectMergeTarget('${escJs(p.codigo)}')">
+        ${thumbSrc
+          ? `<img src="${escapeAttr(thumbSrc)}" class="merge-target-thumb" alt="${escapeAttr(p.producto)}" />`
+          : `<span class="merge-target-placeholder">${isInvCombo(p) ? '🎁' : '📦'}</span>`
+        }
+        <span class="merge-target-info">
+          <span class="merge-target-title">
+            <span>${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)}</span>
+            ${getInventoryPhotoStatusBadgeHtml(p)}
+          </span>
+          <span class="merge-target-meta">
+            <span>Stock actual: <strong>${getEffectiveInvStock(p)} u.</strong></span>
+            <span>· Costo: <strong>${fmtMoney(p.costo || 0)}</strong></span>
+            <span>· Venta: <strong>${fmtMoney(p.venta || 0)}</strong></span>
+            ${aliases.length ? `<span>· 🏷️ ${escapeAttr(aliases.slice(0, 2).join(', '))}${aliases.length > 2 ? '…' : ''}</span>` : ''}
+          </span>
+        </span>
+      </button>
+    `;
+  }).join('');
+}
+
+function selectMergeTarget(targetCode) {
+  const sourceCode = String(document.getElementById('merge-source-code')?.value || '').trim().toUpperCase();
+  const cleanTarget = String(targetCode || '').trim().toUpperCase();
+  const origin = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === sourceCode);
+  const target = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === cleanTarget);
+  if (!origin || !target) return;
+
+  const targetInput = document.getElementById('merge-target-code');
+  if (targetInput) targetInput.value = target.codigo;
+
+  const confirmBtn = document.getElementById('merge-confirm-btn');
+  if (confirmBtn) confirmBtn.disabled = false;
+
+  const box = document.getElementById('merge-confirm-box');
+  if (box) {
+    const originStock = Math.max(0, Number(origin.stock) || 0);
+    const targetStock = Math.max(0, Number(target.stock) || 0);
+    const nextStock = isInvCombo(target) ? getEffectiveInvStock(target) : (targetStock + originStock);
+    const targetCosto = Math.max(0, Number(target.costo) || 0);
+    const originCosto = Math.max(0, Number(origin.costo) || 0);
+    const finalCosto = targetCosto > 0 ? targetCosto : originCosto;
+    const inheritedCostNote = (targetCosto <= 0 && originCosto > 0) ? ' (heredado del duplicado)' : ' (conservado del destino)';
+
+    box.innerHTML = `
+      <div style="font-weight:700; margin-bottom:5px;">✅ Vista previa de la unificación en "${escapeAttr(target.producto)}":</div>
+      <div>• Stock resultante: <strong>${targetStock} + ${originStock} = ${nextStock} u.</strong></div>
+      <div>• Foto del destino: ${getInventoryPhotoStatusBadgeHtml(target)} (se conserva intacta)</div>
+      <div>• Costo final: <strong>${fmtMoney(finalCosto)}</strong>${inheritedCostNote}</div>
+      <div>• Nueva etiqueta guardada en destino: <strong>🏷️ ${escapeAttr(origin.producto)}</strong></div>
+      <div style="margin-top:4px; color:#fde68a;">• El artículo duplicado (${escapeAttr(origin.codigo)}) será eliminado del inventario.</div>
+    `;
+    box.style.display = 'block';
+  }
+
+  renderMergeProductTargets();
+}
+
+async function executeUnifyInventoryProducts(sourceCode, targetCode) {
+  const cleanOriginCode = String(sourceCode || '').trim().toUpperCase();
+  const cleanTargetCode = String(targetCode || '').trim().toUpperCase();
+  if (!cleanOriginCode || !cleanTargetCode || cleanOriginCode === cleanTargetCode) {
+    return { ok: false };
+  }
+
+  const originIdx = (db.inv || []).findIndex(p => String(p.codigo || '').trim().toUpperCase() === cleanOriginCode);
+  const targetIdx = (db.inv || []).findIndex(p => String(p.codigo || '').trim().toUpperCase() === cleanTargetCode);
+  if (originIdx === -1 || targetIdx === -1) return { ok: false };
+
+  const origin = db.inv[originIdx];
+  const target = db.inv[targetIdx];
+  const nowTs = Date.now();
+
+  if (!isInvCombo(target)) {
+    const addQty = Math.max(0, Number(origin.stock) || 0);
+    target.stock = Math.max(0, Number(target.stock) || 0) + addQty;
+  }
+
+  // Conserva foto y costo del destino; si destino tiene costo 0 y origen tiene costo > 0, hereda el costo
+  const targetCost = Math.max(0, Number(target.costo) || 0);
+  const originCost = Math.max(0, Number(origin.costo) || 0);
+  const inheritedCost = targetCost <= 0 && originCost > 0;
+  if (inheritedCost) {
+    target.costo = originCost;
+  }
+  if ((Number(target.venta) || 0) <= 0 && (Number(origin.venta) || 0) > 0) {
+    target.venta = Math.max(0, Number(origin.venta) || 0);
+  }
+
+  const extraAliases = [origin.producto, ...(Array.isArray(origin.aliases) ? origin.aliases : [])];
+  mergeAliasesIntoProduct(target, extraAliases);
+  target.updatedAt = nowTs;
+
+  // Redirigir combos y carritos activos que apunten al duplicado hacia el destino
+  (db.inv || []).forEach(c => {
+    if (!isInvCombo(c) || !Array.isArray(c.components)) return;
+    if (String(c.codigo || '').trim().toUpperCase() === cleanOriginCode) return;
+    let touched = false;
+    const dedupMap = new Map();
+    c.components.forEach(comp => {
+      const cc = String(comp.codigo || '').trim().toUpperCase();
+      const mappedCode = cc === cleanOriginCode ? target.codigo : cc;
+      if (mappedCode === String(c.codigo || '').trim().toUpperCase()) return;
+      if (cc === cleanOriginCode) touched = true;
+      const prev = dedupMap.get(mappedCode);
+      if (prev) {
+        prev.qty = (Number(prev.qty) || 1) + (Number(comp.qty) || 1);
+      } else {
+        dedupMap.set(mappedCode, {
+          codigo: mappedCode,
+          producto: mappedCode === target.codigo ? target.producto : comp.producto,
+          qty: Math.max(1, Math.round(Number(comp.qty) || 1))
+        });
+      }
+    });
+    if (touched) {
+      c.components = Array.from(dedupMap.values());
+      c.updatedAt = nowTs;
+    }
+  });
+
+  [currentCart, editOpCart].forEach(cartArr => {
+    if (!Array.isArray(cartArr)) return;
+    cartArr.forEach(it => {
+      if (String(it.codigo || '').trim().toUpperCase() === cleanOriginCode) {
+        it.codigo = target.codigo;
+        it.producto = target.producto;
+      }
+    });
+  });
+
+  // Eliminar artículo duplicado y limpiar su caché local/nube
+  db.inv.splice(originIdx, 1);
+  selectedInvCodes.delete(cleanOriginCode);
+
+  const hadOriginPhoto = Boolean(origin.hasPhoto || invPhotoCache.has(cleanOriginCode) || hasCloudMediaEntry('INV::' + cleanOriginCode));
+  invPhotoCache.delete(cleanOriginCode);
+  await idbDelete(MEDIA_STORE_PHOTOS, cleanOriginCode);
+  if (hadOriginPhoto) {
+    enqueueMediaSync('INV::' + cleanOriginCode, true);
+  }
+
+  try {
+    const map = loadInvAliasesMapFromStorage();
+    if (map[cleanOriginCode]) {
+      delete map[cleanOriginCode];
+      localStorage.setItem(RAPIBARBE_INV_ALIASES_KEY, JSON.stringify(map));
+    }
+  } catch (e) {}
+  syncInvAliasesToLocalStorage(db.inv);
+  syncComboDerivedFields(db.inv);
+  if (typeof renderCart === 'function' && currentCart.length) renderCart();
+  if (typeof renderEditOpCart === 'function' && editOpCart.length) renderEditOpCart(true);
+
+  return { ok: true, origin, target, inheritedCost };
+}
+
+async function confirmMergeInventoryProducts() {
+  const sourceCode = document.getElementById('merge-source-code')?.value || '';
+  const targetCode = document.getElementById('merge-target-code')?.value || '';
+  if (!sourceCode || !targetCode) {
+    showToast('Elegí primero el artículo destino');
+    return;
+  }
+
+  const res = await executeUnifyInventoryProducts(sourceCode, targetCode);
+  if (!res.ok) {
+    showToast('No se pudo unificar el artículo');
+    return;
+  }
+
+  closeModal('merge-product-modal');
+  await persistData();
+  const msg = `🔀 Unificado en "${res.target.producto}" (Stock: ${getEffectiveInvStock(res.target)} u.) · Etiqueta guardada`;
+  showInvStockFeedback(msg);
+  showToast(msg);
 }
 
 const QUICK_PRICE_CATEGORY_ORDER = [
@@ -13189,6 +13872,7 @@ function parseBulkInventoryText(rawText) {
       rawItems = arr.map(it => ({
         codigo: sanitizeProductCodeForFirestore(it.codigo || ''),
         producto: String(it.producto || it.nombre || '').trim().toUpperCase(),
+        aliases: normalizeAliasList(it.aliases || it.etiquetas || []),
         stock: parseCleanStockOrNull(it.stock ?? it.cantidad),
         costo: parseCleanMoneyOrNull(it.costo),
         venta: parseCleanMoneyOrNull(it.venta ?? it.precio),
@@ -13213,7 +13897,7 @@ function parseBulkInventoryText(rawText) {
 
   rawItems.forEach(item => {
     const normCode = sanitizeProductCodeForFirestore(item.codigo);
-    const normName = normalizeProductName(item.producto);
+    const normName = normalizarTexto(item.producto) || normalizeProductName(item.producto);
     const key = normCode ? `CODE::${normCode}` : (normName ? `NAME::${normName}` : '');
     if (!key) return;
     if (dedupMap.has(key)) {
@@ -13224,11 +13908,15 @@ function parseBulkInventoryText(rawText) {
       }
       if (item.costo !== null && item.costo !== undefined) prev.costo = item.costo;
       if (item.venta !== null && item.venta !== undefined && item.venta > 0) prev.venta = item.venta;
+      if (Array.isArray(item.aliases) && item.aliases.length) {
+        prev.aliases = normalizeAliasList([...(prev.aliases || []), ...item.aliases], prev.producto);
+      }
       if (normCode) prev.codigo = normCode;
       if (item.foto) prev.foto = item.foto;
     } else {
       dedupMap.set(key, {
         ...item,
+        aliases: normalizeAliasList(item.aliases || [], item.producto),
         codigo: normCode,
         stock: (item.stock !== null && item.stock !== undefined) ? Math.max(0, Number(item.stock) || 0) : null
       });
@@ -13250,10 +13938,152 @@ function openInvImportModal() {
 function resetInvImportModalForm() {
   const form = document.getElementById('inv-import-form');
   if (form) form.reset();
+  pendingBulkImportPlan = null;
   const prevEl = document.getElementById('inv-import-preview');
-  if (prevEl) prevEl.style.display = 'none';
+  if (prevEl) {
+    prevEl.innerHTML = '';
+    prevEl.style.display = 'none';
+  }
   const warnEl = document.getElementById('inv-import-replace-warn');
   if (warnEl) warnEl.style.display = 'none';
+}
+
+function buildBulkImportPlan(rawText) {
+  const { items, duplicatesCollapsed } = parseBulkInventoryText(rawText);
+  const prevDecisions = new Map();
+  if (pendingBulkImportPlan && Array.isArray(pendingBulkImportPlan.items)) {
+    pendingBulkImportPlan.items.forEach(oldIt => {
+      const sig = `${oldIt.codigo || ''}::${normalizarTexto(oldIt.producto)}`;
+      if (oldIt.matchStatus === 'SIMILAR') {
+        prevDecisions.set(sig, oldIt.decision || 'UNIFY');
+      }
+    });
+  }
+
+  let exactCount = 0;
+  let similarCount = 0;
+  let newCount = 0;
+
+  const planItems = items.map(it => {
+    const cleanCode = sanitizeProductCodeForFirestore(it.codigo);
+    const match = detectInventoryImportMatch(it.producto, cleanCode, db.inv);
+    const sig = `${cleanCode}::${normalizarTexto(it.producto)}`;
+    let decision = 'CREATE';
+    if (match.status === 'EXACT') {
+      exactCount++;
+      decision = 'AUTO_SUM';
+    } else if (match.status === 'SIMILAR') {
+      similarCount++;
+      decision = prevDecisions.get(sig) || 'UNIFY';
+    } else {
+      newCount++;
+      decision = 'CREATE';
+    }
+    return {
+      ...it,
+      codigo: cleanCode,
+      matchStatus: match.status,
+      targetCodigo: match.target ? match.target.codigo : '',
+      scorePct: match.scorePct || 0,
+      matchReason: match.reason || '',
+      decision
+    };
+  });
+
+  return { items: planItems, duplicatesCollapsed, exactCount, similarCount, newCount };
+}
+
+function renderBulkImportReviewHtml(plan) {
+  const similarItems = (plan.items || [])
+    .map((it, idx) => ({ it, idx }))
+    .filter(x => x.it.matchStatus === 'SIMILAR');
+
+  if (!similarItems.length) return '';
+
+  const rowsHtml = similarItems.map(({ it, idx }) => {
+    const target = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === String(it.targetCodigo || '').trim().toUpperCase());
+    if (!target) return '';
+    const thumbSrc = getInvThumbSrc(target);
+    const isUnify = it.decision !== 'CREATE';
+    const addStockTxt = (it.stock !== null && it.stock !== undefined) ? `+${Math.max(0, Number(it.stock) || 0)} u.` : 'sin cambio stock';
+    return `
+      <div class="import-review-row ${isUnify ? 'is-unify' : ''}">
+        <div class="import-review-compare">
+          <div>
+            <strong>Importado:</strong> ${escapeAttr(it.producto)} <span class="muted">(${escapeAttr(addStockTxt)})</span>
+            <span class="kpi-badge badge-amber" style="margin-left:4px;">${escapeAttr(it.matchReason || `${it.scorePct}% similar`)}</span>
+          </div>
+          <div class="import-review-existing">
+            <span><strong>Ya existe:</strong></span>
+            ${thumbSrc ? `<img src="${escapeAttr(thumbSrc)}" class="import-review-thumb" alt="${escapeAttr(target.producto)}" />` : ''}
+            <strong>${escapeAttr(target.producto)}</strong>
+            ${getInventoryPhotoStatusBadgeHtml(target)}
+            <span>· Stock actual: <strong>${getEffectiveInvStock(target)} u.</strong></span>
+          </div>
+        </div>
+        <div class="import-decision-group">
+          <button type="button" class="import-decision-btn ${isUnify ? 'active-unify' : ''}" onclick="setBulkInvReviewDecision(${idx}, 'UNIFY')">🔀 Unificar y sumar stock</button>
+          <button type="button" class="import-decision-btn ${!isUnify ? 'active-new' : ''}" onclick="setBulkInvReviewDecision(${idx}, 'CREATE')">✨ Crear como nuevo</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="import-review-section">
+      <div class="import-review-title">⚠️ Revisión anti-duplicados (${similarItems.length} parecido${similarItems.length === 1 ? '' : 's'}): elegí qué hacer antes de aplicar</div>
+      <div class="import-review-list">${rowsHtml}</div>
+    </div>
+  `;
+}
+
+function setBulkInvReviewDecision(idx, decision) {
+  if (!pendingBulkImportPlan || !Array.isArray(pendingBulkImportPlan.items)) return;
+  const item = pendingBulkImportPlan.items[idx];
+  if (!item || item.matchStatus !== 'SIMILAR') return;
+  item.decision = decision === 'CREATE' ? 'CREATE' : 'UNIFY';
+  renderBulkImportPreviewUi();
+}
+
+function renderBulkImportPreviewUi() {
+  const mode = document.getElementById('inv-import-mode')?.value || 'MERGE';
+  const prevEl = document.getElementById('inv-import-preview');
+  const plan = pendingBulkImportPlan;
+  if (!prevEl || !plan) return;
+
+  const { items, duplicatesCollapsed, exactCount } = plan;
+  const withCostCount = items.filter(it => it.costo !== null && it.costo !== undefined).length;
+  const costInfo = withCostCount > 0 ? ` · ${withCostCount} con costo` : '';
+  const dupInfo = duplicatesCollapsed > 0 ? ` · ${duplicatesCollapsed} repetido(s) unificado(s)` : '';
+
+  if (mode === 'REPLACE') {
+    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${costInfo}${dupInfo}. Se reemplazará el inventario actual (${db.inv.length} productos).`;
+    prevEl.style.display = 'block';
+    return;
+  }
+
+  let unifyCount = 0;
+  let createCount = 0;
+  items.forEach(it => {
+    if (it.matchStatus === 'SIMILAR') {
+      if (it.decision === 'CREATE') createCount++;
+      else unifyCount++;
+    } else if (it.matchStatus === 'NEW') {
+      createCount++;
+    }
+  });
+
+  const reviewHtml = renderBulkImportReviewHtml(plan);
+  prevEl.innerHTML = `
+    <div>
+      Detectados <strong>${items.length}</strong> productos únicos${costInfo}${dupInfo}:
+      <strong class="text-green">${exactCount}</strong> sumarán stock automáticamente
+      ${plan.similarCount ? ` · <strong class="text-amber">${unifyCount}</strong> a unificar (aprende etiqueta)` : ''}
+      · <strong style="color:#93c5fd;">${createCount}</strong> nuevos.
+    </div>
+    ${reviewHtml}
+  `;
+  prevEl.style.display = 'block';
 }
 
 function updateInvImportPreview() {
@@ -13265,39 +14095,32 @@ function updateInvImportPreview() {
   if (!prevEl) return;
 
   if (!raw.trim()) {
+    pendingBulkImportPlan = null;
     prevEl.style.display = 'none';
+    prevEl.innerHTML = '';
     return;
   }
 
-  const { items, duplicatesCollapsed } = parseBulkInventoryText(raw);
-  if (!items.length) {
+  const plan = buildBulkImportPlan(raw);
+  if (!plan.items.length) {
+    pendingBulkImportPlan = null;
     prevEl.innerHTML = 'No se detectaron productos válidos todavía.';
     prevEl.style.display = 'block';
     return;
   }
 
-  const withCostCount = items.filter(it => it.costo !== null && it.costo !== undefined).length;
-  const costInfo = withCostCount > 0 ? ` · ${withCostCount} con costo` : '';
-  const dupInfo = duplicatesCollapsed > 0 ? ` · ${duplicatesCollapsed} repetido(s) unificado(s)` : '';
-  if (mode === 'REPLACE') {
-    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${costInfo}${dupInfo}. Se reemplazará el inventario actual (${db.inv.length} productos).`;
-  } else {
-    let updateCount = 0;
-    let addCount = 0;
-    items.forEach(it => {
-      if (findExactInventoryMatch(it.producto, it.codigo)) updateCount++;
-      else addCount++;
-    });
-    prevEl.innerHTML = `Detectados <strong>${items.length}</strong> productos únicos${costInfo}${dupInfo}: <strong class="text-amber">${updateCount}</strong> se actualizarán y <strong class="text-green">${addCount}</strong> se agregarán sin duplicar.`;
-  }
-  prevEl.style.display = 'block';
+  pendingBulkImportPlan = plan;
+  renderBulkImportPreviewUi();
 }
 
 async function applyInvBulkImport(e) {
   e.preventDefault();
   const mode = document.getElementById('inv-import-mode')?.value || 'MERGE';
   const raw = document.getElementById('inv-import-text')?.value || '';
-  const { items, duplicatesCollapsed } = parseBulkInventoryText(raw);
+  const plan = (pendingBulkImportPlan && Array.isArray(pendingBulkImportPlan.items) && pendingBulkImportPlan.items.length)
+    ? pendingBulkImportPlan
+    : buildBulkImportPlan(raw);
+  const { items, duplicatesCollapsed } = plan;
 
   if (!items.length) {
     showToast('Pegá al menos un producto válido para importar');
@@ -13314,10 +14137,7 @@ async function applyInvBulkImport(e) {
     const nextInv = [];
     for (const it of items) {
       const cleanItemCode = sanitizeProductCodeForFirestore(it.codigo);
-      const oldMatch = oldInv.find(p =>
-        (cleanItemCode && String(p.codigo || '').trim().toUpperCase() === cleanItemCode) ||
-        normalizeProductName(p.producto) === normalizeProductName(it.producto)
-      );
+      const oldMatch = findExactInventoryMatch(it.producto, cleanItemCode, oldInv);
       const oldMatchCode = oldMatch ? sanitizeProductCodeForFirestore(oldMatch.codigo) : '';
       const rawCandidateCode = cleanItemCode || oldMatchCode;
       const code = (rawCandidateCode && !nextInv.some(p => String(p.codigo || '').toUpperCase() === rawCandidateCode))
@@ -13326,6 +14146,7 @@ async function applyInvBulkImport(e) {
       const entry = {
         codigo: code,
         producto: it.producto || (oldMatch ? oldMatch.producto : code),
+        aliases: normalizeAliasList([...(oldMatch?.aliases || []), ...(it.aliases || [])], it.producto || (oldMatch ? oldMatch.producto : code)),
         stock: (it.stock !== null && it.stock !== undefined) ? Math.max(0, Number(it.stock) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.stock) || 0) : 0),
         costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.costo) || 0) : 0),
         venta: (it.venta !== null && it.venta !== undefined) ? Math.max(0, Number(it.venta) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.venta) || 0) : 0),
@@ -13365,6 +14186,7 @@ async function applyInvBulkImport(e) {
     }
 
     db.inv = nextInv;
+    syncInvAliasesToLocalStorage(db.inv);
     syncComboDerivedFields(db.inv);
     closeModal('inv-import-modal');
     await persistData();
@@ -13374,42 +14196,58 @@ async function applyInvBulkImport(e) {
     return;
   }
 
-  // MODO FUSIONAR (MERGE) — conserva siempre fotos existentes en IndexedDB, thumb, photoUrl y precios/costos si vienen vacíos
+  // MODO FUSIONAR (MERGE) — suma stock automáticamente en coincidencias exactas o unificadas, y aprende aliases
   let updated = 0;
+  let unified = 0;
   let added = 0;
 
   for (const it of items) {
     const cleanItemCode = sanitizeProductCodeForFirestore(it.codigo);
-    const existing = findExactInventoryMatch(it.producto, cleanItemCode);
-    if (existing) {
-      if (it.stock !== null && it.stock !== undefined) {
-        existing.stock = Math.max(0, Number(it.stock) || 0);
-      } else {
-        existing.stock = Math.max(0, Number(existing.stock) || 0);
+    let targetExisting = null;
+    let learnAlias = false;
+
+    if (it.matchStatus === 'EXACT') {
+      targetExisting = findExactInventoryMatch(it.producto, cleanItemCode, db.inv);
+    } else if (it.matchStatus === 'SIMILAR' && it.decision !== 'CREATE') {
+      targetExisting = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === String(it.targetCodigo || '').trim().toUpperCase())
+        || findExactInventoryMatch(it.producto, cleanItemCode, db.inv);
+      learnAlias = true;
+    }
+
+    if (targetExisting) {
+      if (!isInvCombo(targetExisting) && it.stock !== null && it.stock !== undefined) {
+        targetExisting.stock = Math.max(0, Number(targetExisting.stock) || 0) + Math.max(0, Number(it.stock) || 0);
       }
-      if (it.costo !== null && it.costo !== undefined) {
-        existing.costo = Math.max(0, Number(it.costo) || 0);
-      } else {
-        existing.costo = Math.max(0, Number(existing.costo) || 0);
+      if (it.costo !== null && it.costo !== undefined && it.costo > 0) {
+        if ((Number(targetExisting.costo) || 0) <= 0 || !learnAlias) {
+          targetExisting.costo = Math.max(0, Number(it.costo) || 0);
+        }
       }
       if (it.venta !== null && it.venta !== undefined && it.venta > 0) {
-        existing.venta = Math.max(0, Number(it.venta) || 0);
-      } else {
-        existing.venta = Math.max(0, Number(existing.venta) || 0);
+        if ((Number(targetExisting.venta) || 0) <= 0 || !learnAlias) {
+          targetExisting.venta = Math.max(0, Number(it.venta) || 0);
+        }
       }
-      existing.updatedAt = nowTs;
+      if (learnAlias || (it.aliases && it.aliases.length)) {
+        mergeAliasesIntoProduct(targetExisting, [
+          ...(learnAlias ? [it.producto] : []),
+          ...(Array.isArray(it.aliases) ? it.aliases : [])
+        ]);
+      }
+      targetExisting.updatedAt = nowTs;
 
-      const exCode = String(existing.codigo || '').trim().toUpperCase();
-      if (it.foto && !existing.hasPhoto && !invPhotoCache.has(exCode)) {
+      const exCode = String(targetExisting.codigo || '').trim().toUpperCase();
+      if (it.foto && !targetExisting.hasPhoto && !invPhotoCache.has(exCode)) {
         const variants = await processProductPhotoVariants(it.foto);
         const rec = { codigo: exCode, ...variants, updatedAt: nowTs };
         invPhotoCache.set(exCode, rec);
         await idbPut(MEDIA_STORE_PHOTOS, rec);
         enqueueMediaSync('INV::' + exCode, false);
-        existing.hasPhoto = true;
-        if (variants.thumbDataUrl) existing.thumb = variants.thumbDataUrl;
+        targetExisting.hasPhoto = true;
+        if (variants.thumbDataUrl) targetExisting.thumb = variants.thumbDataUrl;
       }
-      updated++;
+      if (learnAlias) unified++;
+      else updated++;
     } else {
       const code = (cleanItemCode && !db.inv.some(p => String(p.codigo || '').trim().toUpperCase() === cleanItemCode))
         ? cleanItemCode
@@ -13417,6 +14255,7 @@ async function applyInvBulkImport(e) {
       const entry = {
         codigo: code,
         producto: it.producto,
+        aliases: normalizeAliasList(it.aliases || [], it.producto),
         stock: (it.stock !== null && it.stock !== undefined) ? Math.max(0, Number(it.stock) || 0) : 0,
         costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : 0,
         venta: (it.venta !== null && it.venta !== undefined) ? Math.max(0, Number(it.venta) || 0) : 0,
@@ -13438,10 +14277,16 @@ async function applyInvBulkImport(e) {
     }
   }
 
+  pendingBulkImportPlan = null;
+  syncInvAliasesToLocalStorage(db.inv);
   syncComboDerivedFields(db.inv);
   closeModal('inv-import-modal');
   await persistData();
-  const msg = `✅ Lista aplicada sin duplicar: ${updated} actualizados, ${added} nuevos`;
+  const parts = [];
+  if (updated) parts.push(`${updated} stock sumado(s)`);
+  if (unified) parts.push(`${unified} unificado(s) con etiqueta`);
+  if (added) parts.push(`${added} nuevos`);
+  const msg = `✅ Lista aplicada sin duplicar: ${parts.join(' · ') || 'sin cambios'}`;
   showInvStockFeedback(msg);
   showToast(msg);
 }
@@ -13735,6 +14580,7 @@ function findDuplicateProductMatches({ codigo = '', nombre = '', excludeOriginal
   const cleanCode = String(codigo || '').trim().toUpperCase();
   const cleanExclude = String(excludeOriginalCode || '').trim().toUpperCase();
   const normName = normalizeComparisonText(nombre);
+  const smartNorm = normalizarTexto(nombre);
   const results = [];
 
   (db.inv || []).forEach(p => {
@@ -13742,13 +14588,16 @@ function findDuplicateProductMatches({ codigo = '', nombre = '', excludeOriginal
     const pCode = String(p.codigo || '').trim().toUpperCase();
     if (cleanExclude && pCode === cleanExclude) return;
     const pNormName = normalizeComparisonText(p.producto || '');
+    const pSmartNorm = normalizarTexto(p.producto || '');
     const codeMatch = Boolean(cleanCode && pCode === cleanCode);
-    const nameMatch = Boolean(normName && normName.length >= 2 && pNormName === normName);
-    if (codeMatch || nameMatch) {
+    const nameMatch = Boolean((normName && normName.length >= 2 && pNormName === normName) || (smartNorm && pSmartNorm === smartNorm));
+    const aliasMatch = Boolean(smartNorm && Array.isArray(p.aliases) && p.aliases.some(a => normalizarTexto(a) === smartNorm));
+    if (codeMatch || nameMatch || aliasMatch) {
       const reasons = [];
       if (codeMatch) reasons.push(`Mismo código (${pCode})`);
       if (nameMatch) reasons.push('Mismo nombre en Stock');
-      results.push({ product: p, codeMatch, nameMatch, reasons });
+      if (aliasMatch) reasons.push('Coincide con una etiqueta guardada');
+      results.push({ product: p, codeMatch, nameMatch: nameMatch || aliasMatch, reasons });
     }
   });
 
@@ -13847,6 +14696,45 @@ function confirmDuplicateProductSave() {
   }
 }
 
+function renderProductModalAliases() {
+  const listEl = document.getElementById('prod-aliases-list');
+  if (!listEl) return;
+  if (!currentProductModalAliases.length) {
+    listEl.innerHTML = `<span class="muted" style="font-size:11px;">Sin etiquetas aún. Sumá apodos o nombres de proveedores para encontrarlo rápido.</span>`;
+    return;
+  }
+  listEl.innerHTML = currentProductModalAliases.map((alias, idx) => `
+    <span class="prod-alias-chip">
+      <span>🏷️ ${escapeAttr(alias)}</span>
+      <button type="button" class="prod-alias-remove" onclick="removeProductModalAlias(${idx})" aria-label="Quitar etiqueta" title="Quitar etiqueta">×</button>
+    </span>
+  `).join('');
+}
+
+function addProductModalAliasFromInput() {
+  const inp = document.getElementById('prod-alias-input');
+  if (!inp) return;
+  const raw = String(inp.value || '').trim();
+  if (!raw) return;
+  const prodName = document.getElementById('prod-nombre')?.value || '';
+  currentProductModalAliases = normalizeAliasList([...currentProductModalAliases, ...raw.split(/[,;\n]+/)], prodName);
+  inp.value = '';
+  renderProductModalAliases();
+}
+
+function handleProductAliasKeydown(e) {
+  if (e.key === 'Enter' || e.key === ',') {
+    e.preventDefault();
+    e.stopPropagation();
+    addProductModalAliasFromInput();
+  }
+}
+
+function removeProductModalAlias(idx) {
+  currentProductModalAliases.splice(idx, 1);
+  renderProductModalAliases();
+}
+
 function resetProductModalForm() {
   const form = document.getElementById('product-form');
   if (form) form.reset();
@@ -13854,6 +14742,7 @@ function resetProductModalForm() {
   if (document.getElementById('prod-modal-mode')) document.getElementById('prod-modal-mode').value = 'SINGLE';
   if (document.getElementById('prod-codigo')) document.getElementById('prod-codigo').value = '';
   if (document.getElementById('prod-nombre')) document.getElementById('prod-nombre').value = '';
+  if (document.getElementById('prod-alias-input')) document.getElementById('prod-alias-input').value = '';
   if (document.getElementById('prod-stock')) document.getElementById('prod-stock').value = 0;
   if (document.getElementById('prod-costo')) document.getElementById('prod-costo').value = 0;
   if (document.getElementById('prod-margen-pct')) document.getElementById('prod-margen-pct').value = '';
@@ -13866,7 +14755,9 @@ function resetProductModalForm() {
   const delBtn = document.getElementById('prod-delete-btn');
   if (delBtn) delBtn.style.display = 'none';
   currentProductModalFoto = '';
+  currentProductModalAliases = [];
   currentComboComponents = [];
+  renderProductModalAliases();
   renderProductModalPhotoPreview();
   setProductModalMode('SINGLE');
 }
@@ -13886,6 +14777,8 @@ function openProductModal(codigo = null, forcedMode = null) {
     document.getElementById('edit-prod-original-code').value = prod.codigo;
     document.getElementById('prod-codigo').value = prod.codigo;
     document.getElementById('prod-nombre').value = prod.producto;
+    currentProductModalAliases = normalizeAliasList(prod.aliases || [], prod.producto);
+    renderProductModalAliases();
     document.getElementById('prod-stock').value = Number(prod.stock) || 0;
     const costoEl = document.getElementById('prod-costo');
     if (costoEl) costoEl.value = Math.max(0, Number(prod.costo) || 0);
@@ -13923,6 +14816,7 @@ function openProductModal(codigo = null, forcedMode = null) {
     document.getElementById('product-modal-title').textContent = mode === 'COMBO' ? '🎁 Nuevo Combo / Pack' : 'Nuevo Artículo de Stock';
     document.getElementById('prod-codigo').value = getNextProductCode(db.inv);
     if (delBtn) delBtn.style.display = 'none';
+    renderProductModalAliases();
     setProductModalMode(mode);
   }
 
@@ -14012,11 +14906,13 @@ function propagateProductChangesToCartsAndCombos(oldCode, newCode, newName, newP
 
 async function saveProduct(e) {
   e.preventDefault();
+  addProductModalAliasFromInput();
   const mode = document.getElementById('prod-modal-mode')?.value === 'COMBO' ? 'COMBO' : 'SINGLE';
   const originalCode = document.getElementById('edit-prod-original-code').value;
   const customCode = document.getElementById('prod-codigo').value.trim().toUpperCase();
   const nombre = document.getElementById('prod-nombre').value.trim().toUpperCase();
   const venta = Math.max(0, Number(document.getElementById('prod-venta').value) || 0);
+  const cleanAliases = normalizeAliasList(currentProductModalAliases, nombre);
 
   if (!nombre) {
     showToast('Ingresá el nombre del artículo');
@@ -14065,6 +14961,7 @@ async function saveProduct(e) {
         const nextCode = customCode || originalCode;
         prod.codigo = nextCode;
         prod.producto = nombre;
+        prod.aliases = cleanAliases;
         prod.isCombo = true;
         prod.components = cleanComponents;
         prod.venta = venta;
@@ -14081,6 +14978,7 @@ async function saveProduct(e) {
       const newCombo = {
         codigo: newCode,
         producto: nombre,
+        aliases: cleanAliases,
         isCombo: true,
         components: cleanComponents,
         costo: 0,
@@ -14105,6 +15003,7 @@ async function saveProduct(e) {
         const nextCode = customCode || originalCode;
         prod.codigo = nextCode;
         prod.producto = nombre;
+        prod.aliases = cleanAliases;
         delete prod.isCombo;
         delete prod.components;
         prod.stock = stock;
@@ -14123,6 +15022,7 @@ async function saveProduct(e) {
       const newProd = {
         codigo: newCode,
         producto: nombre,
+        aliases: cleanAliases,
         stock,
         costo,
         venta,
@@ -14136,6 +15036,7 @@ async function saveProduct(e) {
     }
   }
 
+  syncInvAliasesToLocalStorage(db.inv);
   resetProductModalForm();
   currentProductModalThumb = '';
   closeModal('product-modal');
@@ -15728,6 +16629,7 @@ function exportSelectedModulesToExcel() {
       const venta = Math.max(0, Number(p.venta) || 0);
       const extUrl = normalizeExternalPhotoUrl(p.photoUrl);
       const imagenUrlVal = extUrl ? extUrl : (p.hasPhoto === true ? 'LOCAL_OK' : '');
+      const etiquetasVal = normalizeAliasList(p.aliases || [], p.producto).join(', ');
       return {
         Codigo: String(p.codigo || '').trim().toUpperCase(),
         Producto: String(p.producto || '').trim(),
@@ -15737,13 +16639,14 @@ function exportSelectedModulesToExcel() {
         Venta: venta,
         Ganancia_Unitaria: venta - costo,
         Combos_Componentes: serializeComboComponentsForExcel(p),
+        Etiquetas: etiquetasVal,
         Imagen_URL: imagenUrlVal
       };
     });
     const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{
-      Codigo: '', Producto: '', Tipo: 'PRODUCTO', Stock: 0, Costo: 0, Venta: 0, Ganancia_Unitaria: 0, Combos_Componentes: '', Imagen_URL: ''
+      Codigo: '', Producto: '', Tipo: 'PRODUCTO', Stock: 0, Costo: 0, Venta: 0, Ganancia_Unitaria: 0, Combos_Componentes: '', Etiquetas: '', Imagen_URL: ''
     }]);
-    ws['!cols'] = [{ wch: 12 }, { wch: 36 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 16 }, { wch: 24 }, { wch: 38 }];
+    ws['!cols'] = [{ wch: 12 }, { wch: 36 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 16 }, { wch: 24 }, { wch: 28 }, { wch: 38 }];
     XLSX.utils.book_append_sheet(wb, ws, 'Inventario');
     exportedNames.push('Inventario');
   }
@@ -15959,7 +16862,7 @@ function buildExcelImportPlan(wb, selectedMods) {
       const rawRows = XLSX.utils.sheet_to_json(ws, { defval: '' });
       const items = [];
       const virtualInv = [...(db.inv || [])];
-      let updates = 0, creates = 0;
+      let updates = 0, creates = 0, similars = 0;
 
       rawRows.forEach((rawRow, idx) => {
         if (isEmptyExcelRow(rawRow)) return;
@@ -15970,29 +16873,26 @@ function buildExcelImportPlan(wb, selectedMods) {
         if (!rawCode && !producto) return;
         if (isRepeatedExcelHeaderRow('inv', { rawCode: rawCodeCell, producto })) return;
 
-        const existing = rawCode
-          ? (db.inv || []).find(p => sanitizeProductCodeForFirestore(p.codigo) === rawCode || String(p.codigo || '').trim().toUpperCase() === rawCodeCell.trim().toUpperCase())
-          : (producto ? findExactInventoryMatch(producto, '') : null);
+        const match = detectInventoryImportMatch(producto, rawCode || rawCodeCell, db.inv || []);
+        const existing = match.status === 'EXACT' ? match.target : null;
+        const simTarget = match.status === 'SIMILAR' ? match.target : null;
         const tipoRaw = stripAccents(String(get('Tipo') || '')).trim().toUpperCase();
         const isCombo = tipoRaw === 'COMBO' || (existing && isInvCombo(existing));
         const stockParsed = parseCleanStockOrNull(get('Stock', 'Cantidad'));
         if (stockParsed !== null && stockParsed < 0) {
           plan.warnings.push(`Inventario fila ${idx + 2}: Stock negativo ajustado a 0 (${rawCode || producto}).`);
         }
-        const stock = stockParsed !== null
-          ? Math.max(0, stockParsed)
-          : (existing ? Math.max(0, Number(existing.stock) || 0) : 0);
+        const importedStock = stockParsed !== null ? Math.max(0, stockParsed) : 0;
 
         const costoParsed = parseCleanMoneyOrNull(get('Costo', 'PrecioCosto'));
         const ventaParsed = parseCleanMoneyOrNull(get('Venta', 'PrecioVenta', 'Precio'));
-        const costo = costoParsed !== null
-          ? costoParsed
-          : (existing ? Math.max(0, Number(existing.costo) || 0) : 0);
-        const venta = ventaParsed !== null
-          ? ventaParsed
-          : (existing ? Math.max(0, Number(existing.venta) || 0) : 0);
+        const costo = costoParsed !== null ? costoParsed : 0;
+        const venta = ventaParsed !== null ? ventaParsed : 0;
         const comboRaw = get('Combos_Componentes', 'Componentes');
         const comboItems = isCombo ? parseComboComponentsFromExcel(comboRaw) : [];
+
+        const aliasesRaw = String(get('Etiquetas', 'Aliases', 'Tags', 'Nombres_Alternativos') || '').trim();
+        const aliases = normalizeAliasList(aliasesRaw, producto);
 
         const rawImgUrl = String(get('Imagen_URL', 'Imagen URL', 'ImagenUrl', 'URL_Imagen', 'Foto_URL') ?? '').trim();
         const normalizedUrl = normalizeExternalPhotoUrl(rawImgUrl);
@@ -16011,27 +16911,39 @@ function buildExcelImportPlan(wb, selectedMods) {
           : (rawCode && !virtualInv.some(p => String(p.codigo || '').trim().toUpperCase() === rawCode)
             ? rawCode
             : getNextProductCode(virtualInv));
-        if (!existing) {
+        if (match.status === 'EXACT') {
+          updates++;
+        } else if (match.status === 'SIMILAR') {
+          similars++;
+          updates++;
+        } else {
           virtualInv.push({ codigo, producto: producto || codigo });
           creates++;
-        } else {
-          updates++;
         }
         items.push({
+          matchStatus: match.status,
           isUpdate: Boolean(existing),
+          decision: match.status === 'SIMILAR' ? 'UNIFY' : (match.status === 'EXACT' ? 'AUTO_SUM' : 'CREATE'),
+          candidateCodigo: simTarget ? String(simTarget.codigo || '').trim().toUpperCase() : '',
+          similarityPct: match.scorePct || 0,
+          matchReason: match.reason || '',
           codigo,
           producto: producto || (existing ? existing.producto : codigo),
           isCombo,
-          stock,
+          stockDelta: importedStock,
+          hasStockCol: stockParsed !== null,
           costo,
+          hasCostoCol: costoParsed !== null,
           venta,
+          hasVentaCol: ventaParsed !== null,
           comboItems,
+          aliases,
           photoAction,
           photoUrl
         });
       });
 
-      plan.modules.inv = { updates, creates, items };
+      plan.modules.inv = { updates, creates, similars, items };
       plan.totalUpdates += updates;
       plan.totalCreates += creates;
     }
@@ -16305,6 +17217,75 @@ function refreshExcelImportPreview() {
   renderExcelImportPreview(plan);
 }
 
+function setExcelInvReviewDecision(idx, decision) {
+  const invMod = pendingExcelImportPlan?.modules?.inv;
+  if (!invMod || !Array.isArray(invMod.items)) return;
+  const item = invMod.items[idx];
+  if (!item || item.matchStatus !== 'SIMILAR') return;
+  item.decision = decision === 'CREATE' ? 'CREATE' : 'UNIFY';
+
+  let unifyCount = 0;
+  let exactCount = 0;
+  let createCount = 0;
+  invMod.items.forEach(it => {
+    if (it.matchStatus === 'EXACT') exactCount++;
+    else if (it.matchStatus === 'SIMILAR') {
+      if (it.decision === 'CREATE') createCount++;
+      else unifyCount++;
+    } else createCount++;
+  });
+  invMod.updates = exactCount + unifyCount;
+  invMod.creates = createCount;
+
+  pendingExcelImportPlan.totalUpdates = Object.values(pendingExcelImportPlan.modules).reduce((s, m) => s + (m?.updates || 0), 0);
+  pendingExcelImportPlan.totalCreates = Object.values(pendingExcelImportPlan.modules).reduce((s, m) => s + (m?.creates || 0), 0);
+  renderExcelImportPreview(pendingExcelImportPlan);
+}
+
+function renderExcelImportReviewRowsHtml(plan) {
+  const invItems = plan?.modules?.inv?.items;
+  if (!Array.isArray(invItems)) return '';
+  const similarRows = invItems
+    .map((it, idx) => ({ it, idx }))
+    .filter(x => x.it.matchStatus === 'SIMILAR');
+  if (!similarRows.length) return '';
+
+  const rowsHtml = similarRows.map(({ it, idx }) => {
+    const target = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === String(it.candidateCodigo || '').trim().toUpperCase());
+    if (!target) return '';
+    const thumbSrc = getInvThumbSrc(target);
+    const isUnify = it.decision !== 'CREATE';
+    return `
+      <div class="import-review-row ${isUnify ? 'is-unify' : ''}">
+        <div class="import-review-compare">
+          <div>
+            <strong>Excel:</strong> ${escapeAttr(it.producto)} <span class="muted">(+${Math.max(0, Number(it.stockDelta) || 0)} u.)</span>
+            <span class="kpi-badge badge-amber" style="margin-left:4px;">${escapeAttr(it.matchReason || `${it.similarityPct}% similar`)}</span>
+          </div>
+          <div class="import-review-existing">
+            <span><strong>Ya existe:</strong></span>
+            ${thumbSrc ? `<img src="${escapeAttr(thumbSrc)}" class="import-review-thumb" alt="${escapeAttr(target.producto)}" />` : ''}
+            <strong>${escapeAttr(target.producto)}</strong>
+            ${getInventoryPhotoStatusBadgeHtml(target)}
+            <span>· Stock actual: <strong>${getEffectiveInvStock(target)} u.</strong></span>
+          </div>
+        </div>
+        <div class="import-decision-group">
+          <button type="button" class="import-decision-btn ${isUnify ? 'active-unify' : ''}" onclick="setExcelInvReviewDecision(${idx}, 'UNIFY')">🔀 Unificar y sumar stock</button>
+          <button type="button" class="import-decision-btn ${!isUnify ? 'active-new' : ''}" onclick="setExcelInvReviewDecision(${idx}, 'CREATE')">✨ Crear como nuevo</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="import-review-section">
+      <div class="import-review-title">⚠️ Posibles duplicados detectados en Inventario (${similarRows.length}):</div>
+      <div class="import-review-list">${rowsHtml}</div>
+    </div>
+  `;
+}
+
 function renderExcelImportPreview(plan) {
   const previewEl = document.getElementById('excel-import-preview');
   if (!previewEl) return;
@@ -16315,8 +17296,13 @@ function renderExcelImportPreview(plan) {
     if (!info) {
       return `<li><strong>${escapeAttr(label)}:</strong> <span class="muted">Hoja no encontrada en el archivo</span></li>`;
     }
-    return `<li><strong>${escapeAttr(label)}:</strong> <span class="text-green">${info.updates} actualizaciones</span> · <span class="text-amber">${info.creates} nuevos</span> (se conservan registros previos y archivos/fotos)</li>`;
+    const extraNote = mod === 'inv'
+      ? ` (suma stock automáticamente sin duplicar${info.similars ? ` · ${info.similars} para revisar` : ''})`
+      : ' (se conservan registros previos y archivos/fotos)';
+    return `<li><strong>${escapeAttr(label)}:</strong> <span class="text-green">${info.updates} actualizaciones</span> · <span class="text-amber">${info.creates} nuevos</span>${extraNote}</li>`;
   }).join('');
+
+  const reviewHtml = renderExcelImportReviewRowsHtml(plan);
 
   const warningsHtml = plan.warnings.length
     ? `<div class="inline-alert inline-alert-warn" style="margin-top:8px;"><strong>⚠️ Avisos de validación:</strong><br/>${plan.warnings.slice(0, 8).map(w => `• ${escapeAttr(w)}`).join('<br/>')}</div>`
@@ -16333,6 +17319,7 @@ function renderExcelImportPreview(plan) {
     <ul style="margin:0 0 8px 18px; padding:0; font-size:12.5px; line-height:1.55;">
       ${summaryRows}
     </ul>
+    ${reviewHtml}
     ${warningsHtml}
     <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
       ${hasChanges ? `<button type="button" class="btn-primary" onclick="applyExcelImportPlan()">💾 Crear Respaldo Automático y Aplicar Importación</button>` : ''}
@@ -16383,18 +17370,47 @@ async function applyExcelImportPlan() {
 
   if (plan.modules.inv) {
     for (const item of plan.modules.inv.items) {
-      const targetCode = String(item.codigo || '').trim().toUpperCase();
-      const idx = (db.inv || []).findIndex(p => String(p.codigo || '').trim().toUpperCase() === targetCode);
-      if (idx !== -1) {
-        const cur = db.inv[idx];
-        const cleanCode = String(cur.codigo || targetCode).trim().toUpperCase();
+      let existingTarget = null;
+      let isUnifiedSimilar = false;
+
+      if (item.matchStatus === 'EXACT') {
+        const targetCode = String(item.codigo || '').trim().toUpperCase();
+        existingTarget = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === targetCode)
+          || findExactInventoryMatch(item.producto, targetCode, db.inv);
+      } else if (item.matchStatus === 'SIMILAR' && item.decision !== 'CREATE') {
+        const candCode = String(item.candidateCodigo || '').trim().toUpperCase();
+        existingTarget = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === candCode);
+        isUnifiedSimilar = Boolean(existingTarget);
+      }
+
+      if (existingTarget) {
+        const cur = existingTarget;
+        const cleanCode = String(cur.codigo || '').trim().toUpperCase();
         cur.codigo = sanitizeProductCodeForFirestore(cur.codigo) || cleanCode;
-        cur.producto = item.producto || cur.producto;
-        if (!isInvCombo(cur) && !item.isCombo) {
-          cur.stock = Math.max(0, Number(item.stock) || 0);
-          cur.costo = Math.max(0, Number(item.costo) || 0);
+        if (!isUnifiedSimilar && item.producto && normalizarTexto(item.producto) === normalizarTexto(cur.producto)) {
+          cur.producto = item.producto;
         }
-        cur.venta = Math.max(0, Number(item.venta) || 0);
+        if (!isInvCombo(cur) && !item.isCombo) {
+          if (item.hasStockCol) {
+            cur.stock = Math.max(0, Number(cur.stock) || 0) + Math.max(0, Number(item.stockDelta) || 0);
+          }
+          if (item.hasCostoCol && item.costo > 0) {
+            if ((Number(cur.costo) || 0) <= 0 || !isUnifiedSimilar) {
+              cur.costo = Math.max(0, Number(item.costo) || 0);
+            }
+          }
+        }
+        if (item.hasVentaCol && item.venta > 0) {
+          if ((Number(cur.venta) || 0) <= 0 || !isUnifiedSimilar) {
+            cur.venta = Math.max(0, Number(item.venta) || 0);
+          }
+        }
+        if (isUnifiedSimilar || (item.aliases && item.aliases.length)) {
+          mergeAliasesIntoProduct(cur, [
+            ...(isUnifiedSimilar ? [item.producto] : []),
+            ...(Array.isArray(item.aliases) ? item.aliases : [])
+          ]);
+        }
         cur.updatedAt = nowTs;
         if (item.isCombo && item.comboItems.length) {
           cur.isCombo = true;
@@ -16423,11 +17439,16 @@ async function applyExcelImportPlan() {
         if (typeof cur.thumb !== 'string') cur.thumb = '';
         propagateProductChangesToCartsAndCombos(cur.codigo, cur.codigo, cur.producto, cur.venta);
       } else {
-        const cleanNewCode = sanitizeProductCodeForFirestore(targetCode) || getNextProductCode(db.inv);
+        const targetCode = String(item.codigo || '').trim().toUpperCase();
+        const isTaken = targetCode && (db.inv || []).some(p => String(p.codigo || '').trim().toUpperCase() === targetCode);
+        const cleanNewCode = (!isTaken && sanitizeProductCodeForFirestore(targetCode))
+          ? sanitizeProductCodeForFirestore(targetCode)
+          : getNextProductCode(db.inv);
         const newProd = {
           codigo: cleanNewCode,
           producto: item.producto || cleanNewCode,
-          stock: Math.max(0, Number(item.stock) || 0),
+          aliases: normalizeAliasList(item.aliases || [], item.producto || cleanNewCode),
+          stock: Math.max(0, Number(item.stockDelta) || 0),
           costo: Math.max(0, Number(item.costo) || 0),
           venta: Math.max(0, Number(item.venta) || 0),
           hasPhoto: false,
@@ -16446,6 +17467,7 @@ async function applyExcelImportPlan() {
         db.inv.unshift(newProd);
       }
     }
+    syncInvAliasesToLocalStorage(db.inv);
     syncComboDerivedFields(db.inv);
   }
 
@@ -16676,6 +17698,8 @@ function importBackup(e) {
       const parsed = JSON.parse(ev.target.result);
       if (parsed && Array.isArray(parsed.clients) && Array.isArray(parsed.inv)) {
         db = parsed;
+        hydrateInvAliasesIntoDb(db, true);
+        syncInvAliasesToLocalStorage(db.inv);
         ensureDbArrays();
         persistData();
         showToast('✅ Respaldo (.json) restaurado correctamente');

@@ -1580,6 +1580,15 @@
           <input type="text" id="prod-nombre" placeholder="Ej: Máquina Wmark NG-108" oninput="clearProductDuplicateWarning()" required />
         </div>
 
+        <div class="form-group prod-aliases-group">
+          <label for="prod-alias-input">🏷️ Etiquetas / Nombres alternativos <span class="muted">(Enter o coma)</span></label>
+          <div class="prod-alias-input-row">
+            <input type="text" id="prod-alias-input" placeholder="Ej: switch encendido, interruptor, palanca..." onkeydown="handleProductAliasKeydown(event)" autocomplete="off" />
+            <button type="button" class="btn-ghost btn-sm" onclick="addProductModalAliasFromInput()">+ Agregar</button>
+          </div>
+          <div id="prod-aliases-list" class="prod-aliases-list"></div>
+        </div>
+
         <!-- CONSTRUCTOR DE COMPONENTES (SOLO MODO COMBO) -->
         <div id="prod-combo-section" class="picker-box autocomplete-wrap" style="display:none;">
           <label style="font-size:12px; font-weight:700; color:#93c5fd; display:block; margin-bottom:8px;">
@@ -1656,6 +1665,39 @@
         <button type="submit" id="prod-save-submit-btn" class="btn-primary btn-full">Guardar Artículo</button>
         <button type="button" id="prod-delete-btn" class="btn-danger-outline btn-full prod-modal-delete-btn" style="display:none;" onclick="deleteProductFromModal()">🗑️ Eliminar artículo</button>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL 3D: UNIFICAR ARTÍCULO DUPLICADO CON OTRO EXISTENTE -->
+  <div id="merge-product-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card glass-card modal-wide">
+      <div class="panel-head">
+        <h3>🔀 Unificar Artículo Duplicado</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('merge-product-modal')">✕</button>
+      </div>
+      <div class="styled-form">
+        <input type="hidden" id="merge-source-code" />
+        <input type="hidden" id="merge-target-code" />
+
+        <div id="merge-source-summary" class="merge-prod-summary"></div>
+
+        <div class="form-group">
+          <label for="merge-target-search">🔍 Elegí el artículo destino (al que querés sumar el stock y guardar el nombre como etiqueta)</label>
+          <div class="search-input-box">
+            <input type="text" id="merge-target-search" placeholder="Buscar artículo destino por nombre, código o etiqueta..." oninput="renderMergeProductTargets()" autocomplete="off" />
+            <button type="button" class="search-clear-x" id="clear-x-merge-target-search" onclick="clearSearchInput('merge-target-search', renderMergeProductTargets)" aria-label="Limpiar búsqueda">✕</button>
+          </div>
+        </div>
+
+        <div id="merge-target-results" class="merge-target-list"></div>
+
+        <div id="merge-confirm-box" class="merge-confirm-box" style="display:none;"></div>
+
+        <div class="merge-modal-actions">
+          <button type="button" id="merge-confirm-btn" class="btn-primary" onclick="confirmMergeInventoryProducts()" disabled>🔀 Confirmar Unificación y Eliminar Duplicado</button>
+          <button type="button" class="btn-ghost" onclick="closeModal('merge-product-modal')">Cancelar</button>
+        </div>
+      </div>
     </div>
   </div>
 
