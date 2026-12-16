@@ -241,18 +241,12 @@ export function handleFirestoreError(error, operationType, path) {
 
 async function testConnection() {
   if (!firestoreDb) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   try {
     await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-      if (typeof window.onFirebaseRuntimeError === 'function') {
-        window.onFirebaseRuntimeError({
-          kind: 'offline',
-          message: 'El cliente de Firebase está sin conexión o la configuración es incorrecta.',
-          upgradeLink: ''
-        });
-      }
+      console.warn('Firestore sin conexión en este momento; trabajando en modo offline local.');
     }
   }
 }
@@ -503,7 +497,7 @@ function serializeEntity(colName, item, uid, docId) {
     return out;
   }
   if (colName === 'inv') {
-    const cleanId = toSafeDocId(docId || item.codigo, 'ART');
+    const cleanId = toSafeDocId(docId || item.id || item.codigo, 'PROD');
     const codigo = strClamp(String(item.codigo || cleanId || 'ART').trim() || 'ART', 128);
     const rawStockNum = Number(item.stock);
     let stockNum = Number.isFinite(rawStockNum) ? Math.round(rawStockNum) : 0;
@@ -512,6 +506,9 @@ function serializeEntity(colName, item, uid, docId) {
     const thumbRaw = typeof item.thumb === 'string' && item.thumb.length <= 4500 ? item.thumb : '';
     const photoUrlRaw = normalizeHttpUrlSafe(item.photoUrl);
     const prodName = strClamp(String(item.producto ?? '').trim() || 'ARTICULO', 220);
+    const cleanAliases = Array.isArray(item.aliases)
+      ? item.aliases.slice(0, 40).map(a => strClamp(a, 120)).filter(Boolean)
+      : [];
     const out = {
       id: cleanId,
       codigo,
@@ -526,6 +523,7 @@ function serializeEntity(colName, item, uid, docId) {
       updatedAt: numNonNeg(item.updatedAt, 0),
       ownerId: safeUid
     };
+    if (cleanAliases.length > 0) out.aliases = cleanAliases;
     if (photoUrlRaw) out.photoUrl = photoUrlRaw;
     return out;
   }
@@ -635,9 +633,31 @@ function serializeEntity(colName, item, uid, docId) {
   return null;
 }
 
+function generateFixedInvId() {
+  return `PROD_${Date.now()}_${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+}
+
 function getLocalItemDocId(colName, item) {
   if (!item || typeof item !== 'object') return '';
-  if (colName === 'inv') return toSafeDocId(item.codigo, 'ART');
+  if (colName === 'inv') {
+    if (item.id && String(item.id).trim()) {
+      return toSafeDocId(item.id, 'PROD');
+    }
+    const cleanCode = String(item.codigo || '').trim().toUpperCase();
+    if (cleanCode && remoteDocs.inv && remoteDocs.inv.size > 0) {
+      for (const [remoteId, rDoc] of remoteDocs.inv.entries()) {
+        if (String(rDoc && rDoc.codigo || '').trim().toUpperCase() === cleanCode) {
+          item.id = remoteId;
+          return toSafeDocId(remoteId, 'PROD');
+        }
+      }
+    }
+    const assigned = typeof window.generateFixedProductId === 'function'
+      ? window.generateFixedProductId()
+      : generateFixedInvId();
+    item.id = assigned;
+    return toSafeDocId(assigned, 'PROD');
+  }
   if (colName === 'trash') return toSafeDocId(item.trashId, 'TRASH');
   return toSafeDocId(item.id, colName.slice(0, 3).toUpperCase());
 }
@@ -1443,6 +1463,19 @@ export async function pushLocalDbToFirestore(isAuto = true) {
     return false;
   }
 
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (typeof window.onFirebaseRuntimeError === 'function') {
+      window.onFirebaseRuntimeError({
+        kind: 'offline',
+        code: 'offline',
+        message: 'Sin conexión a internet. Los cambios están guardados en este dispositivo y se subirán al reconectar.',
+        upgradeLink: ''
+      });
+    }
+    notifyAppUi();
+    return false;
+  }
+
   if (isPushingBatch) {
     queuedPushAfterFinish = true;
     return false;
@@ -1659,6 +1692,9 @@ export async function pushLocalDbToFirestore(isAuto = true) {
             }
             if (colName === 'inv' && typeof existingRemote.photoUrl === 'string' && existingRemote.photoUrl !== '' && !('photoUrl' in mergeData)) {
               mergeData.photoUrl = '';
+            }
+            if (colName === 'inv' && Array.isArray(existingRemote.aliases) && !('aliases' in mergeData)) {
+              mergeData.aliases = [];
             }
             batchOps.push({
               type: 'set',

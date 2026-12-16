@@ -23,27 +23,40 @@ const INVOICE_BRANDS = {
 };
 
 const RAPIBARBE_MEDIA_DB = 'rapibarbe_media_db';
-const RAPIBARBE_MEDIA_DB_VERSION = 1;
+const RAPIBARBE_MEDIA_DB_VERSION = 2;
 const MEDIA_STORE_PHOTOS = 'product_photos';
 const MEDIA_STORE_INVOICES = 'invoice_files';
+const APP_STATE_STORE = 'app_state';
+const APP_STATE_MAIN_KEY = 'main_db';
 const TASK_IDB_PREFIX = 'TSK::';
 const RAPIBARBE_DEVICE_ID_KEY = 'rapibarbe_device_id_v1';
 const RAPIBARBE_DIRTY_KEY = 'rapibarbe_pending_sync_v1';
 const RAPIBARBE_CLOUD_REV_KEY = 'rapibarbe_cloud_rev_v1';
 const RAPIBARBE_DIRTY_MEDIA_KEY = 'rapibarbe_dirty_media_v1';
 const RAPIBARBE_MEDIA_REVS_KEY = 'rapibarbe_synced_media_revs_v1';
-const CLOUD_SHARD_TARGET_BYTES = 72000;
-const CLOUD_MAIN_SAFE_BYTES = 88000;
-const CLOUD_CHUNK_SIZE_CHARS = 50000;
-const CLOUD_MAX_ATTACHMENT_CHARS = 360000;
 
 const invPhotoCache = new Map();
 const taskPhotoCache = new Map();
 const invoiceFileCache = new Map();
-const cloudShardCache = new Map();
 const dirtyMediaMap = new Map();
 let syncedMediaRevs = {};
 let mediaDbPromise = null;
+let idbMainSaveTimer = null;
+let idbMainSaveInFlight = Promise.resolve(true);
+
+const LIST_PAGE_SIZE = 50;
+const SEARCH_DEBOUNCE_MS = 150;
+let movsDisplayLimit = LIST_PAGE_SIZE;
+let invDisplayLimit = LIST_PAGE_SIZE;
+const searchDebounceTimers = {};
+let deferredPwaInstallPrompt = null;
+
+// Índices en memoria O(1) para respuestas instantáneas en búsquedas y saldos
+let clientsById = new Map();
+let clientsByNormalizedName = new Map();
+let invByCode = new Map();
+let invById = new Map();
+let movsByClientKey = new Map();
 let pendingQuickPhotoCodigo = '';
 let bulkPhotoUploadSource = 'inv';
 let currentProductModalThumb = '';
@@ -136,7 +149,6 @@ let cloudSyncPaused = false;
 let mediaMigrationPromise = null;
 let cachedGeminiModel = '';
 const CLOUD_FETCH_TIMEOUT_MS = 15000;
-const CLOUD_SHARD_TIMEOUT_MS = 18000;
 const CLOUD_AUTOSAVE_DEBOUNCE_MS = 500;
 const CLOUD_SYNC_LOCK_MAX_MS = 35000;
 const CLOUD_POLL_INTERVAL_MS = 60000;
@@ -167,8 +179,9 @@ function isOperationProfitEligible(tipo) {
 function resolveOperationItemUnitCost(item, invList = db.inv) {
   if (!item) return 0;
   const code = String(item.codigo || '').trim().toUpperCase();
+  const useIndex = invList === db.inv && invByCode.size > 0;
   let prod = code
-    ? (invList || []).find(p => String(p.codigo || '').trim().toUpperCase() === code)
+    ? (useIndex ? (invByCode.get(code) || null) : ((invList || []).find(p => String(p.codigo || '').trim().toUpperCase() === code) || null))
     : null;
   if (!prod && item.producto) {
     const targetName = normalizeComparisonText(item.producto);
@@ -488,12 +501,15 @@ function escapeAttr(str) {
     .replace(/>/g, '&gt;');
 }
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   loadConfig();
   applyMagicLinkFromUrl();
-  loadLocalData();
+  await loadLocalDataAsync();
+  reconcilePendingSyncStateWithLoadedDb();
   hydrateMediaFromIdb().then(() => migrateLegacyInvPhotosToIdb());
-  document.getElementById('mov-fecha').value = todayISO();
+  if (document.getElementById('mov-fecha')) {
+    document.getElementById('mov-fecha').value = todayISO();
+  }
   if (document.getElementById('report-start-date')) {
     document.getElementById('report-start-date').value = '';
   }
@@ -508,6 +524,10 @@ document.addEventListener('DOMContentLoaded', () => {
   setupAudioDropzone();
   setupInvAudioDropzone();
   setupGlobalImageDropSafety();
+  attachQuickProductEnterHandlers();
+  setupPwaInstallPrompt();
+  registerPwaServiceWorker();
+  updateOfflineBanner();
   renderCloudStatusPanel();
 
   document.addEventListener('click', (ev) => {
@@ -526,9 +546,11 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       purgeExpiredTrashItems({ silent: true });
+      updateOfflineBanner();
     }
     if (!isFirebaseSignedIn()) return;
     if (document.visibilityState === 'hidden') {
+      flushIdbMainSave();
       flushPendingOnPageExit();
     } else if (document.visibilityState === 'visible') {
       clearStaleSyncLockIfNeeded(true);
@@ -537,12 +559,14 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   window.addEventListener('pageshow', () => {
+    updateOfflineBanner();
     if (!isFirebaseSignedIn()) return;
     clearStaleSyncLockIfNeeded(true);
     smartCloudSyncTick(true);
   });
 
   window.addEventListener('focus', () => {
+    updateOfflineBanner();
     if (isFirebaseSignedIn()) {
       clearStaleSyncLockIfNeeded(true);
       smartCloudSyncTick(true);
@@ -550,6 +574,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   window.addEventListener('online', () => {
+    updateOfflineBanner();
     cloudRetryDelayMs = 4000;
     cloudSyncPaused = false;
     lastSyncErrorMsg = '';
@@ -561,13 +586,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  window.addEventListener('offline', () => {
+    updateOfflineBanner();
+    renderCloudStatusPanel();
+  });
+
   window.addEventListener('pagehide', () => {
+    flushIdbMainSave();
     if (isFirebaseSignedIn()) {
       flushPendingOnPageExit();
     }
   });
 
   window.addEventListener('beforeunload', () => {
+    flushIdbMainSave();
     if (isFirebaseSignedIn()) {
       flushPendingOnPageExit();
     }
@@ -585,6 +617,26 @@ function isFirebaseSignedIn() {
   return Boolean(window.RapibarbeFirebase && window.RapibarbeFirebase.getStatus().signedIn);
 }
 
+function reconcilePendingSyncStateWithLoadedDb() {
+  const localRev = Number(db?._sync?.rev) || 0;
+  const lastConfirmed = getLastConfirmedCloudRev();
+  if (lastConfirmed > 0 && localRev > 0 && lastConfirmed >= localRev && !hasRealUnsyncedMediaForFirebase()) {
+    hasPendingCloudSave = false;
+    try { localStorage.removeItem(RAPIBARBE_DIRTY_KEY); } catch (e) {}
+  }
+  if (isFirebaseSignedIn()) {
+    cloudConnectionState = (hasPendingCloudSave || hasRealUnsyncedMediaForFirebase()) ? 'pending' : 'connected';
+  } else {
+    cloudConnectionState = 'disconnected';
+  }
+  renderCloudStatusPanel();
+  if (isFirebaseSignedIn() && hasPendingMainOrMediaSync()) {
+    setSyncStatus('Pendiente de subir a Firebase...', 'pending');
+  } else if (isFirebaseSignedIn()) {
+    setSyncStatus('Sincronizado en tiempo real ✓', 'cloud');
+  }
+}
+
 function loadConfig() {
   const saved = localStorage.getItem(CONFIG_KEY);
   if (saved) {
@@ -597,17 +649,6 @@ function loadConfig() {
   hasPendingCloudSave = localStorage.getItem(RAPIBARBE_DIRTY_KEY) === '1';
   loadDirtyMediaState();
   loadSyncedMediaRevs();
-  const localRev = Number(db?._sync?.rev) || 0;
-  const lastConfirmed = getLastConfirmedCloudRev();
-  if (lastConfirmed > 0 && localRev > 0 && lastConfirmed >= localRev && !hasRealUnsyncedMediaForFirebase()) {
-    hasPendingCloudSave = false;
-    try { localStorage.removeItem(RAPIBARBE_DIRTY_KEY); } catch (e) {}
-  }
-  if (isFirebaseSignedIn()) {
-    cloudConnectionState = (hasPendingCloudSave || hasRealUnsyncedMediaForFirebase()) ? 'pending' : 'connected';
-  } else {
-    cloudConnectionState = 'disconnected';
-  }
 
   if (document.getElementById('cloud-key')) {
     document.getElementById('cloud-key').value = config.cloudKey || '';
@@ -618,12 +659,7 @@ function loadConfig() {
   if (document.getElementById('gemini-key')) {
     document.getElementById('gemini-key').value = config.geminiKey || '';
   }
-  renderCloudStatusPanel();
-  if (isFirebaseSignedIn() && hasPendingMainOrMediaSync()) {
-    setSyncStatus('Pendiente de subir a Firebase...', 'pending');
-  } else if (isFirebaseSignedIn()) {
-    setSyncStatus('Sincronizado en tiempo real ✓', 'cloud');
-  }
+  reconcilePendingSyncStateWithLoadedDb();
 }
 
 function saveConfigLocal() {
@@ -651,10 +687,15 @@ function isInvCombo(item) {
 
 function getComboAvailableStock(combo, invList = db.inv) {
   if (!combo || !Array.isArray(combo.components) || !combo.components.length) return 0;
+  const useIndex = invList === db.inv && invByCode.size > 0;
   let minAvailable = Infinity;
   for (const comp of combo.components) {
     const reqQty = Math.max(1, Number(comp.qty) || 1);
-    const compItem = (invList || []).find(x => String(x.codigo || '').toUpperCase() === String(comp.codigo || '').toUpperCase() && !isInvCombo(x));
+    const code = String(comp.codigo || '').trim().toUpperCase();
+    const candidate = useIndex
+      ? invByCode.get(code)
+      : (invList || []).find(x => String(x.codigo || '').trim().toUpperCase() === code && !isInvCombo(x));
+    const compItem = (candidate && !isInvCombo(candidate)) ? candidate : null;
     const compStock = compItem ? Math.max(0, Number(compItem.stock) || 0) : 0;
     const possible = Math.floor(compStock / reqQty);
     if (possible < minAvailable) minAvailable = possible;
@@ -664,9 +705,14 @@ function getComboAvailableStock(combo, invList = db.inv) {
 
 function computeComboCost(combo, invList = db.inv) {
   if (!combo || !Array.isArray(combo.components) || !combo.components.length) return 0;
+  const useIndex = invList === db.inv && invByCode.size > 0;
   return combo.components.reduce((sum, comp) => {
     const reqQty = Math.max(1, Number(comp.qty) || 1);
-    const compItem = (invList || []).find(x => String(x.codigo || '').toUpperCase() === String(comp.codigo || '').toUpperCase() && !isInvCombo(x));
+    const code = String(comp.codigo || '').trim().toUpperCase();
+    const candidate = useIndex
+      ? invByCode.get(code)
+      : (invList || []).find(x => String(x.codigo || '').trim().toUpperCase() === code && !isInvCombo(x));
+    const compItem = (candidate && !isInvCombo(candidate)) ? candidate : null;
     const unitCost = compItem ? Math.max(0, Number(compItem.costo) || 0) : 0;
     return sum + (unitCost * reqQty);
   }, 0);
@@ -680,6 +726,12 @@ function getEffectiveInvStock(item, invList = db.inv) {
 
 function syncComboDerivedFields(invList = db.inv) {
   if (!Array.isArray(invList)) return;
+  const lookup = new Map();
+  invList.forEach(x => {
+    if (!x || isInvCombo(x)) return;
+    const code = String(x.codigo || '').trim().toUpperCase();
+    if (code && !lookup.has(code)) lookup.set(code, x);
+  });
   invList.forEach(item => {
     if (isInvCombo(item)) {
       item.isCombo = true;
@@ -687,9 +739,10 @@ function syncComboDerivedFields(invList = db.inv) {
         ? item.components
             .filter(c => c && c.codigo)
             .map(c => {
-              const ref = invList.find(x => String(x.codigo || '').toUpperCase() === String(c.codigo || '').toUpperCase() && !isInvCombo(x));
+              const code = String(c.codigo).trim().toUpperCase();
+              const ref = lookup.get(code);
               return {
-                codigo: String(c.codigo).trim().toUpperCase(),
+                codigo: code,
                 producto: ref ? ref.producto : String(c.producto || c.codigo).trim().toUpperCase(),
                 qty: Math.max(1, Math.round(Number(c.qty) || 1))
               };
@@ -704,14 +757,18 @@ function syncComboDerivedFields(invList = db.inv) {
 
 function applyInventoryStockDelta(codigo, delta) {
   const cleanCode = String(codigo || '').trim().toUpperCase();
-  const invItem = (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === cleanCode);
+  const invItem = (invByCode.size > 0 ? invByCode.get(cleanCode) : null)
+    || (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === cleanCode);
   if (!invItem) return false;
   const numDelta = Number(delta) || 0;
   if (!numDelta) return true;
 
   if (isInvCombo(invItem)) {
     (invItem.components || []).forEach(comp => {
-      const compItem = (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === String(comp.codigo || '').trim().toUpperCase() && !isInvCombo(x));
+      const compCode = String(comp.codigo || '').trim().toUpperCase();
+      const candidate = (invByCode.size > 0 ? invByCode.get(compCode) : null)
+        || (db.inv || []).find(x => String(x.codigo || '').trim().toUpperCase() === compCode && !isInvCombo(x));
+      const compItem = (candidate && !isInvCombo(candidate)) ? candidate : null;
       if (compItem) {
         const reqQty = Math.max(1, Number(comp.qty) || 1);
         compItem.stock = (Number(compItem.stock) || 0) + (numDelta * reqQty);
@@ -723,6 +780,7 @@ function applyInventoryStockDelta(codigo, delta) {
     invItem.updatedAt = Date.now();
   }
   syncComboDerivedFields();
+  rebuildMemoryIndexes();
   return true;
 }
 
@@ -836,9 +894,246 @@ function ensureDbArrays() {
     });
   }
   ensureDbMeta(db);
+  rebuildMemoryIndexes(db);
 }
 
-/* --- ALMACENAMIENTO DEDICADO DE MEDIOS EN INDEXEDDB --- */
+function generateFixedProductId() {
+  return 'PROD_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7).toUpperCase();
+}
+if (typeof window !== 'undefined') {
+  window.generateFixedProductId = generateFixedProductId;
+}
+
+function rebuildMemoryIndexes(targetDb = db) {
+  clientsById.clear();
+  clientsByNormalizedName.clear();
+  invByCode.clear();
+  invById.clear();
+  movsByClientKey.clear();
+
+  if (!targetDb || typeof targetDb !== 'object') return;
+
+  if (Array.isArray(targetDb.clients)) {
+    targetDb.clients.forEach(c => {
+      if (!c || typeof c !== 'object') return;
+      if (c.id) clientsById.set(String(c.id), c);
+      const b1 = (c.barberia || '').trim().toUpperCase();
+      const b2 = (c.barbero || '').trim().toUpperCase();
+      const fullKey = `${b1}||${b2}`;
+      if (!clientsByNormalizedName.has(fullKey)) clientsByNormalizedName.set(fullKey, c);
+      if (b1 && !clientsByNormalizedName.has(`BARBERIA::${b1}`)) {
+        clientsByNormalizedName.set(`BARBERIA::${b1}`, c);
+      }
+      if (b2 && !clientsByNormalizedName.has(`BARBERO::${b2}`)) {
+        clientsByNormalizedName.set(`BARBERO::${b2}`, c);
+      }
+    });
+  }
+
+  if (Array.isArray(targetDb.inv)) {
+    targetDb.inv.forEach(item => {
+      if (!item || typeof item !== 'object') return;
+      const code = String(item.codigo || '').trim().toUpperCase();
+      if (code && !invByCode.has(code)) invByCode.set(code, item);
+      if (item.id && !invById.has(String(item.id))) invById.set(String(item.id), item);
+    });
+  }
+
+  if (Array.isArray(targetDb.movs)) {
+    targetDb.movs.forEach((m, idx) => {
+      if (!m || typeof m !== 'object') return;
+      const b1 = (m.barberia || '').trim().toUpperCase();
+      const b2 = (m.barbero || '').trim().toUpperCase();
+      const key = `${b1}||${b2}`;
+      let list = movsByClientKey.get(key);
+      if (!list) {
+        list = [];
+        movsByClientKey.set(key, list);
+      }
+      list.push({ m, idx });
+    });
+  }
+}
+
+function deduplicateInventoryItems({ silent = false } = {}) {
+  if (!Array.isArray(db.inv) || db.inv.length <= 1) return { mergedCount: 0, deletedCodes: [] };
+
+  const normProductTitle = (raw) => {
+    const base = typeof normalizarTexto === 'function'
+      ? normalizarTexto(String(raw || ''), { stripStopwords: false })
+      : stripAccents(String(raw || '')).toLowerCase().trim();
+    return base.replace(/\s+/g, ' ').trim();
+  };
+
+  const getQualityScore = (p) => {
+    let s = 0;
+    if (p.id && String(p.id).startsWith('PROD_')) s += 40;
+    else if (p.id) s += 20;
+    const c = String(p.codigo || '').trim().toUpperCase();
+    if (p.hasPhoto || p.thumb || p.photoUrl || invPhotoCache.has(c)) s += 30;
+    if ((Number(p.costo) || 0) > 0) s += 15;
+    if ((Number(p.venta) || 0) > 0) s += 10;
+    if (Array.isArray(p.aliases) && p.aliases.length) s += 5;
+    return s;
+  };
+
+  const mergePair = (canon, dup, sameCodeMerge) => {
+    const nowTs = Date.now();
+    const canonCode = String(canon.codigo || '').trim().toUpperCase();
+    const dupCode = String(dup.codigo || '').trim().toUpperCase();
+    const canonUpdated = Number(canon.updatedAt) || 0;
+    const dupUpdated = Number(dup.updatedAt) || 0;
+
+    if (!canon.id && dup.id) canon.id = dup.id;
+
+    if (!isInvCombo(canon) && !isInvCombo(dup)) {
+      if (sameCodeMerge) {
+        if (dupUpdated > canonUpdated) {
+          canon.stock = Math.max(0, Number(dup.stock) || 0);
+        } else if (dupUpdated === canonUpdated) {
+          canon.stock = Math.max(Number(canon.stock) || 0, Number(dup.stock) || 0);
+        }
+      } else {
+        canon.stock = Math.max(0, Number(canon.stock) || 0) + Math.max(0, Number(dup.stock) || 0);
+      }
+    }
+
+    if ((Number(canon.costo) || 0) <= 0 && (Number(dup.costo) || 0) > 0) {
+      canon.costo = Math.max(0, Number(dup.costo) || 0);
+    }
+    if ((Number(canon.venta) || 0) <= 0 && (Number(dup.venta) || 0) > 0) {
+      canon.venta = Math.max(0, Number(dup.venta) || 0);
+    } else if (sameCodeMerge && dupUpdated > canonUpdated && (Number(dup.venta) || 0) > 0) {
+      canon.venta = Math.max(0, Number(dup.venta) || 0);
+    }
+
+    const dupHasPhoto = Boolean(dup.hasPhoto || dup.thumb || dup.photoUrl || invPhotoCache.has(dupCode));
+    const canonHasPhoto = Boolean(canon.hasPhoto || canon.thumb || canon.photoUrl || invPhotoCache.has(canonCode));
+    if (!canonHasPhoto && dupHasPhoto) {
+      if (dup.photoUrl) canon.photoUrl = dup.photoUrl;
+      if (dup.thumb) canon.thumb = dup.thumb;
+      if (dup.hasPhoto) canon.hasPhoto = true;
+      const dupCached = invPhotoCache.get(dupCode);
+      if (dupCached && canonCode && dupCode !== canonCode) {
+        const movedRec = { ...dupCached, codigo: canonCode, updatedAt: nowTs };
+        invPhotoCache.set(canonCode, movedRec);
+        idbPut(MEDIA_STORE_PHOTOS, movedRec);
+        enqueueMediaSync('INV::' + canonCode, false);
+      }
+    }
+
+    const extraAliases = [];
+    if (dup.producto && normProductTitle(dup.producto) !== normProductTitle(canon.producto)) {
+      extraAliases.push(dup.producto);
+    }
+    if (Array.isArray(dup.aliases)) extraAliases.push(...dup.aliases);
+    if (typeof mergeAliasesIntoProduct === 'function') {
+      mergeAliasesIntoProduct(canon, extraAliases);
+    }
+    canon.updatedAt = Math.max(canonUpdated, dupUpdated, nowTs);
+
+    if (dupCode && canonCode && dupCode !== canonCode) {
+      db.inv.forEach(c => {
+        if (!isInvCombo(c) || !Array.isArray(c.components) || c === dup || c === canon) return;
+        let touched = false;
+        const dedupCompMap = new Map();
+        c.components.forEach(comp => {
+          const cc = String(comp.codigo || '').trim().toUpperCase();
+          const mapped = cc === dupCode ? canonCode : cc;
+          if (cc === dupCode) touched = true;
+          const prev = dedupCompMap.get(mapped);
+          if (prev) prev.qty = (Number(prev.qty) || 1) + (Number(comp.qty) || 1);
+          else dedupCompMap.set(mapped, {
+            codigo: mapped,
+            producto: mapped === canonCode ? canon.producto : comp.producto,
+            qty: Math.max(1, Math.round(Number(comp.qty) || 1))
+          });
+        });
+        if (touched) {
+          c.components = Array.from(dedupCompMap.values());
+          c.updatedAt = nowTs;
+        }
+      });
+
+      [currentCart, editOpCart].forEach(cartArr => {
+        if (!Array.isArray(cartArr)) return;
+        cartArr.forEach(it => {
+          if (String(it.codigo || '').trim().toUpperCase() === dupCode) {
+            it.codigo = canonCode;
+            it.producto = canon.producto;
+          }
+        });
+      });
+
+      if (invPhotoCache.has(dupCode)) {
+        invPhotoCache.delete(dupCode);
+        idbDelete(MEDIA_STORE_PHOTOS, dupCode);
+        enqueueMediaSync('INV::' + dupCode, true);
+      }
+      selectedInvCodes.delete(dupCode);
+    }
+  };
+
+  let mergedCount = 0;
+  const deletedCodes = [];
+  const kept = [];
+  const byCode = new Map();
+  const byName = new Map();
+
+  for (const item of db.inv) {
+    if (!item || typeof item !== 'object') continue;
+    const codeKey = String(item.codigo || '').trim().toUpperCase();
+    const nameKey = normProductTitle(item.producto);
+
+    let existing = codeKey ? byCode.get(codeKey) : null;
+    let sameCode = Boolean(existing);
+    if (!existing && nameKey && !isInvCombo(item)) {
+      const candidate = byName.get(nameKey);
+      if (candidate && !isInvCombo(candidate)) {
+        existing = candidate;
+        sameCode = false;
+      }
+    }
+
+    if (existing) {
+      if (getQualityScore(item) > getQualityScore(existing)) {
+        mergePair(item, existing, sameCode);
+        const pos = kept.indexOf(existing);
+        if (pos !== -1) kept[pos] = item;
+        const oldCode = String(existing.codigo || '').trim().toUpperCase();
+        if (oldCode) byCode.delete(oldCode);
+        if (codeKey) byCode.set(codeKey, item);
+        const newNameKey = normProductTitle(item.producto);
+        if (newNameKey && !isInvCombo(item)) byName.set(newNameKey, item);
+        if (oldCode && oldCode !== codeKey) deletedCodes.push(oldCode);
+      } else {
+        mergePair(existing, item, sameCode);
+        if (codeKey && codeKey !== String(existing.codigo || '').trim().toUpperCase()) {
+          deletedCodes.push(codeKey);
+        }
+      }
+      mergedCount++;
+    } else {
+      kept.push(item);
+      if (codeKey) byCode.set(codeKey, item);
+      if (nameKey && !isInvCombo(item)) byName.set(nameKey, item);
+    }
+  }
+
+  if (mergedCount > 0) {
+    db.inv = kept;
+    syncInvAliasesToLocalStorage(db.inv);
+    syncComboDerivedFields(db.inv);
+    rebuildMemoryIndexes(db);
+    if (!silent) {
+      showToast(`🛡️ Se unificaron ${mergedCount} artículo(s) duplicado(s) automáticamente`);
+    }
+  }
+
+  return { mergedCount, deletedCodes };
+}
+
+/* --- ALMACENAMIENTO DEDICADO DE DATOS Y MEDIOS EN INDEXEDDB --- */
 function openMediaDb() {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (mediaDbPromise) return mediaDbPromise;
@@ -852,6 +1147,9 @@ function openMediaDb() {
         }
         if (!idb.objectStoreNames.contains(MEDIA_STORE_INVOICES)) {
           idb.createObjectStore(MEDIA_STORE_INVOICES, { keyPath: 'invoiceId' });
+        }
+        if (!idb.objectStoreNames.contains(APP_STATE_STORE)) {
+          idb.createObjectStore(APP_STATE_STORE, { keyPath: 'key' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -1157,35 +1455,61 @@ function formatSyncErrorUi(info) {
   };
 }
 
+function makeCleanDbCloneForStorage(sourceDb = db) {
+  ensureDbMeta(sourceDb);
+  const invClone = Array.isArray(sourceDb.inv) ? sourceDb.inv.map(item => {
+    if (!item || typeof item !== 'object') return item;
+    if (item.foto || (item.thumb && item.thumb.length > 3500)) {
+      const copy = { ...item, hasPhoto: true };
+      delete copy.foto;
+      if (copy.thumb && copy.thumb.length > 3500) delete copy.thumb;
+      return copy;
+    }
+    return item;
+  }) : [];
+  const trashClone = Array.isArray(sourceDb.trash) ? sourceDb.trash.map(tr => {
+    if (tr?.type === 'PRODUCT' && tr.data?.thumb && tr.data.thumb.length > 3500) {
+      const nextData = { ...tr.data, hasPhoto: true };
+      delete nextData.thumb;
+      delete nextData.foto;
+      return { ...tr, data: nextData };
+    }
+    return tr;
+  }) : [];
+  return {
+    ...sourceDb,
+    inv: invClone,
+    trash: trashClone
+  };
+}
+
+function flushIdbMainSave() {
+  if (idbMainSaveTimer) {
+    clearTimeout(idbMainSaveTimer);
+    idbMainSaveTimer = null;
+  }
+  const snapshot = makeCleanDbCloneForStorage(db);
+  idbMainSaveInFlight = idbPut(APP_STATE_STORE, {
+    key: APP_STATE_MAIN_KEY,
+    value: snapshot,
+    updatedAt: Date.now()
+  }).catch(() => false);
+  return idbMainSaveInFlight;
+}
+
 function saveLocalDbSnapshot() {
   syncInvAliasesToLocalStorage(db.inv);
+  rebuildMemoryIndexes(db);
+  if (idbMainSaveTimer) clearTimeout(idbMainSaveTimer);
+  idbMainSaveTimer = setTimeout(() => {
+    idbMainSaveTimer = null;
+    flushIdbMainSave();
+  }, 20);
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
-    return true;
-  } catch (e) {
-    try {
-      if (Array.isArray(db.inv)) {
-        db.inv.forEach(item => {
-          if (item && item.thumb) {
-            item.hasPhoto = true;
-            delete item.thumb;
-          }
-        });
-      }
-      if (Array.isArray(db.trash)) {
-        db.trash.forEach(tr => {
-          if (tr?.type === 'PRODUCT' && tr.data?.thumb) {
-            tr.data.hasPhoto = true;
-            delete tr.data.thumb;
-          }
-        });
-      }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
-      return true;
-    } catch (err2) {
-      return false;
-    }
-  }
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem('rapibarbe_db_v2');
+  } catch (e) {}
+  return true;
 }
 
 function loadDirtyMediaState() {
@@ -1383,96 +1707,6 @@ function stripHeavyMediaFromDb(targetDb = db) {
   }
 }
 
-function buildCloudSafePayload(sourceDb = db) {
-  ensureDbMeta(sourceDb);
-  const clone = {
-    ...sourceDb,
-    inv: Array.isArray(sourceDb.inv) ? sourceDb.inv.map(p => {
-      const copy = { ...p };
-      delete copy.foto;
-      return copy;
-    }) : [],
-    tasks: Array.isArray(sourceDb.tasks) ? sourceDb.tasks.map(t => {
-      const copy = { ...t };
-      if (Array.isArray(copy.images) && copy.images.length > 0) {
-        copy.hasImages = true;
-        copy.imageCount = copy.images.length;
-      }
-      delete copy.images;
-      return copy;
-    }) : [],
-    invoices: Array.isArray(sourceDb.invoices) ? sourceDb.invoices.map(inv => {
-      const copy = { ...inv };
-      delete copy.fileDataUrl;
-      delete copy.previewTableHtml;
-      delete copy.previewText;
-      return copy;
-    }) : [],
-    trash: Array.isArray(sourceDb.trash) ? sourceDb.trash.map(tr => ({
-      ...tr,
-      data: tr && tr.data ? { ...tr.data } : {}
-    })) : [],
-    _sync: sourceDb._sync ? { ...sourceDb._sync } : { rev: 0, deviceId: getDeviceId(), updatedAt: '' },
-    _media: sourceDb._media ? {
-      version: 1,
-      shards: Array.isArray(sourceDb._media.shards) ? sourceDb._media.shards.map(s => ({ ...s })) : [],
-      items: sourceDb._media.items ? { ...sourceDb._media.items } : {}
-    } : { version: 1, shards: [], items: {} }
-  };
-  stripHeavyMediaFromDb(clone);
-  try {
-    let serializedLen = JSON.stringify(clone).length;
-    if (serializedLen > CLOUD_MAIN_SAFE_BYTES && Array.isArray(clone.inv)) {
-      clone.inv = clone.inv.map(p => {
-        const slim = { ...p };
-        if (slim.thumb) {
-          slim.hasPhoto = true;
-          delete slim.thumb;
-        }
-        return slim;
-      });
-      if (Array.isArray(clone.trash)) {
-        clone.trash = clone.trash.map(tr => {
-          if (tr?.type === 'PRODUCT' && tr?.data?.thumb) {
-            return { ...tr, data: { ...tr.data, hasPhoto: true, thumb: undefined } };
-          }
-          return tr;
-        });
-      }
-      serializedLen = JSON.stringify(clone).length;
-    }
-
-    if (serializedLen > 96000) {
-      const nowMs = Date.now();
-      if (Array.isArray(clone.trash)) {
-        clone.trash = clone.trash.filter(tr => {
-          const delAt = Number(tr?.deletedAt) || 0;
-          const expAt = Number(tr?.expiresAt) || (delAt + TRASH_RETENTION_MS);
-          return nowMs < expAt;
-        });
-      }
-      const compactArrayObjects = (arr) => {
-        if (!Array.isArray(arr)) return;
-        arr.forEach(obj => {
-          if (!obj || typeof obj !== 'object') return;
-          Object.keys(obj).forEach(k => {
-            if (obj[k] === '' || obj[k] === null || obj[k] === undefined) {
-              delete obj[k];
-            }
-          });
-        });
-      };
-      compactArrayObjects(clone.clients);
-      compactArrayObjects(clone.movs);
-      compactArrayObjects(clone.inv);
-      compactArrayObjects(clone.orders);
-      compactArrayObjects(clone.tasks);
-      compactArrayObjects(clone.invoices);
-    }
-  } catch (e) {}
-  return clone;
-}
-
 async function migrateLegacyInvPhotosToIdb() {
   if (mediaMigrationPromise) return mediaMigrationPromise;
   mediaMigrationPromise = (async () => {
@@ -1631,7 +1865,7 @@ async function hydrateMediaFromIdb() {
   });
 
   if (invUpdated || taskUpdated) {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+    saveLocalDbSnapshot();
   }
   if (document.getElementById('inv-body')) renderInventory();
   if (document.getElementById('scheduled-tasks-list')) renderAgenda();
@@ -1856,248 +2090,6 @@ async function buildCloudMediaItemPayload(mediaKey) {
   return null;
 }
 
-async function fetchCloudShardBin(binId, forceRefresh = false) {
-  if (!binId || !config.cloudKey) return null;
-  if (!forceRefresh && cloudShardCache.has(binId)) return cloudShardCache.get(binId);
-  try {
-    const res = await fetchWithTimeout(`https://api.jsonbin.io/v3/b/${binId}/latest`, {
-      headers: { 'X-Master-Key': config.cloudKey },
-      cache: 'no-store'
-    }, CLOUD_SHARD_TIMEOUT_MS);
-    if (!res.ok) return null;
-    const json = await res.json();
-    const record = json && json.record && typeof json.record === 'object' ? json.record : { version: 1, items: {} };
-    if (!record.items || typeof record.items !== 'object') record.items = {};
-    cloudShardCache.set(binId, record);
-    return record;
-  } catch (e) {
-    return null;
-  }
-}
-
-async function createCloudShardBin(initialPayload, shardIndex = 1) {
-  const res = await fetchWithTimeout('https://api.jsonbin.io/v3/b', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Master-Key': config.cloudKey,
-      'X-Bin-Name': `Rapibarbe_Media_${shardIndex}`,
-      'X-Bin-Private': 'true'
-    },
-    body: JSON.stringify(initialPayload)
-  }, CLOUD_SHARD_TIMEOUT_MS);
-  if (!res.ok) {
-    const info = await readJsonBinErrorDetail(res);
-    const err = new Error(`HTTP ${info.status}${info.message ? ': ' + info.message : ''}`);
-    err.jsonbinInfo = info;
-    throw err;
-  }
-  const data = await res.json();
-  const binId = data && data.metadata && data.metadata.id;
-  if (!binId) throw new Error('Sin metadata.id al crear shard');
-  cloudShardCache.set(binId, initialPayload);
-  return binId;
-}
-
-async function updateCloudShardBin(binId, payload) {
-  const res = await fetchWithTimeout(`https://api.jsonbin.io/v3/b/${binId}`, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Master-Key': config.cloudKey
-    },
-    body: JSON.stringify(payload)
-  }, CLOUD_SHARD_TIMEOUT_MS);
-  if (!res.ok) {
-    const info = await readJsonBinErrorDetail(res);
-    const err = new Error(`HTTP ${info.status}${info.message ? ': ' + info.message : ''}`);
-    err.jsonbinInfo = info;
-    throw err;
-  }
-  cloudShardCache.set(binId, payload);
-  return true;
-}
-
-async function flushDirtyMediaToCloudCore() {
-  if (!config.cloudKey || !config.cloudBin || !dirtyMediaMap.size) return { uploaded: 0, deleted: 0 };
-  ensureDbMeta(db);
-
-  const pendingEntries = Array.from(dirtyMediaMap.entries());
-  const chunksToPack = [];
-  const itemMetaPending = new Map();
-  let deletedCount = 0;
-  let uploadedCount = 0;
-
-  for (const [mediaKey, op] of pendingEntries) {
-    if (op === 'DELETE') {
-      const rev = Date.now();
-      db._media.items[mediaKey] = { r: rev, d: 1 };
-      syncedMediaRevs[mediaKey] = rev;
-      dirtyMediaMap.delete(mediaKey);
-      deletedCount++;
-      continue;
-    }
-
-    const payload = await buildCloudMediaItemPayload(mediaKey);
-    if (!payload) {
-      dirtyMediaMap.delete(mediaKey);
-      continue;
-    }
-
-    const serialized = JSON.stringify(payload);
-    if (serialized.length > CLOUD_MAX_ATTACHMENT_CHARS) {
-      showToast('⚠️ Un archivo adjunto supera 360 KB y se guarda solo localmente');
-      dirtyMediaMap.delete(mediaKey);
-      continue;
-    }
-
-    const rev = Number(payload.updatedAt) || Date.now();
-    if (serialized.length <= 54000) {
-      chunksToPack.push({
-        mediaKey,
-        entryKey: mediaKey,
-        entryVal: payload,
-        approxLen: serialized.length + mediaKey.length + 20,
-        rev,
-        isChunked: false
-      });
-    } else {
-      const totalParts = Math.ceil(serialized.length / CLOUD_CHUNK_SIZE_CHARS);
-      itemMetaPending.set(mediaKey, { rev, totalParts, partBins: new Array(totalParts).fill('') });
-      for (let i = 0; i < totalParts; i++) {
-        const partStr = serialized.slice(i * CLOUD_CHUNK_SIZE_CHARS, (i + 1) * CLOUD_CHUNK_SIZE_CHARS);
-        const entryKey = `${mediaKey}#P${i}`;
-        chunksToPack.push({
-          mediaKey,
-          partIdx: i,
-          entryKey,
-          entryVal: partStr,
-          approxLen: partStr.length + entryKey.length + 20,
-          rev,
-          isChunked: true
-        });
-      }
-    }
-  }
-
-  // Group chunks into existing or new shard bins (<= CLOUD_SHARD_TARGET_BYTES each)
-  const shardBatches = [];
-  const shardFreeEstimate = new Map();
-  (db._media.shards || []).forEach(s => {
-    if (s && s.id) shardFreeEstimate.set(s.id, Number(s.s) || 0);
-  });
-
-  for (const unit of chunksToPack) {
-    let targetBatch = shardBatches.find(b => (b.currentSize + unit.approxLen) <= CLOUD_SHARD_TARGET_BYTES);
-    if (!targetBatch) {
-      const existingShard = (db._media.shards || []).find(s =>
-        s && s.id &&
-        !shardBatches.some(b => b.binId === s.id) &&
-        ((shardFreeEstimate.get(s.id) || 0) + unit.approxLen) <= CLOUD_SHARD_TARGET_BYTES
-      );
-      if (existingShard) {
-        targetBatch = {
-          binId: existingShard.id,
-          isNew: false,
-          currentSize: shardFreeEstimate.get(existingShard.id) || 0,
-          units: []
-        };
-      } else {
-        targetBatch = {
-          binId: '',
-          isNew: true,
-          currentSize: 64,
-          units: []
-        };
-      }
-      shardBatches.push(targetBatch);
-    }
-    targetBatch.units.push(unit);
-    targetBatch.currentSize += unit.approxLen;
-  }
-
-  for (const batch of shardBatches) {
-    let finalBinId = batch.binId;
-    let shardPayload = null;
-
-    if (!batch.isNew && finalBinId) {
-      shardPayload = await fetchCloudShardBin(finalBinId, true);
-      if (!shardPayload) {
-        finalBinId = '';
-      } else {
-        shardPayload = {
-          version: 1,
-          items: { ...(shardPayload.items || {}) }
-        };
-      }
-    }
-
-    if (!shardPayload) {
-      shardPayload = { version: 1, items: {} };
-    }
-
-    batch.units.forEach(u => {
-      shardPayload.items[u.entryKey] = u.entryVal;
-    });
-
-    const bodyLen = JSON.stringify(shardPayload).length;
-    if (finalBinId && bodyLen <= 94000) {
-      try {
-        await updateCloudShardBin(finalBinId, shardPayload);
-      } catch (e) {
-        // Fallback to a dedicated new shard bin if existing bin failed or was full
-        const freshPayload = { version: 1, items: {} };
-        batch.units.forEach(u => { freshPayload.items[u.entryKey] = u.entryVal; });
-        finalBinId = await createCloudShardBin(freshPayload, (db._media.shards || []).length + 1);
-        shardPayload = freshPayload;
-      }
-    } else {
-      if (finalBinId && bodyLen > 94000) {
-        const freshPayload = { version: 1, items: {} };
-        batch.units.forEach(u => { freshPayload.items[u.entryKey] = u.entryVal; });
-        shardPayload = freshPayload;
-      }
-      finalBinId = await createCloudShardBin(shardPayload, (db._media.shards || []).length + 1);
-    }
-
-    const finalSize = JSON.stringify(shardPayload).length;
-    const shardRef = (db._media.shards || []).find(s => s.id === finalBinId);
-    if (shardRef) {
-      shardRef.s = finalSize;
-    } else {
-      db._media.shards.push({ id: finalBinId, s: finalSize });
-    }
-
-    batch.units.forEach(u => {
-      if (!u.isChunked) {
-        db._media.items[u.mediaKey] = { b: finalBinId, r: u.rev };
-        syncedMediaRevs[u.mediaKey] = u.rev;
-        dirtyMediaMap.delete(u.mediaKey);
-        uploadedCount++;
-      } else {
-        const meta = itemMetaPending.get(u.mediaKey);
-        if (meta) {
-          meta.partBins[u.partIdx] = finalBinId;
-          if (meta.partBins.every(Boolean)) {
-            db._media.items[u.mediaKey] = { c: meta.partBins, r: meta.rev };
-            syncedMediaRevs[u.mediaKey] = meta.rev;
-            dirtyMediaMap.delete(u.mediaKey);
-            uploadedCount++;
-          }
-        }
-      }
-    });
-  }
-
-  saveDirtyMediaState();
-  saveSyncedMediaRevs();
-  if (uploadedCount > 0 || deletedCount > 0) {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
-  }
-  renderCloudStatusPanel();
-  return { uploaded: uploadedCount, deleted: deletedCount };
-}
-
 async function applyDownloadedMediaItem(mediaKey, payload, rev) {
   if (!payload || typeof payload !== 'object') return false;
   let updated = false;
@@ -2232,14 +2224,11 @@ function hasCloudMediaEntry(mediaKey) {
 
 async function pullMissingMediaFromCloud(targetKeys = null) {
   const fbReady = isFirebaseSignedIn();
-  const legacyReady = Boolean(config.cloudKey && config.cloudBin);
-  if (!fbReady && !legacyReady) return 0;
+  if (!fbReady || (typeof navigator !== 'undefined' && navigator.onLine === false)) return 0;
 
   ensureDbMeta(db);
   const items = db._media.items || {};
   const keys = Array.isArray(targetKeys) ? targetKeys : Object.keys(items);
-  const binsToFetch = new Set();
-  const keysToHydrate = [];
   const firebaseKeysToHydrate = [];
   let appliedChanges = 0;
 
@@ -2262,18 +2251,10 @@ async function pullMissingMediaFromCloud(targetKeys = null) {
     const hasLocal = isMediaPresentInLocalCache(mediaKey);
     if (hasLocal && localSyncedRev >= rev && rev > 0) continue;
 
-    if (fbReady) {
-      firebaseKeysToHydrate.push({ mediaKey, rev });
-    } else if (entry.b) {
-      binsToFetch.add(entry.b);
-      keysToHydrate.push({ mediaKey, entry, rev });
-    } else if (Array.isArray(entry.c) && entry.c.length) {
-      entry.c.forEach(bid => { if (bid) binsToFetch.add(bid); });
-      keysToHydrate.push({ mediaKey, entry, rev });
-    }
+    firebaseKeysToHydrate.push({ mediaKey, rev });
   }
 
-  if (fbReady && firebaseKeysToHydrate.length > 0 && window.RapibarbeFirebase) {
+  if (firebaseKeysToHydrate.length > 0 && window.RapibarbeFirebase) {
     const CONCURRENCY = 5;
     for (let i = 0; i < firebaseKeysToHydrate.length; i += CONCURRENCY) {
       const batch = firebaseKeysToHydrate.slice(i, i + CONCURRENCY);
@@ -2289,41 +2270,11 @@ async function pullMissingMediaFromCloud(targetKeys = null) {
         }
       }));
     }
-  } else if (binsToFetch.size > 0) {
-    await Promise.all(Array.from(binsToFetch).map(bid => fetchCloudShardBin(bid, true)));
-
-    for (const { mediaKey, entry, rev } of keysToHydrate) {
-      let payload = null;
-      if (entry.b) {
-        const shard = cloudShardCache.get(entry.b);
-        payload = shard && shard.items ? shard.items[mediaKey] : null;
-      } else if (Array.isArray(entry.c)) {
-        const parts = [];
-        let missingPart = false;
-        for (let i = 0; i < entry.c.length; i++) {
-          const shard = cloudShardCache.get(entry.c[i]);
-          const partVal = shard && shard.items ? shard.items[`${mediaKey}#P${i}`] : null;
-          if (typeof partVal !== 'string') {
-            missingPart = true;
-            break;
-          }
-          parts.push(partVal);
-        }
-        if (!missingPart) {
-          try { payload = JSON.parse(parts.join('')); } catch (e) { payload = null; }
-        }
-      }
-
-      if (payload) {
-        const ok = await applyDownloadedMediaItem(mediaKey, payload, rev);
-        if (ok) appliedChanges++;
-      }
-    }
   }
 
   if (appliedChanges > 0) {
     saveSyncedMediaRevs();
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
+    saveLocalDbSnapshot();
     if (document.getElementById('inv-body')) renderInventory();
     if (document.getElementById('scheduled-tasks-list')) renderAgenda();
     if (document.getElementById('dash-today-tasks')) renderDashboard();
@@ -2334,9 +2285,11 @@ async function pullMissingMediaFromCloud(targetKeys = null) {
 }
 
 async function ensureMediaItemDownloaded(mediaKey) {
-  if (!mediaKey || (!isFirebaseSignedIn() && (!config.cloudKey || !config.cloudBin))) return false;
-  if (!hasCloudMediaEntry(mediaKey) && !isFirebaseSignedIn()) return false;
-  if (isFirebaseSignedIn() && window.RapibarbeFirebase) {
+  if (!mediaKey || !isFirebaseSignedIn()) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return isMediaPresentInLocalCache(mediaKey);
+  }
+  if (window.RapibarbeFirebase) {
     const payload = await window.RapibarbeFirebase.fetchMediaDocFromFirestore(mediaKey);
     if (payload) {
       await applyDownloadedMediaItem(mediaKey, payload, payload.updatedAt);
@@ -2345,30 +2298,51 @@ async function ensureMediaItemDownloaded(mediaKey) {
     }
     return isMediaPresentInLocalCache(mediaKey);
   }
-  const count = await pullMissingMediaFromCloud([mediaKey]);
-  return count > 0 || isMediaPresentInLocalCache(mediaKey);
+  return isMediaPresentInLocalCache(mediaKey);
+}
+
+async function loadLocalDataAsync() {
+  let loadedFromIdb = false;
+  let idbRecord = null;
+  try {
+    idbRecord = await idbGet(APP_STATE_STORE, APP_STATE_MAIN_KEY);
+  } catch (e) {
+    idbRecord = null;
+  }
+
+  if (idbRecord && idbRecord.value && typeof idbRecord.value === 'object') {
+    db = idbRecord.value;
+    loadedFromIdb = true;
+  } else {
+    const legacySaved = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('rapibarbe_db_v2');
+    if (legacySaved) {
+      try {
+        db = JSON.parse(legacySaved);
+      } catch (e) {
+        db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
+      }
+    } else {
+      db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
+    }
+  }
+
+  ensureDbArrays();
+  const dedup = deduplicateInventoryItems({ silent: true });
+  stripHeavyMediaFromDb(db);
+  const purged = purgeExpiredTrashItemsCore(Date.now(), false);
+  rebuildMemoryIndexes(db);
+
+  if (!loadedFromIdb || dedup.mergedCount > 0 || purged > 0) {
+    await flushIdbMainSave();
+  }
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem('rapibarbe_db_v2');
+  } catch (e) {}
 }
 
 function loadLocalData() {
-  const saved = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('rapibarbe_db_v2');
-  if (saved) {
-    try {
-      db = JSON.parse(saved);
-      ensureDbArrays();
-      stripHeavyMediaFromDb(db);
-      const purged = purgeExpiredTrashItemsCore(Date.now(), false);
-      if (purged > 0) {
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) {}
-      }
-    } catch (e) {
-      db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
-      ensureDbArrays();
-    }
-  } else {
-    db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
-    ensureDbArrays();
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
-  }
+  ensureDbArrays();
 }
 
 function formatSyncTimestamp(isoStr) {
@@ -2638,14 +2612,25 @@ async function persistData() {
   stripHeavyMediaFromDb(db);
   stampLocalRevision();
   saveLocalDbSnapshot();
+  await flushIdbMainSave();
 
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
   if (isFirebaseSignedIn()) {
     setPendingCloudSyncFlag(true);
-    armCloudAutoSaveTimer();
+    if (isOffline) {
+      cloudConnectionState = 'pending';
+      setSyncStatus('Sin conexión · Guardado local pendiente de sincronizar', 'pending');
+      renderCloudStatusPanel();
+    } else {
+      armCloudAutoSaveTimer();
+    }
   } else {
     setPendingCloudSyncFlag(true);
     cloudConnectionState = 'disconnected';
-    setSyncStatus('Guardado local · Conectá Google para sincronizar', 'local');
+    setSyncStatus(
+      isOffline ? 'Sin conexión · Guardado local en este equipo' : 'Guardado local · Conectá Google para sincronizar',
+      'local'
+    );
     renderCloudStatusPanel();
   }
 
@@ -2897,11 +2882,13 @@ window.applyRemoteDbFromFirebase = async (remoteRecord) => {
   db = remoteRecord;
   ensureDbArrays();
   hydrateInvAliasesIntoDb(db);
+  const dedup = deduplicateInventoryItems({ silent: true });
   const purgedRemote = purgeExpiredTrashItemsCore(Date.now(), false);
   stripHeavyMediaFromDb(db);
   await hydrateMediaFromIdb();
   await pullMissingMediaFromCloud();
   await migrateLegacyInvPhotosToIdb();
+  rebuildMemoryIndexes(db);
   saveLocalDbSnapshot();
   const remoteRev = Number(db._sync?.rev) || 0;
 
@@ -2909,7 +2896,7 @@ window.applyRemoteDbFromFirebase = async (remoteRecord) => {
   clearStaleLocalDirtyFlag(remoteRev);
 
   renderAll();
-  if (purgedRemote > 0 && isFirebaseSignedIn() && window.RapibarbeFirebase) {
+  if ((purgedRemote > 0 || dedup.mergedCount > 0) && isFirebaseSignedIn() && window.RapibarbeFirebase) {
     window.RapibarbeFirebase.schedulePush(250);
   }
   // Estado verde estable
@@ -3057,17 +3044,23 @@ function computeClientBalanceWithBase(client, customDeudaBase = null) {
   let saldo = Math.max(0, Number(customDeudaBase !== null ? customDeudaBase : client.deudaBase) || 0);
   const b1 = (client.barberia || '').trim().toUpperCase();
   const b2 = (client.barbero || '').trim().toUpperCase();
+  const clientKey = `${b1}||${b2}`;
 
-  const clientMovs = (db.movs || [])
-    .map((m, idx) => ({ m, idx }))
-    .filter(({ m }) =>
-      (m.barberia || '').trim().toUpperCase() === b1 &&
-      (m.barbero || '').trim().toUpperCase() === b2
-    )
-    .sort((a, b) => {
+  let clientMovs = movsByClientKey.size > 0
+    ? (movsByClientKey.get(clientKey) || [])
+    : (db.movs || [])
+        .map((m, idx) => ({ m, idx }))
+        .filter(({ m }) =>
+          (m.barberia || '').trim().toUpperCase() === b1 &&
+          (m.barbero || '').trim().toUpperCase() === b2
+        );
+
+  if (clientMovs.length > 1) {
+    clientMovs = [...clientMovs].sort((a, b) => {
       const cmp = (a.m.fecha || '').localeCompare(b.m.fecha || '');
       return cmp !== 0 ? cmp : a.idx - b.idx;
     });
+  }
 
   clientMovs.forEach(({ m }) => {
     const normTipo = normalizeOpType(m.tipo);
@@ -3088,14 +3081,19 @@ function computeClientBalanceExcludingMov(client, excludeMovId = null) {
   let saldo = Math.max(0, Number(client.deudaBase) || 0);
   const b1 = (client.barberia || '').trim().toUpperCase();
   const b2 = (client.barbero || '').trim().toUpperCase();
+  const clientKey = `${b1}||${b2}`;
 
-  const clientMovs = (db.movs || [])
-    .map((m, idx) => ({ m, idx }))
-    .filter(({ m }) =>
-      (!excludeMovId || m.id !== excludeMovId) &&
-      (m.barberia || '').trim().toUpperCase() === b1 &&
-      (m.barbero || '').trim().toUpperCase() === b2
-    )
+  const rawList = movsByClientKey.size > 0
+    ? (movsByClientKey.get(clientKey) || [])
+    : (db.movs || [])
+        .map((m, idx) => ({ m, idx }))
+        .filter(({ m }) =>
+          (m.barberia || '').trim().toUpperCase() === b1 &&
+          (m.barbero || '').trim().toUpperCase() === b2
+        );
+
+  const clientMovs = rawList
+    .filter(({ m }) => !excludeMovId || m.id !== excludeMovId)
     .sort((a, b) => {
       const cmp = (a.m.fecha || '').localeCompare(b.m.fecha || '');
       return cmp !== 0 ? cmp : a.idx - b.idx;
@@ -3278,9 +3276,11 @@ function getOverdueCollectionsCount() {
     if (saldo <= 0) return false;
     const b1 = (c.barberia || '').trim().toUpperCase();
     const b2 = (c.barbero || '').trim().toUpperCase();
-    const clientMovs = (db.movs || []).filter(m =>
-      (m.barberia || '').trim().toUpperCase() === b1 && (m.barbero || '').trim().toUpperCase() === b2
-    );
+    const clientMovs = movsByClientKey.size > 0
+      ? (movsByClientKey.get(`${b1}||${b2}`) || []).map(x => x.m)
+      : (db.movs || []).filter(m =>
+          (m.barberia || '').trim().toUpperCase() === b1 && (m.barbero || '').trim().toUpperCase() === b2
+        );
     if (!clientMovs.length) return true;
     const latestDate = clientMovs.reduce((max, m) => (m.fecha > max ? m.fecha : max), '');
     return latestDate < sevenDaysAgo;
@@ -3532,6 +3532,7 @@ function getPresetStartDateISO(preset) {
 }
 
 function setReportRangePreset(preset) {
+  movsDisplayLimit = LIST_PAGE_SIZE;
   const startEl = document.getElementById('report-start-date');
   const endEl = document.getElementById('report-end-date');
   activeReportPreset = preset || 'ALL';
@@ -3548,6 +3549,7 @@ function setReportRangePreset(preset) {
 }
 
 function onReportDateRangeChange() {
+  movsDisplayLimit = LIST_PAGE_SIZE;
   const startVal = (document.getElementById('report-start-date')?.value || '').trim();
   const endVal = (document.getElementById('report-end-date')?.value || '').trim();
   const todayStr = todayISO();
@@ -4072,6 +4074,28 @@ function findClientByComposite(rawCli) {
   const parts = rawCli.split('|');
   const b1 = (parts[0] || '').trim().toUpperCase();
   const b2 = (parts[1] || '').trim().toUpperCase();
+  if (clientsByNormalizedName.size > 0) {
+    if (b1 && b2) {
+      const exact = clientsByNormalizedName.get(`${b1}||${b2}`);
+      if (exact) return exact;
+    }
+    if (b1) {
+      const byBarberia = clientsByNormalizedName.get(`BARBERIA::${b1}`);
+      if (byBarberia && (!b2 || (byBarberia.barbero || '').trim().toUpperCase() === b2)) {
+        return byBarberia;
+      }
+      if (!b2) {
+        const bySingle = clientsByNormalizedName.get(`BARBERO::${b1}`);
+        if (bySingle) return bySingle;
+      }
+    }
+    if (b2) {
+      const byBarbero = clientsByNormalizedName.get(`BARBERO::${b2}`);
+      if (byBarbero && (!b1 || (byBarbero.barberia || '').trim().toUpperCase() === b1)) {
+        return byBarbero;
+      }
+    }
+  }
   return db.clients.find(c =>
     (c.barberia || '').toUpperCase() === b1 && (!b2 || (c.barbero || '').toUpperCase() === b2)
   ) || db.clients.find(c =>
@@ -9086,6 +9110,7 @@ function deleteMovement(id, onConfirmed = null) {
 }
 
 function setReportZoneFilter(zone) {
+  movsDisplayLimit = LIST_PAGE_SIZE;
   const cleanZone = zone || 'TODAS';
   activeReportZone = (activeReportZone === cleanZone && cleanZone !== 'TODAS') ? 'TODAS' : cleanZone;
   const sel = document.getElementById('report-zone-filter');
@@ -9102,6 +9127,8 @@ function toggleSearchClearBtn(inputId) {
 }
 
 function clearSearchInput(inputId, renderFn) {
+  if (inputId === 'movs-history-search') movsDisplayLimit = LIST_PAGE_SIZE;
+  if (inputId === 'inv-search') invDisplayLimit = LIST_PAGE_SIZE;
   const inp = document.getElementById(inputId);
   if (inp) {
     inp.value = '';
@@ -9112,6 +9139,7 @@ function clearSearchInput(inputId, renderFn) {
 }
 
 function resetMovementsFilters() {
+  movsDisplayLimit = LIST_PAGE_SIZE;
   const searchEl = document.getElementById('movs-history-search');
   if (searchEl) searchEl.value = '';
   toggleSearchClearBtn('movs-history-search');
@@ -9392,7 +9420,9 @@ function renderMovements() {
     historyCountEl.textContent = hasDateFilter ? `${opsCountLabel} · ${rangeHumanLabel}` : opsCountLabel;
   }
 
-  tbody.innerHTML = unifiedList.length ? unifiedList.map(m => {
+  const pageItems = unifiedList.slice(0, movsDisplayLimit);
+
+  tbody.innerHTML = pageItems.length ? pageItems.map(m => {
     const normTipo = normalizeOpType(m.tipo);
     let badgeClass = 'badge-blue';
     if (normTipo === 'ABONO / PAGO') badgeClass = 'badge-green';
@@ -9404,7 +9434,9 @@ function renderMovements() {
     const badgeText = m.isOrder ? '📦 ' + m.tipo : (normTipo === 'PAGO FACTURA' ? '🧾 PAGO A FACTURA' : getOpTypeLabel(m.tipo));
     const itemThumbsHtml = (Array.isArray(m.items) && m.items.length)
       ? m.items.slice(0, 4).map(it => {
-          const prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(it.codigo || '').toUpperCase());
+          const itCode = String(it.codigo || '').trim().toUpperCase();
+          const prod = (invByCode.size > 0 ? invByCode.get(itCode) : null)
+            || (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === itCode);
           const thumbSrc = prod ? getInvThumbSrc(prod) : '';
           if (!thumbSrc) return '';
           const escCode = String(prod.codigo || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -9436,6 +9468,18 @@ function renderMovements() {
       </tr>
     `;
   }).join('') : `<tr><td colspan="5" class="text-center muted" style="padding:24px;">No hay operaciones registradas con este filtro.</td></tr>`;
+
+  const movsLoadWrap = document.getElementById('movs-load-more-wrap');
+  if (movsLoadWrap) {
+    const remaining = Math.max(0, unifiedList.length - pageItems.length);
+    if (remaining > 0) {
+      movsLoadWrap.style.display = 'flex';
+      movsLoadWrap.innerHTML = `<button type="button" class="btn-ghost btn-load-more" onclick="loadMoreMovements()">Ver más (${pageItems.length} de ${unifiedList.length} · quedan ${remaining})</button>`;
+    } else {
+      movsLoadWrap.style.display = 'none';
+      movsLoadWrap.innerHTML = '';
+    }
+  }
 }
 
 /* --- BANDEJA DE PEDIDOS SIMPLIFICADOS (CON CLASIFICACIÓN POR MARCA/PROVEEDOR, ZONA, BARBERÍA Y BARBERO) --- */
@@ -11446,6 +11490,7 @@ function removeProductModalPhoto() {
 }
 
 function setInventoryFilter(filter, btnEl) {
+  invDisplayLimit = LIST_PAGE_SIZE;
   activeInvFilter = filter || 'TODOS';
   document.querySelectorAll('#inv-status-filters .chip').forEach(c => c.classList.remove('active'));
   if (btnEl) {
@@ -11832,9 +11877,11 @@ function renderInventory() {
     selectAllEl.indeterminate = visibleSelectedCount > 0 && visibleSelectedCount < items.length;
   }
 
+  const pageItems = items.slice(0, invDisplayLimit);
+
   const tbody = document.getElementById('inv-body');
   if (tbody) {
-    tbody.innerHTML = items.length ? items.map(i => {
+    tbody.innerHTML = pageItems.length ? pageItems.map(i => {
       const isCombo = isInvCombo(i);
       const safeCode = escapeAttr(i.codigo);
       const isChecked = selectedInvCodes.has(String(i.codigo || ''));
@@ -11897,7 +11944,7 @@ function renderInventory() {
 
   const cardsEl = document.getElementById('inv-cards-list');
   if (cardsEl) {
-    cardsEl.innerHTML = items.length ? items.map(i => {
+    cardsEl.innerHTML = pageItems.length ? pageItems.map(i => {
       const isCombo = isInvCombo(i);
       const safeCode = escapeAttr(i.codigo);
       const isChecked = selectedInvCodes.has(String(i.codigo || ''));
@@ -11965,6 +12012,18 @@ function renderInventory() {
         </div>
       `;
     }).join('') : `<div class="inv-empty-card muted">No hay productos que coincidan con este filtro.</div>`;
+  }
+
+  const invLoadWrap = document.getElementById('inv-load-more-wrap');
+  if (invLoadWrap) {
+    const remaining = Math.max(0, items.length - pageItems.length);
+    if (remaining > 0) {
+      invLoadWrap.style.display = 'flex';
+      invLoadWrap.innerHTML = `<button type="button" class="btn-ghost btn-load-more" onclick="loadMoreInventory()">Ver más (${pageItems.length} de ${items.length} · quedan ${remaining})</button>`;
+    } else {
+      invLoadWrap.style.display = 'none';
+      invLoadWrap.innerHTML = '';
+    }
   }
 
   renderInventorySummary(items);
@@ -13343,7 +13402,7 @@ function applySingleInvActionToDb(act) {
     const stock = Math.max(0, Math.round(Number(act.stock ?? act.cantidad) || 0));
     const costo = Math.max(0, Math.round(Number(act.costo) || 0));
     const venta = Math.max(0, Math.round(Number(act.precio) || 0));
-    const newItem = { codigo: code, producto: nombre, stock, costo, venta };
+    const newItem = { id: generateFixedProductId(), codigo: code, producto: nombre, stock, costo, venta, updatedAt: Date.now() };
     const rec = persistInvActionPhotoToIdb(code, act);
     if (rec) {
       newItem.hasPhoto = true;
@@ -14144,6 +14203,7 @@ async function applyInvBulkImport(e) {
         ? rawCandidateCode
         : getNextProductCode(nextInv);
       const entry = {
+        id: (oldMatch && oldMatch.id) ? oldMatch.id : generateFixedProductId(),
         codigo: code,
         producto: it.producto || (oldMatch ? oldMatch.producto : code),
         aliases: normalizeAliasList([...(oldMatch?.aliases || []), ...(it.aliases || [])], it.producto || (oldMatch ? oldMatch.producto : code)),
@@ -14253,6 +14313,7 @@ async function applyInvBulkImport(e) {
         ? cleanItemCode
         : getNextProductCode(db.inv);
       const entry = {
+        id: generateFixedProductId(),
         codigo: code,
         producto: it.producto,
         aliases: normalizeAliasList(it.aliases || [], it.producto),
@@ -14821,6 +14882,11 @@ function openProductModal(codigo = null, forcedMode = null) {
   }
 
   document.getElementById('product-modal').style.display = 'flex';
+  if (!codigo) {
+    setTimeout(() => {
+      document.getElementById('prod-nombre')?.focus();
+    }, 40);
+  }
 }
 
 function openComboModal(codigo = null) {
@@ -14958,6 +15024,9 @@ async function saveProduct(e) {
     if (originalCode) {
       const prod = db.inv.find(x => x.codigo === originalCode);
       if (prod) {
+        if (!prod.id) {
+          prod.id = sanitizeProductCodeForFirestore(originalCode) || generateFixedProductId();
+        }
         const nextCode = customCode || originalCode;
         prod.codigo = nextCode;
         prod.producto = nombre;
@@ -14976,6 +15045,7 @@ async function saveProduct(e) {
     } else {
       const newCode = (customCode && !db.inv.some(p => p.codigo === customCode)) ? customCode : getNextProductCode(db.inv);
       const newCombo = {
+        id: generateFixedProductId(),
         codigo: newCode,
         producto: nombre,
         aliases: cleanAliases,
@@ -14994,12 +15064,15 @@ async function saveProduct(e) {
       showToast('✅ Combo creado en inventario');
     }
   } else {
-    const stock = Math.max(0, Math.round(Number(document.getElementById('prod-stock').value) || 0));
-    const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value) || 0);
+    const stock = Math.max(0, Math.round(Number(document.getElementById('prod-stock')?.value || 0) || 0));
+    const costo = Math.max(0, Number(document.getElementById('prod-costo')?.value || 0) || 0);
 
     if (originalCode) {
       const prod = db.inv.find(x => x.codigo === originalCode);
       if (prod) {
+        if (!prod.id) {
+          prod.id = sanitizeProductCodeForFirestore(originalCode) || generateFixedProductId();
+        }
         const nextCode = customCode || originalCode;
         prod.codigo = nextCode;
         prod.producto = nombre;
@@ -15020,6 +15093,7 @@ async function saveProduct(e) {
     } else {
       const newCode = (customCode && !db.inv.some(p => p.codigo === customCode)) ? customCode : getNextProductCode(db.inv);
       const newProd = {
+        id: generateFixedProductId(),
         codigo: newCode,
         producto: nombre,
         aliases: cleanAliases,
@@ -15916,11 +15990,13 @@ function applyInvoiceAiStockImpact() {
         ? it.predictedNewCode
         : getNextProductCode(db.inv);
       db.inv.unshift({
+        id: generateFixedProductId(),
         codigo: newCode,
         producto: nombre,
         stock: qty,
         costo,
-        venta: ventaVal
+        venta: ventaVal,
+        updatedAt: Date.now()
       });
       created++;
     }
@@ -17445,6 +17521,7 @@ async function applyExcelImportPlan() {
           ? sanitizeProductCodeForFirestore(targetCode)
           : getNextProductCode(db.inv);
         const newProd = {
+          id: generateFixedProductId(),
           codigo: cleanNewCode,
           producto: item.producto || cleanNewCode,
           aliases: normalizeAliasList(item.aliases || [], item.producto || cleanNewCode),
@@ -17467,6 +17544,7 @@ async function applyExcelImportPlan() {
         db.inv.unshift(newProd);
       }
     }
+    deduplicateInventoryItems({ silent: true });
     syncInvAliasesToLocalStorage(db.inv);
     syncComboDerivedFields(db.inv);
   }
@@ -17699,8 +17777,9 @@ function importBackup(e) {
       if (parsed && Array.isArray(parsed.clients) && Array.isArray(parsed.inv)) {
         db = parsed;
         hydrateInvAliasesIntoDb(db, true);
-        syncInvAliasesToLocalStorage(db.inv);
         ensureDbArrays();
+        deduplicateInventoryItems({ silent: false });
+        syncInvAliasesToLocalStorage(db.inv);
         persistData();
         showToast('✅ Respaldo (.json) restaurado correctamente');
       } else {
@@ -17990,6 +18069,10 @@ async function restoreTrashItem(trashId) {
     const origCode = String(item.codigo || '').trim().toUpperCase();
     const codeExists = (db.inv || []).some(p => String(p.codigo || '').trim().toUpperCase() === origCode);
     const finalCode = (!origCode || codeExists) ? getNextProductCode(db.inv) : origCode;
+    const idExists = item.id && (db.inv || []).some(p => String(p.id || '') === String(item.id));
+    if (!item.id || idExists) {
+      item.id = generateFixedProductId();
+    }
     item.codigo = finalCode;
     const cached = invPhotoCache.get(origCode);
     if (finalCode !== origCode && cached) {
@@ -18307,5 +18390,277 @@ async function confirmTrashModalAction() {
   }
 }
 
+/* =====================================================
+   DEBOUNCE DE BÚSQUEDA, PAGINACIÓN (50 ITEMS), ALTA RÁPIDA,
+   RESUMEN PARA JEFE Y MODO OFFLINE / PWA
+   ===================================================== */
+function onDebouncedSearchInput(target) {
+  const renderMap = {
+    dash: () => typeof renderDashboard === 'function' && renderDashboard(),
+    agenda: () => typeof renderAgenda === 'function' && renderAgenda(),
+    movs: () => {
+      movsDisplayLimit = LIST_PAGE_SIZE;
+      if (typeof renderMovements === 'function') renderMovements();
+    },
+    orders: () => typeof renderOrders === 'function' && renderOrders(),
+    clients: () => typeof renderClients === 'function' && renderClients(),
+    inv: () => {
+      invDisplayLimit = LIST_PAGE_SIZE;
+      if (typeof renderInventory === 'function') renderInventory();
+    },
+    invoices: () => typeof renderInvoices === 'function' && renderInvoices()
+  };
 
+  if (target === 'movs') toggleSearchClearBtn('movs-history-search');
+  if (target === 'inv') toggleSearchClearBtn('inv-search');
+  if (target === 'clients') toggleSearchClearBtn('cli-search');
+  if (target === 'orders') toggleSearchClearBtn('order-search');
+  if (target === 'invoices') toggleSearchClearBtn('invoice-search');
 
+  if (searchDebounceTimers[target]) {
+    clearTimeout(searchDebounceTimers[target]);
+  }
+  searchDebounceTimers[target] = setTimeout(() => {
+    delete searchDebounceTimers[target];
+    const fn = renderMap[target];
+    if (fn) fn();
+  }, SEARCH_DEBOUNCE_MS);
+}
+
+function loadMoreMovements() {
+  movsDisplayLimit += LIST_PAGE_SIZE;
+  renderMovements();
+}
+
+function loadMoreInventory() {
+  invDisplayLimit += LIST_PAGE_SIZE;
+  renderInventory();
+}
+
+function attachQuickProductEnterHandlers() {
+  const quickIds = ['prod-codigo', 'prod-nombre', 'prod-stock', 'prod-costo', 'prod-venta'];
+  quickIds.forEach(id => {
+    const el = document.getElementById(id);
+    if (!el || el.dataset.quickEnterBound === '1') return;
+    el.dataset.quickEnterBound = '1';
+    el.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const form = document.getElementById('product-form');
+      if (form && typeof form.requestSubmit === 'function') {
+        form.requestSubmit();
+      } else {
+        saveProduct({ preventDefault: () => {} });
+      }
+    });
+  });
+}
+
+function buildBossDebtSummaryData() {
+  const debtors = (db.clients || [])
+    .map(c => ({
+      client: c,
+      barberia: String(c.barberia || 'Sin barbería').trim(),
+      barbero: String(c.barbero || '').trim(),
+      zona: normalizeZoneName(c.zona || '') || 'SIN ZONA',
+      saldo: Math.max(0, getClientBalance(c))
+    }))
+    .filter(item => item.saldo > 0)
+    .sort((a, b) => b.saldo - a.saldo);
+
+  const totalDebt = debtors.reduce((sum, d) => sum + d.saldo, 0);
+
+  const zonesMap = new Map();
+  debtors.forEach(d => {
+    const prev = zonesMap.get(d.zona) || { zona: d.zona, total: 0, count: 0 };
+    prev.total += d.saldo;
+    prev.count += 1;
+    zonesMap.set(d.zona, prev);
+  });
+
+  const zones = Array.from(zonesMap.values()).sort((a, b) => b.total - a.total);
+  const dateLabel = formatDateDMY(todayISO());
+  const topLines = debtors.slice(0, 15).map((d, i) =>
+    `${i + 1}. ${d.barberia}${d.barbero ? ` (${d.barbero})` : ''} [${d.zona}] -> ${fmtMoney(d.saldo)}`
+  );
+  const extraCount = Math.max(0, debtors.length - 15);
+  const zoneLines = zones.map(z =>
+    `• ${z.zona} (${z.count}): ${fmtMoney(z.total)}`
+  );
+
+  const whatsappText = [
+    `📊 *RESUMEN DE COBRANZAS RAPIBARBE* (${dateLabel})`,
+    `💰 *Total por cobrar:* ${fmtMoney(totalDebt)}`,
+    `👥 *Deudores activos:* ${debtors.length}`,
+    '',
+    '📍 *DEUDA POR ZONA (Mayor a Menor):*',
+    ...(zoneLines.length ? zoneLines : ['• Sin deudas pendientes']),
+    '',
+    '🏆 *RANKING DE DEUDORES (Mayor a Menor):*',
+    ...(topLines.length ? topLines : ['• Todo cobrado al día']),
+    ...(extraCount > 0 ? [`... y ${extraCount} deudor(es) más.`] : [])
+  ].join('\n');
+
+  return { debtors, zones, totalDebt, dateLabel, whatsappText };
+}
+
+function openBossSummaryModal() {
+  ensureDbArrays();
+  const data = buildBossDebtSummaryData();
+  const subtitleEl = document.getElementById('boss-summary-subtitle');
+  const kpisEl = document.getElementById('boss-summary-kpis');
+  const zonesEl = document.getElementById('boss-summary-zones');
+  const rankingEl = document.getElementById('boss-summary-ranking');
+  const modal = document.getElementById('boss-summary-modal');
+
+  if (subtitleEl) {
+    subtitleEl.textContent = `Corte al ${data.dateLabel} · ${data.debtors.length} ${data.debtors.length === 1 ? 'deudor activo' : 'deudores activos'}`;
+  }
+  if (kpisEl) {
+    const topZone = data.zones[0];
+    kpisEl.innerHTML = `
+      <div class="boss-summary-kpi">
+        <span>Total por Cobrar</span>
+        <strong class="text-amber">${fmtMoney(data.totalDebt)}</strong>
+      </div>
+      <div class="boss-summary-kpi">
+        <span>Deudores Activos</span>
+        <strong>${data.debtors.length}</strong>
+      </div>
+      <div class="boss-summary-kpi">
+        <span>Zona Principal</span>
+        <strong>${topZone ? `${escapeAttr(topZone.zona)} (${fmtMoney(topZone.total)})` : 'Sin deuda'}</strong>
+      </div>
+    `;
+  }
+  if (zonesEl) {
+    zonesEl.innerHTML = data.zones.length
+      ? data.zones.map(z => {
+          const pct = data.totalDebt > 0 ? Math.max(4, Math.round((z.total / data.totalDebt) * 100)) : 0;
+          return `
+            <div class="boss-summary-row boss-summary-zone-row">
+              <div class="boss-summary-row-top">
+                <span><strong>${escapeAttr(z.zona)}</strong> <span class="muted">(${z.count})</span></span>
+                <strong class="text-amber">${fmtMoney(z.total)}</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join('')
+      : '<div class="muted" style="padding:12px;">No hay deuda pendiente en ninguna zona.</div>';
+  }
+  if (rankingEl) {
+    rankingEl.innerHTML = data.debtors.length
+      ? data.debtors.map((d, idx) => `
+          <div class="boss-summary-row">
+            <div class="boss-summary-row-top">
+              <div style="min-width:0;">
+                <span class="boss-rank-num">#${idx + 1}</span>
+                <strong>${escapeAttr(d.barberia)}</strong>${d.barbero ? ` <span class="muted">· ${escapeAttr(d.barbero)}</span>` : ''}
+                <div class="muted" style="font-size:11.5px;">📍 ${escapeAttr(d.zona)}</div>
+              </div>
+              <strong class="text-amber" style="white-space:nowrap;">${fmtMoney(d.saldo)}</strong>
+            </div>
+          </div>
+        `).join('')
+      : '<div class="muted" style="padding:12px;">¡Excelente! Ningún cliente debe dinero hoy.</div>';
+  }
+
+  if (modal) modal.style.display = 'flex';
+}
+
+function copyBossSummaryWhatsApp() {
+  const { whatsappText } = buildBossDebtSummaryData();
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(whatsappText)
+      .then(() => showToast('📋 Reporte para Jefe copiado para WhatsApp'))
+      .catch(() => fallbackCopyText(whatsappText, 'Reporte para Jefe'));
+  } else {
+    fallbackCopyText(whatsappText, 'Reporte para Jefe');
+  }
+}
+
+function isIosDeviceForPwa() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+function isAppRunningStandalone() {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    window.navigator.standalone === true ||
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+  );
+}
+
+function updatePwaInstallButtonVisibility() {
+  const btn = document.getElementById('pwa-install-btn');
+  if (!btn) return;
+  if (isAppRunningStandalone()) {
+    btn.style.display = 'none';
+    return;
+  }
+  const canInstallAndroidDesktop = Boolean(deferredPwaInstallPrompt);
+  const canShowIosGuide = isIosDeviceForPwa();
+  btn.style.display = (canInstallAndroidDesktop || canShowIosGuide) ? 'inline-flex' : 'none';
+}
+
+function setupPwaInstallPrompt() {
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPwaInstallPrompt = e;
+    updatePwaInstallButtonVisibility();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredPwaInstallPrompt = null;
+    updatePwaInstallButtonVisibility();
+    showToast('✅ Rapibarbe instalada en tu dispositivo');
+  });
+  updatePwaInstallButtonVisibility();
+}
+
+async function triggerPwaInstall() {
+  if (isAppRunningStandalone()) {
+    showToast('La app ya está instalada en tu pantalla de inicio');
+    return;
+  }
+  if (deferredPwaInstallPrompt) {
+    deferredPwaInstallPrompt.prompt();
+    try {
+      const choice = await deferredPwaInstallPrompt.userChoice;
+      if (choice && choice.outcome === 'accepted') {
+        deferredPwaInstallPrompt = null;
+      }
+    } catch (e) {}
+    updatePwaInstallButtonVisibility();
+    return;
+  }
+  if (isIosDeviceForPwa()) {
+    const iosModal = document.getElementById('pwa-ios-install-modal');
+    if (iosModal) iosModal.style.display = 'flex';
+  }
+}
+
+function registerPwaServiceWorker() {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('./sw.js', { scope: './' }).catch((err) => {
+    console.warn('No se pudo registrar el Service Worker PWA:', err);
+  });
+}
+
+function updateOfflineBanner() {
+  const banner = document.getElementById('offline-banner');
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (banner) {
+    banner.style.display = isOffline ? 'flex' : 'none';
+  }
+  if (isOffline) {
+    setSyncStatus(
+      hasPendingMainOrMediaSync()
+        ? 'Sin conexión · Guardado local pendiente de subir'
+        : 'Sin conexión · Trabajando con datos locales',
+      hasPendingMainOrMediaSync() ? 'pending' : 'local'
+    );
+  }
+}

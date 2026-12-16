@@ -149,13 +149,16 @@ service cloud.firestore {
           'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'codigo', 'producto', 'stock', 'costo', 'venta',
+          'id', 'codigo', 'producto', 'aliases', 'stock', 'costo', 'venta',
           'hasPhoto', 'thumb', 'photoUrl', 'isCombo', 'components',
           'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
-        && isValidId(data.id) && data.id == invId
+        && isValidId(data.id)
+        && (data.id.matches('^PROD_[a-zA-Z0-9_\\-]+$') || data.id.matches('^ART-[a-zA-Z0-9_\\-]+$') || data.id.matches('^[a-zA-Z0-9_\\-]+$'))
+        && data.id == invId
         && data.codigo is string && data.codigo.size() >= 1 && data.codigo.size() <= 128
         && data.producto is string && data.producto.size() >= 1 && data.producto.size() <= 220
+        && (!('aliases' in data) || (data.aliases is list && data.aliases.size() <= 40 && (data.aliases.size() == 0 || data.aliases[0] is string)))
         && (data.stock is int || data.stock is float) && data.stock >= -100000 && data.stock <= 10000000
         && (data.costo is int || data.costo is float) && data.costo >= 0
         && (data.venta is int || data.venta is float) && data.venta >= 0
@@ -444,7 +447,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['hasPhoto', 'thumb', 'photoUrl', 'updatedAt', 'fsUpdatedAt'])
             ||
             // Action: Full product or combo edit
-            incoming().diff(existing()).affectedKeys().hasOnly(['codigo', 'producto', 'stock', 'costo', 'venta', 'hasPhoto', 'thumb', 'photoUrl', 'isCombo', 'components', 'updatedAt', 'fsUpdatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['codigo', 'producto', 'aliases', 'stock', 'costo', 'venta', 'hasPhoto', 'thumb', 'photoUrl', 'isCombo', 'components', 'updatedAt', 'fsUpdatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(invId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
       }

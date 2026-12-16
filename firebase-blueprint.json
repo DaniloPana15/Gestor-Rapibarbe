@@ -270,7 +270,8 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Immutable internal inventory item ID (PROD_<timestamp>_<random> or legacy ART-... ID)."
         },
         "codigo": {
           "type": "string",
@@ -281,6 +282,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 220
+        },
+        "aliases": {
+          "type": "array",
+          "description": "Optional alternative names/search aliases (max 40)."
         },
         "stock": {
           "type": "number"

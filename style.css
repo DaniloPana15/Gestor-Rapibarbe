@@ -7543,3 +7543,230 @@ input:focus, select:focus, textarea:focus {
   color: #eff6ff;
 }
 
+/* =====================================================
+   OFFLINE-FIRST BANNER, PWA INSTALL, PAGINATION & JEFE
+   ===================================================== */
+.pwa-install-topbar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #e0f2fe;
+  background: rgba(37, 99, 235, 0.28);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.18s ease, transform 0.15s ease;
+}
+
+.pwa-install-topbar-btn:hover {
+  background: rgba(37, 99, 235, 0.44);
+  transform: translateY(-1px);
+}
+
+.offline-status-banner {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fef3c7;
+  font-size: 12.5px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.load-more-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 14px 8px 6px;
+}
+
+.btn-load-more {
+  min-height: 40px;
+  padding: 9px 18px;
+  border-radius: 11px;
+  font-weight: 700;
+  font-size: 13px;
+  background: rgba(37, 99, 235, 0.22);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  color: #dbeafe;
+  cursor: pointer;
+  transition: background 0.18s ease, transform 0.15s ease;
+}
+
+.btn-load-more:hover {
+  background: rgba(37, 99, 235, 0.36);
+  transform: translateY(-1px);
+}
+
+.load-more-meta {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.boss-summary-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 700;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.4);
+  color: #a7f3d0;
+  cursor: pointer;
+  transition: background 0.18s ease, transform 0.15s ease;
+}
+
+.boss-summary-trigger-btn:hover {
+  background: rgba(16, 185, 129, 0.28);
+  transform: translateY(-1px);
+}
+
+.boss-summary-modal-card {
+  max-width: 820px;
+}
+
+.boss-summary-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.boss-kpi-box {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.boss-kpi-label {
+  font-size: 11.5px;
+  color: #94a3b8;
+  display: block;
+}
+
+.boss-kpi-value {
+  font-size: 18px;
+  font-weight: 800;
+  color: #f8fafc;
+  margin-top: 2px;
+  display: block;
+}
+
+.boss-summary-actions-bar {
+  margin-bottom: 14px;
+}
+
+.boss-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.boss-summary-section {
+  background: rgba(15, 23, 42, 0.56);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 14px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.boss-summary-section h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+  color: #e2e8f0;
+}
+
+.boss-summary-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 340px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.boss-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.boss-summary-rank {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+  flex-shrink: 0;
+}
+
+.boss-summary-row-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.boss-summary-row-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.boss-summary-row-sub {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.boss-summary-row-amount {
+  font-size: 13px;
+  font-weight: 800;
+  color: #fbbf24;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .boss-summary-kpis {
+    grid-template-columns: 1fr;
+  }
+  .boss-summary-grid {
+    grid-template-columns: 1fr;
+  }
+  .pwa-install-topbar-btn {
+    padding: 6px 9px;
+    font-size: 11.5px;
+  }
+}
+
+

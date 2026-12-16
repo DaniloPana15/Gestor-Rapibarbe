@@ -4,9 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Rapibarbe — Sistema de Gestión, Pedidos & Cobranzas</title>
+  <meta name="description" content="Sistema de gestión offline-first para barberías: ventas, cobranzas, pedidos, clientes, stock y sincronización en tiempo real." />
+  <meta property="og:title" content="Rapibarbe PRO — Pedidos, Stock y Cobranzas" />
+  <meta property="og:description" content="Sistema de gestión offline-first para barberías: ventas, cobranzas, pedidos, clientes, stock y sincronización en tiempo real." />
+  <meta name="theme-color" content="#0b1121" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Rapibarbe" />
+  <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/png" sizes="32x32" href="favicon.png" />
   <link rel="icon" type="image/png" sizes="16x16" href="favicon.png" />
-  <link rel="apple-touch-icon" href="logo-rapibarbe.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -76,6 +84,9 @@
       </nav>
 
       <div class="topbar-actions">
+        <button type="button" id="pwa-install-btn" class="btn-sm pwa-install-topbar-btn" onclick="triggerPwaInstall()" style="display:none;" title="Instalar Rapibarbe como aplicación en tu celular o PC">
+          📲 Instalar App
+        </button>
         <button type="button" class="circle-icon-btn trash-topbar-btn" onclick="openTrashModal()" title="Papelera (se elimina en 24h)" aria-label="Abrir papelera">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
           <span id="trash-topbar-count" class="trash-topbar-count" style="display:none;">0</span>
@@ -88,6 +99,11 @@
         </button>
       </div>
     </header>
+
+    <!-- AVISO DE MODO SIN CONEXIÓN (OFFLINE-FIRST) -->
+    <div id="offline-banner" class="offline-status-banner" style="display:none;" role="status" aria-live="polite">
+      <span>📡 <strong>Sin conexión a internet</strong> — Seguís trabajando normal: todo se guarda en este dispositivo y se sube solo al volver la señal.</span>
+    </div>
 
     <!-- HERO BALANCE + BOTONES DE ACCIÓN RÁPIDA -->
     <section class="hero-balance-section">
@@ -156,8 +172,9 @@
       <div class="dashboard-split">
         <div class="glass-card panel-box">
           <div class="panel-head">
-            <div>
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
               <h2>Cobranzas por Ruta</h2>
+              <button type="button" class="btn-sm boss-summary-trigger-btn" onclick="openBossSummaryModal()" title="Ver ranking de deudores, deuda por zona y copiar reporte para WhatsApp">📊 Resumen Rápido para Jefe</button>
             </div>
             <div class="route-filters" id="route-filters">
               <button class="chip active" onclick="setRouteFilter('TODOS', this)">Todos</button>
@@ -169,7 +186,7 @@
           </div>
 
           <div class="search-bar-inline search-clear-row">
-            <input type="text" id="dash-search" placeholder="🔍 Buscar barbería, barbero o zona..." oninput="renderDashboard()" />
+            <input type="text" id="dash-search" placeholder="🔍 Buscar barbería, barbero o zona..." oninput="onDebouncedSearchInput('dash')" />
             <button type="button" class="btn-clear-filter" onclick="resetDashboardFilters()">✕ Limpiar</button>
           </div>
 
@@ -319,7 +336,7 @@
           </div>
 
           <div class="search-bar-inline search-clear-row task-toolbar-row">
-            <input type="text" id="task-search" placeholder="🔍 Buscar tarea, categoría, etiqueta o descripción..." oninput="renderAgenda()" />
+            <input type="text" id="task-search" placeholder="🔍 Buscar tarea, categoría, etiqueta o descripción..." oninput="onDebouncedSearchInput('agenda')" />
             <select id="task-sort" onchange="renderAgenda()" aria-label="Ordenar tareas">
               <option value="RECIENTES">🕒 Más recientes primero</option>
               <option value="MODIFICADAS">✏️ Últimas modificadas</option>
@@ -537,7 +554,7 @@
 
             <div class="master-search-reset-row">
               <div class="movs-search-wrap search-input-box">
-                <input type="text" id="movs-history-search" placeholder="🔍 Buscar cliente, zona o detalle..." oninput="renderMovements()" />
+                <input type="text" id="movs-history-search" placeholder="🔍 Buscar cliente, zona o detalle..." oninput="onDebouncedSearchInput('movs')" />
                 <button type="button" class="search-clear-x" id="clear-x-movs-history-search" onclick="clearSearchInput('movs-history-search', renderMovements)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
               </div>
               <button type="button" class="btn-clear-filter" onclick="resetMovementsFilters()">✕ Limpiar todo</button>
@@ -621,6 +638,7 @@
                 <tbody id="all-movs-body"></tbody>
               </table>
             </div>
+            <div id="movs-load-more-wrap" class="load-more-wrap" style="display:none;"></div>
           </div>
         </div>
       </div>
@@ -660,7 +678,7 @@
 
           <div class="orders-filter-bar">
             <div class="orders-search-wrap search-input-box">
-              <input type="text" id="order-search" placeholder="🔍 Buscar pedido, marca, zona, barbería o producto..." oninput="renderOrders()" />
+              <input type="text" id="order-search" placeholder="🔍 Buscar pedido, marca, zona, barbería o producto..." oninput="onDebouncedSearchInput('orders')" />
               <button type="button" class="search-clear-x" id="clear-x-order-search" onclick="clearSearchInput('order-search', renderOrders)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
             </div>
             <select id="order-filter-marca" onchange="renderOrders()" aria-label="Filtrar pedidos por marca o proveedor">
@@ -768,7 +786,8 @@
       <div class="glass-card panel-box">
         <div class="panel-head">
           <h2>Clientes</h2>
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <button type="button" class="btn-ghost boss-summary-trigger-btn" onclick="openBossSummaryModal()" title="Ver ranking de deudores, deuda por zona y copiar reporte para WhatsApp">📊 Resumen Rápido para Jefe</button>
             <button type="button" class="btn-primary" onclick="openClientModal()">+ Nuevo Cliente</button>
           </div>
         </div>
@@ -786,7 +805,7 @@
 
         <div class="clients-filter-bar">
           <div class="clients-search-wrap search-input-box">
-            <input type="text" id="cli-search" placeholder="🔍 Filtrar por nombre, zona o ruta..." oninput="renderClients()" />
+            <input type="text" id="cli-search" placeholder="🔍 Filtrar por nombre, zona o ruta..." oninput="onDebouncedSearchInput('clients')" />
             <button type="button" class="search-clear-x" id="clear-x-cli-search" onclick="clearSearchInput('cli-search', renderClients)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
           </div>
           <select id="cli-filter-estado" onchange="renderClients()" aria-label="Filtrar por estado de cuenta">
@@ -959,7 +978,7 @@
 
         <div class="inv-sticky-toolbar">
           <div class="inv-search-wrap search-input-box">
-            <input type="text" id="inv-search" placeholder="🔍 Buscar producto, código o categoría..." oninput="renderInventory()" />
+            <input type="text" id="inv-search" placeholder="🔍 Buscar producto, código o categoría..." oninput="onDebouncedSearchInput('inv')" />
             <button type="button" class="search-clear-x" id="clear-x-inv-search" onclick="clearSearchInput('inv-search', renderInventory)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
           </div>
 
@@ -993,6 +1012,7 @@
 
         <!-- VISTA CELULAR (< 768px): TARJETAS TÁCTILES -->
         <div id="inv-cards-list" class="inv-mobile-cards"></div>
+        <div id="inv-load-more-wrap" class="load-more-wrap" style="display:none;"></div>
       </div>
     </main>
 
@@ -1255,7 +1275,7 @@
             </div>
           </div>
           <div class="invoices-search-wrap search-input-box">
-            <input type="text" id="invoice-search" placeholder="🔍 Buscar N°, proveedor, detalle o marca..." oninput="renderInvoices()" />
+            <input type="text" id="invoice-search" placeholder="🔍 Buscar N°, proveedor, detalle o marca..." oninput="onDebouncedSearchInput('invoices')" />
             <button type="button" class="search-clear-x" id="clear-x-invoice-search" onclick="clearSearchInput('invoice-search', renderInvoices)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
           </div>
         </div>
@@ -2090,6 +2110,56 @@
       <div class="trash-confirm-actions">
         <button type="button" class="btn-ghost" onclick="cancelTrashConfirmModal()">Cancelar</button>
         <button type="button" id="trash-confirm-ok-btn" class="btn-danger-outline" onclick="confirmTrashModalAction()">🗑️ Sí, mover a Papelera</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 12: RESUMEN RÁPIDO PARA JEFE (DEUDORES + DEUDA POR ZONA + WHATSAPP) -->
+  <div id="boss-summary-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('boss-summary-modal')">
+    <div class="modal-card glass-card modal-wide boss-summary-modal-card">
+      <div class="panel-head">
+        <div>
+          <h3>📊 Resumen Rápido para Jefe</h3>
+          <div id="boss-summary-subtitle" class="muted" style="font-size:12px;">Estado actualizado de cobranzas por cobrar</div>
+        </div>
+        <button type="button" class="btn-icon" onclick="closeModal('boss-summary-modal')" aria-label="Cerrar resumen">✕</button>
+      </div>
+
+      <div id="boss-summary-kpis" class="boss-summary-kpis"></div>
+
+      <div class="boss-summary-actions-bar">
+        <button type="button" class="btn-primary btn-full" onclick="copyBossSummaryWhatsApp()">📋 Copiar Reporte para WhatsApp</button>
+      </div>
+
+      <div class="boss-summary-grid">
+        <section class="boss-summary-section">
+          <h4>📍 Total de Deuda por Zona (Mayor a Menor)</h4>
+          <div id="boss-summary-zones" class="boss-summary-list"></div>
+        </section>
+
+        <section class="boss-summary-section">
+          <h4>🏆 Ranking de Deudores (Mayor a Menor)</h4>
+          <div id="boss-summary-ranking" class="boss-summary-list"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 13: GUÍA DE INSTALACIÓN PWA PARA IPHONE / IPAD (SAFARI) -->
+  <div id="pwa-ios-install-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('pwa-ios-install-modal')">
+    <div class="modal-card glass-card" style="max-width:440px;">
+      <div class="panel-head">
+        <h3>📲 Instalar Rapibarbe en iPhone / iPad</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('pwa-ios-install-modal')" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="styled-form" style="font-size:13.5px; line-height:1.55;">
+        <p style="margin:0;">Para usar Rapibarbe sin barras del navegador y también sin internet:</p>
+        <div class="field-hint-box" style="display:block;">
+          1. Tocá el botón <strong>Compartir</strong> (el cuadrado con la flecha hacia arriba) en la barra de Safari.<br />
+          2. Deslizá y elegí <strong>"Agregar a la pantalla de inicio"</strong>.<br />
+          3. Tocá <strong>Agregar</strong> arriba a la derecha.
+        </div>
+        <button type="button" class="btn-primary btn-full" onclick="closeModal('pwa-ios-install-modal')">Entendido</button>
       </div>
     </div>
   </div>
