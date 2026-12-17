@@ -133,11 +133,9 @@ let isSyncingNow = false;
 let syncLockStartedAt = 0;
 let syncPhase = '';
 let syncIsFastExit = false;
-let queuedCloudPush = false;
-let queuedCloudPushManual = false;
-let cloudAutoSaveTimer = null;
-let cloudRetryTimer = null;
-let cloudRetryDelayMs = 4000;
+let isRealOnlineState = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+let inFlightConnectivityResume = null;
+let lastConnectivityResumeAt = 0;
 let lastFocusSyncAt = 0;
 let hasPendingCloudSave = false;
 let cloudConnectionState = 'disconnected';
@@ -149,10 +147,8 @@ let cloudSyncPaused = false;
 let mediaMigrationPromise = null;
 let cachedGeminiModel = '';
 const CLOUD_FETCH_TIMEOUT_MS = 15000;
-const CLOUD_AUTOSAVE_DEBOUNCE_MS = 500;
 const CLOUD_SYNC_LOCK_MAX_MS = 35000;
-const CLOUD_POLL_INTERVAL_MS = 60000;
-const CLOUD_FOCUS_PULL_COOLDOWN_MS = 15000;
+const REAL_NET_PROBE_TIMEOUT_MS = 3500;
 
 const fmtMoney = (n) => '$' + Math.max(0, Math.round(Number(n) || 0)).toLocaleString('es-AR');
 const fmtInvProfit = (n) => {
@@ -527,7 +523,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   attachQuickProductEnterHandlers();
   setupPwaInstallPrompt();
   registerPwaServiceWorker();
-  updateOfflineBanner();
+  refreshRealInternetConnection({ updateUi: true });
   renderCloudStatusPanel();
 
   document.addEventListener('click', (ev) => {
@@ -546,49 +542,36 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       purgeExpiredTrashItems({ silent: true });
-      updateOfflineBanner();
-    }
-    if (!isFirebaseSignedIn()) return;
-    if (document.visibilityState === 'hidden') {
+      handleConnectivityResume('visibility');
+    } else if (document.visibilityState === 'hidden') {
       flushIdbMainSave();
       flushPendingOnPageExit();
-    } else if (document.visibilityState === 'visible') {
-      clearStaleSyncLockIfNeeded(true);
-      smartCloudSyncTick(true);
     }
   });
 
   window.addEventListener('pageshow', () => {
-    updateOfflineBanner();
-    if (!isFirebaseSignedIn()) return;
-    clearStaleSyncLockIfNeeded(true);
-    smartCloudSyncTick(true);
+    handleConnectivityResume('pageshow');
   });
 
   window.addEventListener('focus', () => {
-    updateOfflineBanner();
-    if (isFirebaseSignedIn()) {
-      clearStaleSyncLockIfNeeded(true);
-      smartCloudSyncTick(true);
-    }
+    handleConnectivityResume('focus');
   });
 
   window.addEventListener('online', () => {
-    updateOfflineBanner();
-    cloudRetryDelayMs = 4000;
     cloudSyncPaused = false;
     lastSyncErrorMsg = '';
     lastSyncErrorKind = '';
     lastSyncErrorDetail = '';
-    if (isFirebaseSignedIn()) {
-      clearStaleSyncLockIfNeeded(true);
-      smartCloudSyncTick(true);
+    if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.resetRetryBackoff === 'function') {
+      window.RapibarbeFirebase.resetRetryBackoff();
     }
+    handleConnectivityResume('online');
   });
 
   window.addEventListener('offline', () => {
+    isRealOnlineState = false;
     updateOfflineBanner();
-    renderCloudStatusPanel();
+    refreshAllSyncStatusUi();
   });
 
   window.addEventListener('pagehide', () => {
@@ -618,23 +601,22 @@ function isFirebaseSignedIn() {
 }
 
 function reconcilePendingSyncStateWithLoadedDb() {
+  if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.syncLocalDiff === 'function') {
+    window.RapibarbeFirebase.syncLocalDiff(db);
+  }
   const localRev = Number(db?._sync?.rev) || 0;
   const lastConfirmed = getLastConfirmedCloudRev();
-  if (lastConfirmed > 0 && localRev > 0 && lastConfirmed >= localRev && !hasRealUnsyncedMediaForFirebase()) {
+  const hasDeletes = Boolean(window.RapibarbeFirebase && typeof window.RapibarbeFirebase.hasPendingDeletes === 'function' && window.RapibarbeFirebase.hasPendingDeletes());
+  if (!hasDeletes && lastConfirmed > 0 && localRev > 0 && lastConfirmed >= localRev && !hasRealUnsyncedMediaForFirebase()) {
     hasPendingCloudSave = false;
     try { localStorage.removeItem(RAPIBARBE_DIRTY_KEY); } catch (e) {}
   }
   if (isFirebaseSignedIn()) {
-    cloudConnectionState = (hasPendingCloudSave || hasRealUnsyncedMediaForFirebase()) ? 'pending' : 'connected';
+    cloudConnectionState = (hasPendingCloudSave || hasRealUnsyncedMediaForFirebase() || hasDeletes) ? 'pending' : 'connected';
   } else {
     cloudConnectionState = 'disconnected';
   }
-  renderCloudStatusPanel();
-  if (isFirebaseSignedIn() && hasPendingMainOrMediaSync()) {
-    setSyncStatus('Pendiente de subir a Firebase...', 'pending');
-  } else if (isFirebaseSignedIn()) {
-    setSyncStatus('Sincronizado en tiempo real ✓', 'cloud');
-  }
+  refreshAllSyncStatusUi();
 }
 
 function loadConfig() {
@@ -1334,7 +1316,16 @@ function hasUnconfirmedLocalRevision() {
   return localRev > 0 && lastConfirmed > 0 && localRev > lastConfirmed;
 }
 
+function hasPendingDeletesLocal() {
+  return Boolean(
+    window.RapibarbeFirebase &&
+    typeof window.RapibarbeFirebase.hasPendingDeletes === 'function' &&
+    window.RapibarbeFirebase.hasPendingDeletes()
+  );
+}
+
 function hasPendingMainOrMediaSync() {
+  if (hasPendingDeletesLocal()) return true;
   const localRev = Number(db?._sync?.rev) || 0;
   const lastConfirmed = getLastConfirmedCloudRev();
 
@@ -1358,10 +1349,7 @@ function clearStaleSyncLockIfNeeded(fromWake = false) {
     syncLockStartedAt = 0;
     syncPhase = '';
     syncIsFastExit = false;
-    if (config.cloudKey && config.cloudBin) {
-      cloudConnectionState = hasPendingMainOrMediaSync() ? 'pending' : 'error';
-      renderCloudStatusPanel();
-    }
+    refreshAllSyncStatusUi();
     return true;
   }
   return false;
@@ -2359,7 +2347,156 @@ function formatSyncTimestamp(isoStr) {
   });
 }
 
-function renderCloudStatusPanel() {
+async function checkRealInternetConnection(timeoutMs = REAL_NET_PROBE_TIMEOUT_MS, forceProbe = false) {
+  if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.checkRealInternetConnection === 'function') {
+    const ok = await window.RapibarbeFirebase.checkRealInternetConnection(timeoutMs, forceProbe);
+    isRealOnlineState = Boolean(ok);
+    return isRealOnlineState;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    isRealOnlineState = false;
+    return false;
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => {
+    try { controller.abort(); } catch (e) {}
+  }, Math.max(1000, Number(timeoutMs) || REAL_NET_PROBE_TIMEOUT_MS)) : null;
+  try {
+    await fetch(`https://www.gstatic.com/generate_204?netcheck=${Date.now()}`, {
+      method: 'GET',
+      mode: 'no-cors',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {})
+    });
+    isRealOnlineState = true;
+    return true;
+  } catch (err) {
+    isRealOnlineState = false;
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function refreshRealInternetConnection({ updateUi = true } = {}) {
+  const realOnline = await checkRealInternetConnection(REAL_NET_PROBE_TIMEOUT_MS, false);
+  if (updateUi) {
+    updateOfflineBanner();
+    refreshAllSyncStatusUi();
+  }
+  return realOnline;
+}
+
+function getPendingChangesCountUi() {
+  if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.getPendingChangesCount === 'function') {
+    const c = Number(window.RapibarbeFirebase.getPendingChangesCount()) || 0;
+    if (c > 0) return c;
+  }
+  return hasPendingMainOrMediaSync() ? Math.max(1, dirtyMediaMap.size || 1) : 0;
+}
+
+function formatPendingUploadText(count) {
+  const n = Math.max(1, Number(count) || 1);
+  return `Pendiente de subir (${n} ${n === 1 ? 'cambio' : 'cambios'})`;
+}
+
+function resolveVisualSyncModel() {
+  const fbStatus = window.RapibarbeFirebase ? window.RapibarbeFirebase.getStatus() : { signedIn: false, email: '', isPushing: false, realOnline: isRealOnlineState };
+  const isSignedIn = Boolean(fbStatus.signedIn);
+  const browserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const realOnline = browserOnline && isRealOnlineState && (fbStatus.realOnline !== false);
+  const pendingCount = getPendingChangesCountUi();
+  const hasPending = hasPendingMainOrMediaSync() || pendingCount > 0;
+  const hasBlockingError =
+    (isSignedIn && (cloudSyncPaused || cloudConnectionState === 'error' || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind))) ||
+    (!isSignedIn && (lastSyncErrorKind === 'auth' || cloudConnectionState === 'error') && Boolean(lastSyncErrorDetail));
+
+  if (!realOnline) {
+    return {
+      key: 'offline',
+      topDot: 'offline',
+      cardClass: 'is-offline-local',
+      topText: 'Sin internet real · Guardado local seguro',
+      panelLabel: 'Sin internet real · Guardado local seguro',
+      pill: pendingCount > 0 ? `${pendingCount} pendiente(s) en espera` : 'Guardado local seguro',
+      showRetryBtn: false,
+      showErrorBox: false,
+      isSignedIn,
+      fbStatus,
+      pendingCount
+    };
+  }
+
+  if (hasBlockingError) {
+    return {
+      key: 'error',
+      topDot: 'error',
+      cardClass: 'is-error',
+      topText: 'Error de sincronización',
+      panelLabel: 'Error de sincronización',
+      pill: lastSyncErrorKind === 'quota' ? 'Límite diario alcanzado' : 'Revisar y reintentar',
+      showRetryBtn: isSignedIn,
+      showErrorBox: true,
+      isSignedIn,
+      fbStatus,
+      pendingCount
+    };
+  }
+
+  if (!isSignedIn) {
+    return {
+      key: 'disconnected',
+      topDot: 'local',
+      cardClass: 'is-disconnected',
+      topText: 'Sin cuenta Google · Guardado local',
+      panelLabel: 'Sin cuenta Google conectada',
+      pill: 'Guardado local activo',
+      showRetryBtn: false,
+      showErrorBox: false,
+      isSignedIn,
+      fbStatus,
+      pendingCount
+    };
+  }
+
+  if (cloudConnectionState === 'syncing' || fbStatus.isPushing || hasPending) {
+    return {
+      key: 'pending',
+      topDot: 'pending',
+      cardClass: fbStatus.isPushing ? 'is-syncing' : 'is-pending',
+      topText: formatPendingUploadText(pendingCount),
+      panelLabel: formatPendingUploadText(pendingCount),
+      pill: fbStatus.isPushing ? 'Subiendo ahora...' : 'Listo para subir',
+      showRetryBtn: false,
+      showErrorBox: false,
+      isSignedIn,
+      fbStatus,
+      pendingCount
+    };
+  }
+
+  return {
+    key: 'connected',
+    topDot: 'cloud',
+    cardClass: 'is-connected',
+    topText: 'En línea · Sincronizado',
+    panelLabel: 'En línea · Sincronizado',
+    pill: 'Tiempo real: Activo',
+    showRetryBtn: false,
+    showErrorBox: false,
+    isSignedIn,
+    fbStatus,
+    pendingCount: 0
+  };
+}
+
+function refreshAllSyncStatusUi() {
+  const model = resolveVisualSyncModel();
+  setSyncStatus(model.topText, model.topDot, model.showRetryBtn);
+  renderCloudStatusPanel(model);
+}
+
+function renderCloudStatusPanel(precomputedModel = null) {
   const panel = document.getElementById('cloud-status-panel');
   const label = document.getElementById('cloud-conn-label');
   const autosavePill = document.getElementById('cloud-autosave-pill');
@@ -2373,10 +2510,8 @@ function renderCloudStatusPanel() {
   const retryBtn = document.getElementById('cloud-retry-now-btn');
   if (!panel || !label || !autosavePill || !lastSyncEl) return;
 
-  const fbStatus = window.RapibarbeFirebase ? window.RapibarbeFirebase.getStatus() : { signedIn: false, email: '' };
-  const isSignedIn = Boolean(fbStatus.signedIn);
-  const hasPending = isSignedIn && hasPendingMainOrMediaSync();
-  const hasPermanentError = cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind);
+  const model = precomputedModel || resolveVisualSyncModel();
+  const { fbStatus, isSignedIn } = model;
 
   if (signedOutBox) signedOutBox.style.display = isSignedIn ? 'none' : 'flex';
   if (signedInBox) signedInBox.style.display = isSignedIn ? 'grid' : 'none';
@@ -2390,45 +2525,17 @@ function renderCloudStatusPanel() {
     }
   }
 
-  panel.classList.remove('is-connected', 'is-disconnected', 'is-syncing', 'is-pending', 'is-error');
-
-  if (isSignedIn && (cloudConnectionState === 'syncing' || fbStatus.isPushing)) {
-    panel.classList.add('is-syncing');
-    label.textContent = syncPhase === 'pull' ? 'Actualizando desde Firebase...' : 'Sincronizando en tiempo real...';
-    autosavePill.textContent = 'Tiempo real: Sincronizando';
-  } else if (isSignedIn && (cloudSyncPaused || cloudConnectionState === 'error' || hasPermanentError)) {
-    panel.classList.add('is-error');
-    label.textContent = lastSyncErrorMsg
-      ? `Sincronización pausada (${lastSyncErrorMsg})`
-      : 'Error de sincronización en Firebase';
-    autosavePill.textContent = lastSyncErrorKind === 'quota'
-      ? 'Pausado: Límite diario'
-      : 'Guardado local · Pausado';
-  } else if (!isSignedIn && (lastSyncErrorKind === 'auth' || cloudConnectionState === 'error') && lastSyncErrorDetail) {
-    panel.classList.add('is-error');
-    label.textContent = lastSyncErrorMsg ? `Error de acceso (${lastSyncErrorMsg})` : 'Error de autenticación';
-    autosavePill.textContent = 'Revisar cuenta / dominio';
-  } else if (isSignedIn && (cloudConnectionState === 'pending' || hasPending)) {
-    panel.classList.add('is-pending');
-    label.textContent = lastSyncErrorMsg ? `Pendiente de subir (${lastSyncErrorMsg})` : 'Subiendo cambios pendientes...';
-    autosavePill.textContent = 'Tiempo real: Reintentando';
-  } else if (isSignedIn) {
-    panel.classList.add('is-connected');
-    label.textContent = 'Conectado en tiempo real ✓';
-    autosavePill.textContent = 'Tiempo real: Activo';
-  } else {
-    panel.classList.add('is-disconnected');
-    label.textContent = 'Sin cuenta Google conectada';
-    autosavePill.textContent = 'Guardado local activo';
-  }
+  panel.classList.remove('is-connected', 'is-disconnected', 'is-syncing', 'is-pending', 'is-offline-local', 'is-error');
+  panel.classList.add(model.cardClass);
+  label.textContent = model.panelLabel;
+  autosavePill.textContent = model.pill;
 
   lastSyncEl.textContent = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
 
   if (errorBox && errorDetailEl) {
-    const showDetail = Boolean(lastSyncErrorDetail) || (isSignedIn && cloudSyncPaused);
-    if (showDetail) {
+    if (model.showErrorBox) {
       errorBox.style.display = 'flex';
-      errorDetailEl.textContent = lastSyncErrorDetail || 'Se pausaron los reintentos automáticos para evitar bucles de error.';
+      errorDetailEl.textContent = lastSyncErrorDetail || lastSyncErrorMsg || 'Se pausaron los reintentos automáticos. Tocá "Reintentar ahora".';
       if (retryBtn) {
         retryBtn.style.display = isSignedIn ? 'inline-flex' : 'none';
       }
@@ -2454,16 +2561,17 @@ function renderCloudStatusPanel() {
   }
 }
 
-function markSyncSuccess(statusMsg = 'Sincronizado en la nube ✓') {
+function markSyncSuccess(statusMsg = 'En línea · Sincronizado') {
   lastSyncAt = new Date().toISOString();
   lastSyncErrorMsg = '';
   lastSyncErrorKind = '';
   lastSyncErrorDetail = '';
   cloudSyncPaused = false;
+  isRealOnlineState = true;
   localStorage.setItem(LAST_SYNC_KEY, lastSyncAt);
   cloudConnectionState = 'connected';
-  setSyncStatus(statusMsg, 'cloud');
-  renderCloudStatusPanel();
+  updateOfflineBanner();
+  refreshAllSyncStatusUi();
 }
 
 function toggleSecretVisibility(inputId, btn) {
@@ -2513,56 +2621,68 @@ function fallbackCopyText(value, label) {
   document.body.removeChild(ta);
 }
 
-function scheduleCloudRetry() {
-  if (!isFirebaseSignedIn()) return;
-  if (cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
-  if (cloudRetryTimer) return;
-  const delay = cloudRetryDelayMs;
-  cloudRetryDelayMs = Math.min(60000, Math.round(cloudRetryDelayMs * 1.5));
-  cloudRetryTimer = setTimeout(() => {
-    cloudRetryTimer = null;
-    if (hasPendingMainOrMediaSync()) {
-      pushToCloud(true);
-    }
-  }, delay);
-}
-
 function flushPendingOnPageExit() {
   if (!isFirebaseSignedIn()) return;
   if (!hasPendingMainOrMediaSync()) return;
   if (cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
-  if (cloudAutoSaveTimer) {
-    clearTimeout(cloudAutoSaveTimer);
-    cloudAutoSaveTimer = null;
-  }
   if (window.RapibarbeFirebase) {
     window.RapibarbeFirebase.pushNow(true);
   }
 }
 
-function smartCloudSyncTick(fromFocus = false) {
-  if (!isFirebaseSignedIn()) return;
-  clearStaleSyncLockIfNeeded();
-  if (hasPendingMainOrMediaSync()) {
-    if (cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
-    if (fromFocus && ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
-    pushToCloud(true);
+async function handleConnectivityResume(source = 'visibility') {
+  if (inFlightConnectivityResume) return inFlightConnectivityResume;
+  const now = Date.now();
+  if (source !== 'online' && source !== 'manual' && (now - lastConnectivityResumeAt) < 1200) {
+    return false;
   }
+
+  inFlightConnectivityResume = (async () => {
+    lastConnectivityResumeAt = Date.now();
+    const realOnline = await checkRealInternetConnection(REAL_NET_PROBE_TIMEOUT_MS, true);
+    updateOfflineBanner();
+    if (!realOnline) {
+      refreshAllSyncStatusUi();
+      return false;
+    }
+
+    if (!isFirebaseSignedIn()) {
+      refreshAllSyncStatusUi();
+      return false;
+    }
+
+    clearStaleSyncLockIfNeeded(true);
+    if (cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) {
+      refreshAllSyncStatusUi();
+      return false;
+    }
+
+    if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.resumeSyncOnConnectivity === 'function') {
+      return await window.RapibarbeFirebase.resumeSyncOnConnectivity(source);
+    }
+    if (hasPendingMainOrMediaSync()) {
+      return await pushToCloud(true);
+    }
+    return true;
+  })().finally(() => {
+    inFlightConnectivityResume = null;
+  });
+
+  return inFlightConnectivityResume;
 }
 
 function armCloudAutoSaveTimer() {
   if (!isFirebaseSignedIn()) return;
   setPendingCloudSyncFlag(true);
   if (cloudSyncPaused && ['quota', 'auth', 'permission'].includes(lastSyncErrorKind)) {
-    renderCloudStatusPanel();
+    refreshAllSyncStatusUi();
     return;
   }
   cloudSyncPaused = false;
   cloudConnectionState = 'pending';
-  setSyncStatus('Sincronizando con Firebase...', 'pending');
-  renderCloudStatusPanel();
+  refreshAllSyncStatusUi();
   if (window.RapibarbeFirebase) {
-    window.RapibarbeFirebase.schedulePush(320);
+    window.RapibarbeFirebase.schedulePush(350);
   }
 }
 
@@ -2571,20 +2691,25 @@ async function retryFirebaseSyncNow() {
   lastSyncErrorMsg = '';
   lastSyncErrorKind = '';
   lastSyncErrorDetail = '';
-  cloudRetryDelayMs = 4000;
-  if (cloudRetryTimer) {
-    clearTimeout(cloudRetryTimer);
-    cloudRetryTimer = null;
+  if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.resetRetryBackoff === 'function') {
+    window.RapibarbeFirebase.resetRetryBackoff();
   }
-  renderCloudStatusPanel();
+  refreshAllSyncStatusUi();
   if (!window.RapibarbeFirebase || typeof window.RapibarbeFirebase.retryNow !== 'function') {
     showToast('Servicio Firebase no disponible todavía');
     return false;
   }
-  setSyncStatus('Reintentando sincronización con Firebase...', 'syncing');
+  const realOnline = await checkRealInternetConnection(REAL_NET_PROBE_TIMEOUT_MS, true);
+  updateOfflineBanner();
+  if (!realOnline) {
+    refreshAllSyncStatusUi();
+    showToast('🟠 Sin internet real · Guardado local seguro');
+    return false;
+  }
+  setSyncStatus('Pendiente de subir · Reintentando...', 'pending');
   const ok = await window.RapibarbeFirebase.retryNow();
   if (ok) {
-    showToast('☁️ Sincronizado con Firebase ✓');
+    showToast('🟢 En línea · Sincronizado ✓');
   }
   return ok;
 }
@@ -2596,7 +2721,7 @@ function scheduleCloudAutoSave() {
 async function pushToCloud(isAuto = true) {
   if (!isFirebaseSignedIn() || !window.RapibarbeFirebase) {
     cloudConnectionState = 'disconnected';
-    renderCloudStatusPanel();
+    refreshAllSyncStatusUi();
     if (!isAuto) {
       showToast('Conectá tu cuenta Google en Nube para sincronizar.');
       switchTab('nube');
@@ -2614,24 +2739,25 @@ async function persistData() {
   saveLocalDbSnapshot();
   await flushIdbMainSave();
 
-  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.syncLocalDiff === 'function') {
+    window.RapibarbeFirebase.syncLocalDiff(db);
+  }
+
+  const isOfflineNow = (typeof navigator !== 'undefined' && navigator.onLine === false) || !isRealOnlineState;
   if (isFirebaseSignedIn()) {
     setPendingCloudSyncFlag(true);
-    if (isOffline) {
+    if (isOfflineNow) {
       cloudConnectionState = 'pending';
-      setSyncStatus('Sin conexión · Guardado local pendiente de sincronizar', 'pending');
-      renderCloudStatusPanel();
+      updateOfflineBanner();
+      refreshAllSyncStatusUi();
     } else {
       armCloudAutoSaveTimer();
     }
   } else {
     setPendingCloudSyncFlag(true);
     cloudConnectionState = 'disconnected';
-    setSyncStatus(
-      isOffline ? 'Sin conexión · Guardado local en este equipo' : 'Guardado local · Conectá Google para sincronizar',
-      'local'
-    );
-    renderCloudStatusPanel();
+    updateOfflineBanner();
+    refreshAllSyncStatusUi();
   }
 
   renderAll();
@@ -2641,7 +2767,7 @@ async function persistData() {
 async function syncFromCloud(silent = false) {
   if (!isFirebaseSignedIn() || !window.RapibarbeFirebase) {
     cloudConnectionState = 'disconnected';
-    renderCloudStatusPanel();
+    refreshAllSyncStatusUi();
     if (!silent) {
       showToast('Conectá tu cuenta Google para sincronizar en tiempo real.');
       switchTab('nube');
@@ -2649,10 +2775,20 @@ async function syncFromCloud(silent = false) {
     return false;
   }
 
-  if (!silent) setSyncStatus('Sincronizando con Firebase...', 'syncing');
+  const realOnline = await checkRealInternetConnection(REAL_NET_PROBE_TIMEOUT_MS, true);
+  updateOfflineBanner();
+  if (!realOnline) {
+    refreshAllSyncStatusUi();
+    if (!silent) {
+      showToast('🟠 Sin internet real · Guardado local seguro');
+    }
+    return false;
+  }
+
+  if (!silent) setSyncStatus('Subiendo y sincronizando...', 'pending');
   const ok = await window.RapibarbeFirebase.forceSyncNow();
   if (ok && !silent) {
-    showToast('☁️ Datos sincronizados en tiempo real con Firebase ✓');
+    showToast('🟢 En línea · Sincronizado ✓');
   }
   return ok;
 }
@@ -2660,9 +2796,17 @@ async function syncFromCloud(silent = false) {
 async function redownloadAllFromCloud() {
   if (!isFirebaseSignedIn() || !window.RapibarbeFirebase || typeof window.RapibarbeFirebase.redownloadAllFromCloud !== 'function') {
     cloudConnectionState = 'disconnected';
-    renderCloudStatusPanel();
+    refreshAllSyncStatusUi();
     showToast('Conectá tu cuenta Google para re-descargar desde la nube.');
     switchTab('nube');
+    return false;
+  }
+
+  const realOnline = await checkRealInternetConnection(REAL_NET_PROBE_TIMEOUT_MS, true);
+  updateOfflineBanner();
+  if (!realOnline) {
+    refreshAllSyncStatusUi();
+    showToast('🟠 Sin internet real · No se pudo descargar desde la nube');
     return false;
   }
 
@@ -2672,12 +2816,12 @@ async function redownloadAllFromCloud() {
     btn.disabled = true;
     btn.innerHTML = '⏳ Descargando todo...';
   }
-  setSyncStatus('Re-descargando todo desde Firebase...', 'syncing');
+  setSyncStatus('Descargando respaldo completo...', 'pending');
 
   try {
     const ok = await window.RapibarbeFirebase.redownloadAllFromCloud();
     if (ok) {
-      showToast('☁️ Todas las colecciones se re-descargaron desde la nube ✓');
+      showToast('🟢 En línea · Todas las colecciones sincronizadas ✓');
     } else {
       showToast('⚠️ No se pudo completar la re-descarga completa. Revisá tu conexión o cuota.');
     }
@@ -2705,8 +2849,7 @@ async function firebaseSignOutClick() {
   if (!confirm('¿Desconectar tu cuenta de Google de este dispositivo? Tus datos locales se conservarán.')) return;
   await window.RapibarbeFirebase.signOutGoogle();
   cloudConnectionState = 'disconnected';
-  setSyncStatus('Desconectado (guardado local)', 'local');
-  renderCloudStatusPanel();
+  refreshAllSyncStatusUi();
   showToast('Cuenta Google desconectada');
 }
 
@@ -2785,27 +2928,24 @@ window.onFirebasePushStart = () => {
   syncPhase = 'push';
   cloudSyncPaused = false;
   cloudConnectionState = 'syncing';
-  setSyncStatus('Sincronizando con Firebase...', 'syncing');
-  renderCloudStatusPanel();
+  refreshAllSyncStatusUi();
 };
 window.onFirebaseSyncComplete = (rev) => {
   isSyncingNow = false;
   syncLockStartedAt = 0;
   syncPhase = '';
   cloudSyncPaused = false;
+  isRealOnlineState = true;
   const confirmedRev = Number(rev) || Number(db?._sync?.rev) || 0;
   if (confirmedRev > 0) setLastConfirmedCloudRev(confirmedRev);
 
-  // Limpiar estado pendiente de forma limpia
   clearStaleLocalDirtyFlag(confirmedRev);
 
-  if (hasRealUnsyncedMediaForFirebase()) {
+  if (hasRealUnsyncedMediaForFirebase() || hasPendingDeletesLocal()) {
     cloudConnectionState = 'pending';
-    setSyncStatus('Subiendo archivos pendientes...', 'pending');
-    renderCloudStatusPanel();
+    refreshAllSyncStatusUi();
   } else {
-    // Estado verde estable
-    markSyncSuccess('Sincronizado en tiempo real ✓');
+    markSyncSuccess('En línea · Sincronizado');
   }
 };
 window.onFirebasePushError = (err) => {
@@ -2814,11 +2954,10 @@ window.onFirebasePushError = (err) => {
   syncPhase = '';
   setPendingCloudSyncFlag(true);
   if (!cloudSyncPaused) {
-    cloudConnectionState = 'pending';
+    cloudConnectionState = isRealOnlineState ? 'pending' : 'offline';
     if (!lastSyncErrorMsg) lastSyncErrorMsg = 'Reintentando';
-    setSyncStatus('Pendiente de subir · Reintentando...', 'pending');
   }
-  renderCloudStatusPanel();
+  refreshAllSyncStatusUi();
 };
 window.onFirebasePushPaused = (info) => {
   isSyncingNow = false;
@@ -2827,55 +2966,57 @@ window.onFirebasePushPaused = (info) => {
   cloudSyncPaused = true;
   if (info) {
     lastSyncErrorKind = info.kind || lastSyncErrorKind || 'permission';
-    lastSyncErrorMsg = info.code || (info.kind === 'quota' ? 'Límite diario' : 'Pausado');
+    lastSyncErrorMsg = info.code || (info.kind === 'quota' ? 'Límite diario' : 'Error de sincronización');
     if (info.message) lastSyncErrorDetail = info.message;
   }
   setPendingCloudSyncFlag(true);
   cloudConnectionState = 'error';
-  setSyncStatus(`Sincronización pausada (${lastSyncErrorMsg || 'Error'})`, 'error');
-  renderCloudStatusPanel();
+  refreshAllSyncStatusUi();
 };
 window.onFirebaseRuntimeError = (info) => {
   if (!info) return;
   lastSyncErrorKind = info.kind || 'network';
+  if (lastSyncErrorKind === 'offline') {
+    isRealOnlineState = false;
+    lastSyncErrorMsg = 'Sin internet real';
+    lastSyncErrorDetail = info.message || 'Sin internet real · Guardado local seguro';
+    updateOfflineBanner();
+    refreshAllSyncStatusUi();
+    return;
+  }
   const kindLabelMap = {
     quota: 'Límite diario',
     permission: info.code || 'permission-denied',
     schema: info.code || 'invalid-argument',
     auth: info.code || 'Error de cuenta',
-    offline: 'Sin conexión',
-    network: 'Sin conexión'
+    network: 'Sin internet real'
   };
-  lastSyncErrorMsg = kindLabelMap[lastSyncErrorKind] || info.code || 'Sin conexión';
+  lastSyncErrorMsg = kindLabelMap[lastSyncErrorKind] || info.code || 'Error de sincronización';
   lastSyncErrorDetail = info.message || '';
   if (info.upgradeLink) {
     lastSyncErrorDetail += ` (${info.upgradeLink})`;
   }
   const isPermanent = ['auth', 'permission', 'quota', 'schema'].includes(lastSyncErrorKind);
   cloudConnectionState = isPermanent ? 'error' : (hasPendingMainOrMediaSync() ? 'pending' : 'error');
-  setSyncStatus(lastSyncErrorMsg, cloudConnectionState);
-  renderCloudStatusPanel();
+  refreshAllSyncStatusUi();
 };
 window.onFirebaseSyncStateChange = (status) => {
+  if (status && typeof status.realOnline === 'boolean') {
+    isRealOnlineState = status.realOnline;
+  }
   const hasBlockingError = cloudSyncPaused || (
     cloudConnectionState === 'error' &&
     ['auth', 'permission', 'quota', 'schema'].includes(lastSyncErrorKind)
   );
   if (status && status.signedIn) {
     if (!status.isPushing && !hasBlockingError) {
-      if (hasPendingMainOrMediaSync()) {
-        cloudConnectionState = 'pending';
-        setSyncStatus('Pendiente de subir a Firebase...', 'pending');
-      } else {
-        cloudConnectionState = 'connected';
-        setSyncStatus('Sincronizado en tiempo real ✓', 'cloud');
-      }
+      cloudConnectionState = hasPendingMainOrMediaSync() ? 'pending' : 'connected';
     }
   } else if (!hasBlockingError) {
     cloudConnectionState = 'disconnected';
-    setSyncStatus('Sin cuenta Google · Guardado local', 'local');
   }
-  renderCloudStatusPanel();
+  updateOfflineBanner();
+  refreshAllSyncStatusUi();
 };
 window.applyRemoteDbFromFirebase = async (remoteRecord) => {
   if (!remoteRecord || typeof remoteRecord !== 'object') return;
@@ -2890,17 +3031,22 @@ window.applyRemoteDbFromFirebase = async (remoteRecord) => {
   await migrateLegacyInvPhotosToIdb();
   rebuildMemoryIndexes(db);
   saveLocalDbSnapshot();
+  await flushIdbMainSave();
   const remoteRev = Number(db._sync?.rev) || 0;
 
-  // Descarga limpia: limpiar flags pendientes obsoletos en otros dispositivos
-  clearStaleLocalDirtyFlag(remoteRev);
+  if (!hasPendingDeletesLocal()) {
+    clearStaleLocalDirtyFlag(remoteRev);
+  }
 
   renderAll();
   if ((purgedRemote > 0 || dedup.mergedCount > 0) && isFirebaseSignedIn() && window.RapibarbeFirebase) {
     window.RapibarbeFirebase.schedulePush(250);
   }
-  // Estado verde estable
-  markSyncSuccess('Sincronizado en tiempo real ✓');
+  if (hasPendingMainOrMediaSync()) {
+    refreshAllSyncStatusUi();
+  } else {
+    markSyncSuccess('En línea · Sincronizado');
+  }
 };
 
 async function saveCloudConfig(e) {
@@ -2963,18 +3109,24 @@ function applyMagicLinkFromUrl() {
   }
 }
 
-function setSyncStatus(text, stateOrIsCloud) {
+function setSyncStatus(text, stateOrIsCloud, showRetryBtn = false) {
   const el = document.getElementById('sync-status');
   if (!el) return;
   let dotClass = 'dot-local';
   if (stateOrIsCloud === true || stateOrIsCloud === 'cloud') {
     dotClass = 'dot-cloud';
+  } else if (stateOrIsCloud === 'offline') {
+    dotClass = 'dot-offline';
   } else if (stateOrIsCloud === 'pending' || stateOrIsCloud === 'syncing') {
     dotClass = 'dot-pending';
   } else if (stateOrIsCloud === 'error') {
     dotClass = 'dot-error';
   }
-  el.innerHTML = `<span class="dot ${dotClass}"></span> ${text}`;
+  const safeText = escapeHtml(String(text || ''));
+  const retryMarkup = showRetryBtn
+    ? ' <button type="button" class="sync-inline-retry-btn" onclick="retryFirebaseSyncNow()">Reintentar ahora</button>'
+    : '';
+  el.innerHTML = `<span class="dot ${dotClass}"></span> <span>${safeText}</span>${retryMarkup}`;
 }
 
 function unlockApp(e) {
@@ -2993,11 +3145,11 @@ function showApp() {
   const dock = document.getElementById('mobile-dock');
   if (dock && window.innerWidth <= 960) dock.style.display = 'flex';
   renderAll();
-  renderCloudStatusPanel();
+  refreshAllSyncStatusUi();
   hydrateMediaFromIdb().then(async () => {
     await migrateLegacyInvPhotosToIdb();
     if (isFirebaseSignedIn() && hasPendingMainOrMediaSync()) {
-      await pushToCloud(true);
+      await handleConnectivityResume('unlock');
     }
   });
 }
@@ -17839,6 +17991,14 @@ function pushTrashEntry(type, title, subtitle, data, meta = {}) {
   };
   stripHeavyMediaFromDb({ trash: [entry] });
   db.trash.unshift(entry);
+  if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.queueDelete === 'function') {
+    const typeToCol = { CLIENT: 'clients', PRODUCT: 'inv', TASK: 'tasks', MOVEMENT: 'movs', ORDER: 'orders', INVOICE: 'invoices' };
+    const colName = typeToCol[String(type || '').toUpperCase()];
+    const srcId = colName === 'inv' ? (entry.data?.id || entry.data?.codigo) : entry.data?.id;
+    if (colName && srcId) {
+      window.RapibarbeFirebase.queueDelete(colName, srcId, now);
+    }
+  }
   return entry;
 }
 
@@ -18035,7 +18195,12 @@ function purgeExpiredTrashItemsCore(nowMs = Date.now(), allowSyncFlag = true) {
 
   if (expired.length === 0) return 0;
   db.trash = kept;
-  expired.forEach(entry => permanentlyDeleteTrashEntryMedia(entry));
+  expired.forEach(entry => {
+    permanentlyDeleteTrashEntryMedia(entry);
+    if (entry.trashId && window.RapibarbeFirebase && typeof window.RapibarbeFirebase.queueDelete === 'function') {
+      window.RapibarbeFirebase.queueDelete('trash', entry.trashId, now);
+    }
+  });
   if (allowSyncFlag && expired.length > 0 && typeof setPendingCloudSyncFlag === 'function' && config.cloudKey && config.cloudBin) {
     setPendingCloudSyncFlag(true);
   }
@@ -18171,6 +18336,9 @@ function deleteTrashItemPermanently(trashId) {
       if (idx !== -1) {
         const [removed] = db.trash.splice(idx, 1);
         permanentlyDeleteTrashEntryMedia(removed);
+        if (removed && removed.trashId && window.RapibarbeFirebase && typeof window.RapibarbeFirebase.queueDelete === 'function') {
+          window.RapibarbeFirebase.queueDelete('trash', removed.trashId, Date.now());
+        }
         await persistData();
         renderTrashModal();
         showToast('Eliminado definitivamente');
@@ -18193,7 +18361,13 @@ function emptyTrashNow() {
     onConfirm: async () => {
       const all = [...(db.trash || [])];
       db.trash = [];
-      all.forEach(entry => permanentlyDeleteTrashEntryMedia(entry));
+      const nowDel = Date.now();
+      all.forEach(entry => {
+        permanentlyDeleteTrashEntryMedia(entry);
+        if (entry && entry.trashId && window.RapibarbeFirebase && typeof window.RapibarbeFirebase.queueDelete === 'function') {
+          window.RapibarbeFirebase.queueDelete('trash', entry.trashId, nowDel);
+        }
+      });
       await persistData();
       renderTrashModal();
       showToast('🗑️ Papelera vaciada definitivamente');
@@ -18651,16 +18825,9 @@ function registerPwaServiceWorker() {
 
 function updateOfflineBanner() {
   const banner = document.getElementById('offline-banner');
-  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const isOffline = browserOffline || !isRealOnlineState;
   if (banner) {
     banner.style.display = isOffline ? 'flex' : 'none';
-  }
-  if (isOffline) {
-    setSyncStatus(
-      hasPendingMainOrMediaSync()
-        ? 'Sin conexión · Guardado local pendiente de subir'
-        : 'Sin conexión · Trabajando con datos locales',
-      hasPendingMainOrMediaSync() ? 'pending' : 'local'
-    );
   }
 }

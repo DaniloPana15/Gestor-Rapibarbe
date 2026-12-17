@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'rapibarbe-pro-v1';
+const CACHE_VERSION = 'rapibarbe-pro-v2';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -36,6 +36,7 @@ const BYPASS_HOSTS = [
 
 function shouldBypassRequest(request) {
   if (!request || request.method !== 'GET') return true;
+  if (request.cache === 'no-store') return true;
   let url;
   try {
     url = new URL(request.url);
@@ -43,11 +44,28 @@ function shouldBypassRequest(request) {
     return true;
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
+  if (url.searchParams.has('netcheck')) return true;
+  if (url.hostname === 'www.gstatic.com' && url.pathname.includes('generate_204')) return true;
   if (BYPASS_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith('.' + host))) {
     return true;
   }
   if (url.hostname.includes('firebaseio.com')) return true;
   return false;
+}
+
+async function fetchWithRaceTimeout(request, timeoutMs = 1100) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(request);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try { controller.abort(); } catch (e) {}
+  }, timeoutMs);
+  try {
+    return await fetch(request, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 self.addEventListener('install', (event) => {
@@ -87,20 +105,20 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   const isSameOrigin = url.origin === self.location.origin;
 
-  // Navigation requests: Network first, fallback immediately to cached index.html offline
+  // Navigation requests: fast network probe (1.1s max), instant fallback to cached index.html offline or on dead Wi-Fi
   if (event.request.mode === 'navigate') {
     event.respondWith((async () => {
+      const cache = await caches.open(CACHE_VERSION);
       try {
-        const networkResponse = await fetch(event.request);
+        const networkResponse = await fetchWithRaceTimeout(event.request, 1100);
         if (networkResponse && networkResponse.ok) {
-          const cache = await caches.open(CACHE_VERSION);
           cache.put('./index.html', networkResponse.clone()).catch(() => {});
         }
         return networkResponse;
       } catch (err) {
-        const cachedPage = await caches.match(event.request);
+        const cachedPage = await cache.match(event.request, { ignoreSearch: true });
         if (cachedPage) return cachedPage;
-        const shellFallback = await caches.match('./index.html');
+        const shellFallback = await cache.match('./index.html');
         if (shellFallback) return shellFallback;
         return new Response('<h1>Sin conexión</h1><p>Abrí Rapibarbe cuando tengas conexión una primera vez para habilitar el modo sin internet.</p>', {
           status: 503,
@@ -111,21 +129,28 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin static assets: Network-first with fast cache fallback (ensures fresh updates online + full offline speed)
+  // Same-origin static assets (CSS, JS, manifest, icons): Stale-While-Revalidate for instant offline/mobile speed
   if (isSameOrigin) {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE_VERSION);
-      try {
-        const networkResponse = await fetch(event.request);
-        if (networkResponse && networkResponse.ok) {
-          cache.put(event.request, networkResponse.clone()).catch(() => {});
-        }
-        return networkResponse;
-      } catch (err) {
-        const cached = await cache.match(event.request, { ignoreSearch: true });
-        if (cached) return cached;
-        return new Response('', { status: 504, statusText: 'Offline' });
+      const cached = await cache.match(event.request, { ignoreSearch: true });
+      const networkPromise = fetch(event.request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.ok) {
+            cache.put(event.request, networkResponse.clone()).catch(() => {});
+          }
+          return networkResponse;
+        })
+        .catch(() => null);
+
+      if (cached) {
+        event.waitUntil(networkPromise);
+        return cached;
       }
+
+      const fresh = await networkPromise;
+      if (fresh) return fresh;
+      return new Response('', { status: 504, statusText: 'Offline' });
     })());
     return;
   }

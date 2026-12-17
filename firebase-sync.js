@@ -42,7 +42,12 @@ const COLLECTION_NAMES = ['clients', 'movs', 'inv', 'orders', 'tasks', 'invoices
 const FIREBASE_UID_KEY = 'rapibarbe_fb_uid_v1';
 const FIREBASE_BOOTSTRAP_KEY = 'rapibarbe_fb_bootstrapped_v1';
 const DELTA_SYNC_PREFIX = 'rapibarbe_last_delta_sync_';
+const PENDING_DELETES_PREFIX = 'rapibarbe_pending_deletes_';
+const LAST_SYNCED_IDS_PREFIX = 'rapibarbe_last_synced_ids_';
+const PENDING_DOCS_PREFIX = 'rapibarbe_pending_docs_';
 const MAX_BATCH_OPS = 380;
+const BASE_RETRY_DELAY_MS = 2000;
+const REAL_NET_CHECK_TIMEOUT_MS = 3500;
 
 let firebaseConfig = null;
 let app = null;
@@ -59,7 +64,7 @@ let isPushingBatch = false;
 let queuedPushAfterFinish = false;
 let pushDebounceTimer = null;
 let retryPushTimer = null;
-let retryDelayMs = 4000;
+let retryDelayMs = BASE_RETRY_DELAY_MS;
 let suppressSnapshotApply = false;
 let lastQuotaErrorLink = '';
 let remoteApplyDebounceTimer = null;
@@ -68,6 +73,11 @@ let permanentErrorRetryCount = 0;
 let syncListenMode = 'full';
 let isDeltaPulling = false;
 let pendingFullCompleteCallback = null;
+let lastRealOnlineState = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+let lastRealOnlineCheckedAt = 0;
+let inFlightNetCheckPromise = null;
+let inFlightResumePromise = null;
+let lastResumeRunAt = 0;
 const MAX_PERMANENT_ERROR_RETRIES = 2;
 
 function getMyDeviceId() {
@@ -109,8 +119,290 @@ const lastSyncedIds = {
   trash: new Set()
 };
 
+const pendingDeletes = {
+  clients: new Map(),
+  movs: new Map(),
+  inv: new Map(),
+  orders: new Map(),
+  tasks: new Map(),
+  invoices: new Map(),
+  trash: new Map()
+};
+
+const pendingChangedDocs = new Map();
+let loadedQueueScopeUid = '';
+
+function getStorageScopeUid(explicitUid = '') {
+  if (explicitUid) return String(explicitUid).trim();
+  if (currentUser && currentUser.uid) return currentUser.uid;
+  try {
+    const storedUid = localStorage.getItem(FIREBASE_UID_KEY);
+    if (storedUid && storedUid.trim()) return storedUid.trim();
+  } catch (e) {}
+  return 'default';
+}
+
+function saveLastSyncedIdsToStorage(explicitUid = '') {
+  const scopeUid = getStorageScopeUid(explicitUid);
+  const serialized = {};
+  for (const col of COLLECTION_NAMES) {
+    serialized[col] = Array.from(lastSyncedIds[col]);
+  }
+  try {
+    localStorage.setItem(`${LAST_SYNCED_IDS_PREFIX}${scopeUid}`, JSON.stringify(serialized));
+  } catch (e) {}
+}
+
+function savePendingDeletesToStorage(explicitUid = '') {
+  const scopeUid = getStorageScopeUid(explicitUid);
+  const serialized = {};
+  for (const col of COLLECTION_NAMES) {
+    if (pendingDeletes[col].size > 0) {
+      serialized[col] = Object.fromEntries(pendingDeletes[col].entries());
+    }
+  }
+  try {
+    if (Object.keys(serialized).length > 0) {
+      localStorage.setItem(`${PENDING_DELETES_PREFIX}${scopeUid}`, JSON.stringify(serialized));
+    } else {
+      localStorage.removeItem(`${PENDING_DELETES_PREFIX}${scopeUid}`);
+    }
+  } catch (e) {}
+}
+
+function savePendingChangedDocsToStorage(explicitUid = '') {
+  const scopeUid = getStorageScopeUid(explicitUid);
+  try {
+    if (pendingChangedDocs.size > 0) {
+      localStorage.setItem(`${PENDING_DOCS_PREFIX}${scopeUid}`, JSON.stringify(Object.fromEntries(pendingChangedDocs.entries())));
+    } else {
+      localStorage.removeItem(`${PENDING_DOCS_PREFIX}${scopeUid}`);
+    }
+  } catch (e) {}
+}
+
+function ensurePersistentSyncQueuesLoaded(explicitUid = '') {
+  const scopeUid = getStorageScopeUid(explicitUid);
+  if (loadedQueueScopeUid === scopeUid) return;
+
+  // Migrate any 'default' scope queues recorded prior to auth hydration
+  if (scopeUid !== 'default') {
+    try {
+      const defDeletesRaw = localStorage.getItem(`${PENDING_DELETES_PREFIX}default`);
+      if (defDeletesRaw) {
+        const defDeletes = JSON.parse(defDeletesRaw);
+        for (const col of COLLECTION_NAMES) {
+          const entries = defDeletes && defDeletes[col] ? Object.entries(defDeletes[col]) : [];
+          for (const [docId, ts] of entries) {
+            if (!pendingDeletes[col].has(docId)) {
+              pendingDeletes[col].set(docId, Number(ts) || Date.now());
+            }
+          }
+        }
+        localStorage.removeItem(`${PENDING_DELETES_PREFIX}default`);
+      }
+      const defDocsRaw = localStorage.getItem(`${PENDING_DOCS_PREFIX}default`);
+      if (defDocsRaw) {
+        const defDocs = JSON.parse(defDocsRaw);
+        for (const [k, v] of Object.entries(defDocs || {})) {
+          if (!pendingChangedDocs.has(k)) pendingChangedDocs.set(k, v);
+        }
+        localStorage.removeItem(`${PENDING_DOCS_PREFIX}default`);
+      }
+    } catch (e) {}
+  }
+
+  for (const col of COLLECTION_NAMES) {
+    lastSyncedIds[col].clear();
+    pendingDeletes[col].clear();
+  }
+  pendingChangedDocs.clear();
+
+  try {
+    const rawIds = localStorage.getItem(`${LAST_SYNCED_IDS_PREFIX}${scopeUid}`);
+    if (rawIds) {
+      const parsedIds = JSON.parse(rawIds);
+      for (const col of COLLECTION_NAMES) {
+        const list = Array.isArray(parsedIds && parsedIds[col]) ? parsedIds[col] : [];
+        for (const id of list) {
+          if (id) lastSyncedIds[col].add(String(id));
+        }
+      }
+    }
+  } catch (e) {}
+
+  try {
+    const rawDeletes = localStorage.getItem(`${PENDING_DELETES_PREFIX}${scopeUid}`);
+    if (rawDeletes) {
+      const parsedDeletes = JSON.parse(rawDeletes);
+      for (const col of COLLECTION_NAMES) {
+        const entries = parsedDeletes && parsedDeletes[col] && typeof parsedDeletes[col] === 'object'
+          ? Object.entries(parsedDeletes[col])
+          : [];
+        for (const [docId, ts] of entries) {
+          if (docId) pendingDeletes[col].set(String(docId), Number(ts) || Date.now());
+        }
+      }
+    }
+  } catch (e) {}
+
+  try {
+    const rawDocs = localStorage.getItem(`${PENDING_DOCS_PREFIX}${scopeUid}`);
+    if (rawDocs) {
+      const parsedDocs = JSON.parse(rawDocs);
+      for (const [k, v] of Object.entries(parsedDocs || {})) {
+        if (k && v && typeof v === 'object') pendingChangedDocs.set(k, v);
+      }
+    }
+  } catch (e) {}
+
+  loadedQueueScopeUid = scopeUid;
+}
+
+export function queuePendingDelete(colName, docId, deletedAt = Date.now()) {
+  if (!COLLECTION_NAMES.includes(colName)) return false;
+  const cleanId = toSafeDocId(docId, colName.slice(0, 3).toUpperCase());
+  if (!cleanId) return false;
+  ensurePersistentSyncQueuesLoaded();
+  pendingDeletes[colName].set(cleanId, Number(deletedAt) || Date.now());
+  pendingChangedDocs.delete(`${colName}::${cleanId}`);
+  savePendingDeletesToStorage();
+  savePendingChangedDocsToStorage();
+  notifyAppUi();
+  return true;
+}
+
+export function getPendingDeletesCount() {
+  ensurePersistentSyncQueuesLoaded();
+  let total = 0;
+  for (const col of COLLECTION_NAMES) {
+    total += pendingDeletes[col].size;
+  }
+  return total;
+}
+
+export function hasPendingDeletes() {
+  return getPendingDeletesCount() > 0;
+}
+
+function getRecordTs(colName, item) {
+  if (!item || typeof item !== 'object') return 0;
+  if (colName === 'trash') {
+    return Number(item.deletedAt) || Number(item.expiresAt) || 0;
+  }
+  return Number(item.updatedAt) || Number(item.createdAt) || 0;
+}
+
+function getHumanRecordLabel(colName, item) {
+  if (!item || typeof item !== 'object') return 'Registro';
+  if (colName === 'clients') return String(item.barberia || item.barbero || 'Cliente').trim();
+  if (colName === 'inv') return String(item.producto || item.codigo || 'Producto').trim();
+  if (colName === 'movs') {
+    const who = String(item.barberia || item.tipo || 'Operación').trim();
+    return Number(item.monto) > 0 ? `${who} ($${Number(item.monto).toLocaleString('es-AR')})` : who;
+  }
+  if (colName === 'orders') return `Pedido ${String(item.cliente || '').replace('|', ' · ').trim()}`.trim();
+  if (colName === 'tasks') return String(item.titulo || 'Tarea').trim();
+  if (colName === 'invoices') return `Factura ${String(item.numero || item.empresa || '').trim()}`.trim();
+  if (colName === 'trash') return String(item.title || 'Papelera').trim();
+  return 'Registro';
+}
+
+export function syncLocalDiff(localDb) {
+  if (!localDb || typeof localDb !== 'object') return 0;
+  ensurePersistentSyncQueuesLoaded();
+  const nowTs = Date.now();
+  let detectedDeletes = 0;
+  let changedDocsCount = 0;
+
+  for (const col of COLLECTION_NAMES) {
+    const arr = Array.isArray(localDb[col]) ? localDb[col] : [];
+    const presentIds = new Set();
+
+    for (const item of arr) {
+      const docId = getLocalItemDocId(col, item);
+      if (!docId) continue;
+      presentIds.add(docId);
+
+      // Si se restauró desde papelera o se re-creó con el mismo ID, limpiar pendingDelete
+      if (pendingDeletes[col].has(docId)) {
+        pendingDeletes[col].delete(docId);
+      }
+
+      const remoteDoc = remoteDocs[col].get(docId);
+      const localTs = getRecordTs(col, item);
+      const remoteTs = getRecordTs(col, remoteDoc);
+      const key = `${col}::${docId}`;
+      if (!remoteDoc || localTs > remoteTs) {
+        pendingChangedDocs.set(key, {
+          col,
+          docId,
+          updatedAt: localTs || nowTs,
+          label: getHumanRecordLabel(col, item)
+        });
+        changedDocsCount++;
+      }
+    }
+
+    // Cualquier ID previamente confirmado en la nube que ya no esté en localDb -> pendingDelete persistente
+    for (const knownId of lastSyncedIds[col]) {
+      if (!presentIds.has(knownId)) {
+        if (!pendingDeletes[col].has(knownId)) {
+          pendingDeletes[col].set(knownId, nowTs);
+          detectedDeletes++;
+        }
+        pendingChangedDocs.delete(`${col}::${knownId}`);
+      }
+    }
+  }
+
+  savePendingDeletesToStorage();
+  savePendingChangedDocsToStorage();
+  return detectedDeletes + changedDocsCount;
+}
+
+export function getPendingChangesCount() {
+  ensurePersistentSyncQueuesLoaded();
+  const localDb = getLocalDbSnapshot();
+  const deleteCount = getPendingDeletesCount();
+  const mediaEntries = typeof window.getDirtyMediaEntriesForFirebase === 'function'
+    ? window.getDirtyMediaEntriesForFirebase()
+    : [];
+  let dirtyDocCount = pendingChangedDocs.size;
+
+  if (dirtyDocCount === 0 && localDb) {
+    const uid = getStorageScopeUid();
+    for (const col of COLLECTION_NAMES) {
+      const remoteMap = remoteDocs[col];
+      if (!remoteMap || remoteMap.size === 0) continue;
+      const arr = Array.isArray(localDb[col]) ? localDb[col] : [];
+      for (const item of arr) {
+        const docId = getLocalItemDocId(col, item);
+        if (!docId) continue;
+        const remoteDoc = remoteMap.get(docId);
+        if (!remoteDoc) {
+          dirtyDocCount++;
+        } else if (col !== 'trash') {
+          const serialized = serializeEntity(col, item, uid, docId);
+          const cleanRemote = stripTsFieldsForComparison(remoteDoc);
+          if (serialized && !stableEqual(serialized, cleanRemote)) {
+            dirtyDocCount++;
+          }
+        }
+      }
+    }
+  }
+
+  const total = deleteCount + dirtyDocCount + mediaEntries.length;
+  if (total === 0 && typeof window.hasPendingFirebaseOrMediaSync === 'function' && window.hasPendingFirebaseOrMediaSync()) {
+    return 1;
+  }
+  return total;
+}
+
 function snapshotKnownIdsFromDb(targetDb) {
   if (!targetDb) return;
+  ensurePersistentSyncQueuesLoaded();
   for (const col of COLLECTION_NAMES) {
     lastSyncedIds[col].clear();
     const arr = Array.isArray(targetDb[col]) ? targetDb[col] : [];
@@ -119,6 +411,7 @@ function snapshotKnownIdsFromDb(targetDb) {
       if (id) lastSyncedIds[col].add(id);
     }
   }
+  saveLastSyncedIdsToStorage();
 }
 
 function notifyAppUi() {
@@ -239,15 +532,76 @@ export function handleFirestoreError(error, operationType, path) {
   throw new Error(JSON.stringify(errInfo));
 }
 
+export async function checkRealInternetConnection(timeoutMs = REAL_NET_CHECK_TIMEOUT_MS, forceProbe = false) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    lastRealOnlineState = false;
+    lastRealOnlineCheckedAt = Date.now();
+    return false;
+  }
+  const now = Date.now();
+  if (!forceProbe && inFlightNetCheckPromise) {
+    return inFlightNetCheckPromise;
+  }
+  if (!forceProbe && lastRealOnlineCheckedAt > 0 && (now - lastRealOnlineCheckedAt) < 1200) {
+    return lastRealOnlineState;
+  }
+
+  const runProbe = async () => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => {
+      try { controller.abort(); } catch (e) {}
+    }, Math.max(1000, Number(timeoutMs) || REAL_NET_CHECK_TIMEOUT_MS)) : null;
+
+    try {
+      await fetch(`https://www.gstatic.com/generate_204?netcheck=${Date.now()}`, {
+        method: 'GET',
+        mode: 'no-cors',
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {})
+      });
+      lastRealOnlineState = true;
+      lastRealOnlineCheckedAt = Date.now();
+      return true;
+    } catch (err) {
+      lastRealOnlineState = false;
+      lastRealOnlineCheckedAt = Date.now();
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+      inFlightNetCheckPromise = null;
+    }
+  };
+
+  inFlightNetCheckPromise = runProbe();
+  return inFlightNetCheckPromise;
+}
+
+export function isReallyOnline() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  return lastRealOnlineState;
+}
+
+export function resetRetryBackoff() {
+  retryDelayMs = BASE_RETRY_DELAY_MS;
+  permanentErrorRetryCount = 0;
+  if (retryPushTimer) {
+    clearTimeout(retryPushTimer);
+    retryPushTimer = null;
+  }
+}
+
 async function testConnection() {
-  if (!firestoreDb) return;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (!firestoreDb) return false;
+  const realOnline = await checkRealInternetConnection();
+  if (!realOnline) return false;
   try {
     await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
+    return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('Firestore sin conexión en este momento; trabajando en modo offline local.');
     }
+    return false;
   }
 }
 
@@ -855,10 +1209,15 @@ function computeMaxSyncedTimestampFromRemoteOrDb(localDb = null) {
 
 function seedRemoteMirrorFromLocalDb(localDb, uid) {
   if (!localDb || !uid) return;
+  ensurePersistentSyncQueuesLoaded(uid);
+  const hasSavedSyncedIds = COLLECTION_NAMES.some(col => lastSyncedIds[col].size > 0);
+  if (hasSavedSyncedIds) {
+    reconcileLocalDeletesAgainstSeed(localDb);
+  }
+
   for (const colName of COLLECTION_NAMES) {
     const map = remoteDocs[colName];
     map.clear();
-    lastSyncedIds[colName].clear();
     const arr = Array.isArray(localDb[colName]) ? localDb[colName] : [];
     for (const item of arr) {
       const docId = getLocalItemDocId(colName, item);
@@ -866,10 +1225,32 @@ function seedRemoteMirrorFromLocalDb(localDb, uid) {
       const serialized = serializeEntity(colName, item, uid, docId);
       if (serialized) {
         map.set(docId, serialized);
-        lastSyncedIds[colName].add(docId);
+        if (!hasSavedSyncedIds) {
+          lastSyncedIds[colName].add(docId);
+        }
       }
     }
   }
+  if (!hasSavedSyncedIds) {
+    saveLastSyncedIdsToStorage(uid);
+  }
+}
+
+function reconcileLocalDeletesAgainstSeed(localDb) {
+  if (!localDb) return;
+  const nowTs = Date.now();
+  let changed = false;
+  for (const colName of COLLECTION_NAMES) {
+    const arr = Array.isArray(localDb[colName]) ? localDb[colName] : [];
+    const presentIds = new Set(arr.map(it => getLocalItemDocId(colName, it)).filter(Boolean));
+    for (const knownId of lastSyncedIds[colName]) {
+      if (!presentIds.has(knownId) && !pendingDeletes[colName].has(knownId)) {
+        pendingDeletes[colName].set(knownId, nowTs);
+        changed = true;
+      }
+    }
+  }
+  if (changed) savePendingDeletesToStorage();
 }
 
 function pruneRemoteDocFromTrashEntry(trashEntry) {
@@ -929,12 +1310,23 @@ function clearSubscriptions() {
   remoteDocs.meta = null;
   for (const col of COLLECTION_NAMES) {
     remoteDocs[col].clear();
-    lastSyncedIds[col].clear();
   }
 }
 
 function allInitialSnapshotsReady() {
   return Object.values(initialLoaded).every(Boolean);
+}
+
+function hasPendingLocalWork(localDb = null) {
+  const targetDb = localDb || getLocalDbSnapshot();
+  if (hasPendingDeletes()) return true;
+  if (pendingChangedDocs.size > 0) return true;
+  if (typeof window.hasPendingFirebaseOrMediaSync === 'function' && window.hasPendingFirebaseOrMediaSync()) {
+    return true;
+  }
+  const localRev = Number(targetDb && targetDb._sync && targetDb._sync.rev) || 0;
+  const remoteRev = Number(remoteDocs.meta && remoteDocs.meta.rev) || 0;
+  return localRev > remoteRev && remoteRev >= 0;
 }
 
 function scheduleDebouncedRemoteApply(revToApply, delayMs = 350) {
@@ -953,12 +1345,28 @@ function scheduleDebouncedRemoteApply(revToApply, delayMs = 350) {
 
     lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, revToApply);
     if (syncListenMode === 'delta' && currentUser && currentUser.emailVerified) {
+      if (hasPendingLocalWork()) {
+        await pullIncrementalDeltas(currentUser.uid, getLastDeltaSync(currentUser.uid), {
+          targetRev: revToApply,
+          applyUi: false
+        });
+        const localDb = getLocalDbSnapshot();
+        reconcileLocalAndRemoteCollections(localDb, { showConflictToast: true });
+        await pushLocalDbToFirestore(true);
+        await applyRemoteToLocalApp({ showConflictToast: false });
+        return;
+      }
       await pullIncrementalDeltas(currentUser.uid, getLastDeltaSync(currentUser.uid), {
         targetRev: revToApply,
         applyUi: true
       });
     } else {
-      await applyRemoteToLocalApp();
+      if (hasPendingLocalWork()) {
+        const localDb = getLocalDbSnapshot();
+        reconcileLocalAndRemoteCollections(localDb, { showConflictToast: true });
+        await pushLocalDbToFirestore(true);
+      }
+      await applyRemoteToLocalApp({ showConflictToast: true });
     }
   }, delayMs);
 }
@@ -1018,10 +1426,10 @@ async function pullIncrementalDeltas(uid, sinceTs, opts = {}) {
     }
 
     if (opts.applyUi !== false) {
-      if (targetRev > 0 && typeof window.clearStaleLocalDirtyFlag === 'function') {
+      if (targetRev > 0 && !hasPendingLocalWork() && typeof window.clearStaleLocalDirtyFlag === 'function') {
         window.clearStaleLocalDirtyFlag(targetRev);
       }
-      await applyRemoteToLocalApp();
+      await applyRemoteToLocalApp({ showConflictToast: true });
     }
 
     return { changedCount, maxTs: maxSeenTs };
@@ -1035,7 +1443,10 @@ async function pullIncrementalDeltas(uid, sinceTs, opts = {}) {
 
 async function onInitialDeltaSyncReady(user, metaData, remoteRev, localRev) {
   const uid = user.uid;
+  ensurePersistentSyncQueuesLoaded(uid);
   const localDb = getLocalDbSnapshot();
+  if (localDb) reconcileLocalDeletesAgainstSeed(localDb);
+
   localStorage.setItem(FIREBASE_UID_KEY, uid);
   localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
 
@@ -1047,6 +1458,28 @@ async function onInitialDeltaSyncReady(user, metaData, remoteRev, localRev) {
     return;
   }
 
+  const localHasUnsynced = localRev > remoteRev || hasPendingLocalWork(localDb);
+
+  // Requisito 4: si hay cambios/borrados locales pendientes al abrir o reconectar,
+  // primero traemos los deltas en memoria, resolvemos conflictos por updatedAt, SUBIMOS local y recién después reflejamos en UI.
+  if (localHasUnsynced) {
+    if (remoteRev > 0) {
+      await pullIncrementalDeltas(uid, getLastDeltaSync(uid), {
+        targetRev: remoteRev,
+        applyUi: false
+      });
+      reconcileLocalAndRemoteCollections(localDb, { showConflictToast: true });
+    }
+    if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
+      await window.autoEnqueueUnsyncedLocalMedia();
+    }
+    const pushedOk = await pushLocalDbToFirestore(false);
+    if (pushedOk && remoteRev > localRev) {
+      await applyRemoteToLocalApp({ showConflictToast: false });
+    }
+    return;
+  }
+
   if (remoteRev > localRev) {
     if (typeof window.clearStaleLocalDirtyFlag === 'function') {
       window.clearStaleLocalDirtyFlag(remoteRev);
@@ -1055,22 +1488,6 @@ async function onInitialDeltaSyncReady(user, metaData, remoteRev, localRev) {
       targetRev: remoteRev,
       applyUi: true
     });
-    return;
-  }
-
-  if (localRev > remoteRev) {
-    if (remoteRev > 0) {
-      await pullIncrementalDeltas(uid, getLastDeltaSync(uid), {
-        targetRev: remoteRev,
-        applyUi: false
-      });
-      mergeLocalAndRemoteIntoLocalDb(localDb);
-      snapshotKnownIdsFromDb(localDb);
-    }
-    if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
-      await window.autoEnqueueUnsyncedLocalMedia();
-    }
-    await pushLocalDbToFirestore(false);
     return;
   }
 
@@ -1100,7 +1517,10 @@ async function onInitialSnapshotsComplete(options = {}) {
 
   const forceFull = Boolean(options && options.forceFull);
   const uid = currentUser.uid;
+  ensurePersistentSyncQueuesLoaded(uid);
   const localDb = getLocalDbSnapshot();
+  if (localDb) reconcileLocalDeletesAgainstSeed(localDb);
+
   const localHasData = hasAnyRecordsInDb(localDb);
   const remoteHasData = hasAnyRecordsInRemote();
   const prevFbUid = localStorage.getItem(FIREBASE_UID_KEY) || '';
@@ -1108,6 +1528,7 @@ async function onInitialSnapshotsComplete(options = {}) {
 
   const remoteRev = Number(remoteDocs.meta && remoteDocs.meta.rev) || 0;
   const localRev = Number(localDb && localDb._sync && localDb._sync.rev) || 0;
+  const localHasUnsynced = localRev > remoteRev || hasPendingLocalWork(localDb);
 
   lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, remoteRev);
 
@@ -1123,10 +1544,19 @@ async function onInitialSnapshotsComplete(options = {}) {
   };
 
   if (forceFull && remoteHasData) {
+    if (localHasUnsynced) {
+      reconcileLocalAndRemoteCollections(localDb, { showConflictToast: true });
+      const pushedOk = await pushLocalDbToFirestore(false);
+      await applyRemoteToLocalApp({ showConflictToast: false });
+      localStorage.setItem(FIREBASE_UID_KEY, uid);
+      localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
+      finishFullSession(pushedOk);
+      return;
+    }
     if (typeof window.clearStaleLocalDirtyFlag === 'function') {
       window.clearStaleLocalDirtyFlag(remoteRev);
     }
-    await applyRemoteToLocalApp();
+    await applyRemoteToLocalApp({ showConflictToast: true });
     localStorage.setItem(FIREBASE_UID_KEY, uid);
     localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
     finishFullSession(true);
@@ -1149,33 +1579,37 @@ async function onInitialSnapshotsComplete(options = {}) {
   }
 
   // 2. La nube tiene datos y el dispositivo local no tiene nada
-  if (remoteHasData && !localHasData) {
+  if (remoteHasData && !localHasData && !hasPendingDeletes()) {
     if (typeof window.clearStaleLocalDirtyFlag === 'function') {
       window.clearStaleLocalDirtyFlag(remoteRev);
     }
-    await applyRemoteToLocalApp();
+    await applyRemoteToLocalApp({ showConflictToast: false });
     localStorage.setItem(FIREBASE_UID_KEY, uid);
     localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
     finishFullSession(true);
     return;
   }
 
-  // 3. Ambos tienen datos: comparación de revisiones para evitar que un flag viejo bloquee la descarga limpia
-  if (remoteHasData && localHasData) {
-    // 3a. Si la nube es estrictamente más reciente que la base local, la nube manda
-    if (remoteRev > localRev) {
-      if (typeof window.clearStaleLocalDirtyFlag === 'function') {
-        window.clearStaleLocalDirtyFlag(remoteRev);
+  // 3. Ambos tienen datos o hay borrados locales pendientes
+  if (remoteHasData && (localHasData || hasPendingDeletes())) {
+    if (localHasUnsynced) {
+      // Subir cambios/borrados locales ANTES de pisar la pantalla con el snapshot remoto
+      reconcileLocalAndRemoteCollections(localDb, { showConflictToast: true });
+      if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
+        await window.autoEnqueueUnsyncedLocalMedia();
       }
-      await applyRemoteToLocalApp();
+      const pushedOk = await pushLocalDbToFirestore(false);
+      await applyRemoteToLocalApp({ showConflictToast: false });
       localStorage.setItem(FIREBASE_UID_KEY, uid);
       localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
-      finishFullSession(true);
+      if (pushedOk && !alreadyBootstrapped && typeof window.showToast === 'function') {
+        window.showToast('☁️ Datos combinados y sincronizados con Firebase ✓');
+      }
+      finishFullSession(pushedOk);
       return;
     }
 
-    // 3b. Si la nube y local están en la misma revisión
-    if (remoteRev === localRev) {
+    if (remoteRev >= localRev) {
       const hasRealUnsyncedMedia = typeof window.hasRealUnsyncedMediaForFirebase === 'function'
         ? window.hasRealUnsyncedMediaForFirebase()
         : false;
@@ -1191,27 +1625,12 @@ async function onInitialSnapshotsComplete(options = {}) {
       if (typeof window.clearStaleLocalDirtyFlag === 'function') {
         window.clearStaleLocalDirtyFlag(remoteRev);
       }
-      await applyRemoteToLocalApp();
+      await applyRemoteToLocalApp({ showConflictToast: true });
       localStorage.setItem(FIREBASE_UID_KEY, uid);
       localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
       finishFullSession(true);
       return;
     }
-
-    // 3c. localRev > remoteRev: este dispositivo tiene cambios locales pendientes más nuevos que la nube
-    mergeLocalAndRemoteIntoLocalDb(localDb);
-    snapshotKnownIdsFromDb(localDb);
-    if (typeof window.autoEnqueueUnsyncedLocalMedia === 'function') {
-      await window.autoEnqueueUnsyncedLocalMedia();
-    }
-    const pushedOk = await pushLocalDbToFirestore(false);
-    localStorage.setItem(FIREBASE_UID_KEY, uid);
-    localStorage.setItem(FIREBASE_BOOTSTRAP_KEY, '1');
-    if (pushedOk && !alreadyBootstrapped && typeof window.showToast === 'function') {
-      window.showToast('☁️ Datos combinados y sincronizados con Firebase ✓');
-    }
-    finishFullSession(pushedOk);
-    return;
   }
 
   // 4. Ambos vacíos
@@ -1227,42 +1646,183 @@ async function onInitialSnapshotsComplete(options = {}) {
   finishFullSession(true);
 }
 
-function mergeLocalAndRemoteIntoLocalDb(localDb) {
-  if (!localDb) return;
+function buildRemoteTrashedTargetSet() {
+  const trashedTargets = new Map();
+  const typeToCol = {
+    CLIENT: 'clients',
+    PRODUCT: 'inv',
+    TASK: 'tasks',
+    MOVEMENT: 'movs',
+    ORDER: 'orders',
+    INVOICE: 'invoices'
+  };
+  remoteDocs.trash.forEach((tr) => {
+    const col = typeToCol[String(tr && tr.type || '').toUpperCase()];
+    if (!col || !tr.data || typeof tr.data !== 'object') return;
+    const id = getLocalItemDocId(col, tr.data);
+    if (!id) return;
+    const prevTs = trashedTargets.get(`${col}::${id}`) || 0;
+    const delTs = Number(tr.deletedAt) || 0;
+    if (delTs >= prevTs) trashedTargets.set(`${col}::${id}`, delTs);
+  });
+  return trashedTargets;
+}
+
+function reconcileLocalAndRemoteCollections(localDb, options = {}) {
+  if (!localDb || typeof localDb !== 'object') return { remoteWonConflicts: [], localWonConflicts: [] };
+  ensurePersistentSyncQueuesLoaded();
+
+  const showConflictToast = Boolean(options && options.showConflictToast);
+  const myDevice = getMyDeviceId();
+  const remoteDevice = String(remoteDocs.meta && remoteDocs.meta.deviceId || '').trim();
+  const fromAnotherDevice = Boolean(remoteDevice && remoteDevice !== myDevice);
+  const trashedTargets = buildRemoteTrashedTargetSet();
+  const remoteWonConflicts = [];
+  const localWonConflicts = [];
+
   for (const col of COLLECTION_NAMES) {
     const localArr = Array.isArray(localDb[col]) ? localDb[col] : [];
     const byId = new Map();
-    remoteDocs[col].forEach((docData, docId) => {
-      byId.set(docId, stripTsFieldsForComparison(docData));
-    });
-    for (const item of localArr) {
-      const docId = getLocalItemDocId(col, item);
+    const localProcessedIds = new Set();
+
+    for (const localItem of localArr) {
+      const docId = getLocalItemDocId(col, localItem);
       if (!docId) continue;
-      const existingRemote = byId.get(docId);
-      if (!existingRemote) {
-        byId.set(docId, item);
-      } else {
-        const localTs = Number(item.updatedAt) || Number(item.deletedAt) || Number(item.createdAt) || 0;
-        const remoteTs = Number(existingRemote.updatedAt) || Number(existingRemote.deletedAt) || Number(existingRemote.createdAt) || 0;
-        if (localTs >= remoteTs) {
-          byId.set(docId, item);
+      localProcessedIds.add(docId);
+
+      // Si está en pendingDeletes, respetar el borrado local salvo edición remota posterior
+      const pendingDelTs = pendingDeletes[col].get(docId) || 0;
+      const remoteDoc = remoteDocs[col].get(docId);
+      const localTs = getRecordTs(col, localItem);
+      const remoteTs = getRecordTs(col, remoteDoc);
+      const docKey = `${col}::${docId}`;
+      const wasEditedLocally = pendingChangedDocs.has(docKey);
+
+      if (pendingDelTs > 0) {
+        if (remoteDoc && remoteTs > pendingDelTs) {
+          pendingDeletes[col].delete(docId);
+          byId.set(docId, stripTsFieldsForComparison(remoteDoc));
+          remoteWonConflicts.push(getHumanRecordLabel(col, remoteDoc));
         }
+        continue;
+      }
+
+      if (!remoteDoc) {
+        const trashedAt = trashedTargets.get(docKey) || 0;
+        if (trashedAt > 0 && trashedAt >= localTs) {
+          continue;
+        }
+        byId.set(docId, localItem);
+        continue;
+      }
+
+      // Ambos dispositivos tienen versión de este mismo docId -> gana el updatedAt más reciente
+      if (remoteTs > localTs) {
+        byId.set(docId, stripTsFieldsForComparison(remoteDoc));
+        if (wasEditedLocally && localTs > 0) {
+          remoteWonConflicts.push(getHumanRecordLabel(col, remoteDoc));
+        } else if (fromAnotherDevice && !wasEditedLocally && localTs > 0) {
+          remoteWonConflicts.push(getHumanRecordLabel(col, remoteDoc));
+        }
+        pendingChangedDocs.delete(docKey);
+      } else if (localTs > remoteTs) {
+        byId.set(docId, localItem);
+        if (wasEditedLocally && remoteTs > 0 && fromAnotherDevice) {
+          localWonConflicts.push(getHumanRecordLabel(col, localItem));
+        }
+      } else {
+        // Mismo timestamp exacto: usar local si tenía cambio pendiente, si no remoto
+        byId.set(docId, wasEditedLocally ? localItem : stripTsFieldsForComparison(remoteDoc));
       }
     }
+
+    // Agregar documentos remotos que no estaban en local (salvo los que este dispositivo borró offline)
+    remoteDocs[col].forEach((remoteDoc, docId) => {
+      if (localProcessedIds.has(docId)) return;
+      const pendingDelTs = pendingDeletes[col].get(docId) || 0;
+      const remoteTs = getRecordTs(col, remoteDoc);
+      if (pendingDelTs > 0) {
+        if (remoteTs > pendingDelTs) {
+          pendingDeletes[col].delete(docId);
+          byId.set(docId, stripTsFieldsForComparison(remoteDoc));
+          remoteWonConflicts.push(getHumanRecordLabel(col, remoteDoc));
+        }
+        return;
+      }
+      byId.set(docId, stripTsFieldsForComparison(remoteDoc));
+    });
+
     localDb[col] = sortCollectionDocsForApp(col, Array.from(byId.values()));
   }
+
+  savePendingDeletesToStorage();
+  savePendingChangedDocsToStorage();
+
+  if (showConflictToast && typeof window.showToast === 'function') {
+    if (remoteWonConflicts.length === 1) {
+      window.showToast(`📲 Actualizado desde otro dispositivo: ${remoteWonConflicts[0]}`);
+    } else if (remoteWonConflicts.length > 1) {
+      const sample = remoteWonConflicts.slice(0, 2).join(', ');
+      window.showToast(`📲 ${remoteWonConflicts.length} registros actualizados desde otro dispositivo (${sample})`);
+    } else if (localWonConflicts.length > 0) {
+      window.showToast(`📲 Conflicto resuelto: se mantuvo tu edición más reciente (${localWonConflicts[0]})`);
+    }
+  }
+
+  return { remoteWonConflicts, localWonConflicts };
 }
 
-async function applyRemoteToLocalApp() {
-  const mergedRemote = buildRemoteDbObject();
-  const remoteRev = Number(mergedRemote?._sync?.rev) || Number(remoteDocs.meta?.rev) || 0;
+function mergeLocalAndRemoteIntoLocalDb(localDb, options = {}) {
+  return reconcileLocalAndRemoteCollections(localDb, {
+    showConflictToast: options.showConflictToast !== false
+  });
+}
+
+async function applyRemoteToLocalApp(options = {}) {
+  const localDb = getLocalDbSnapshot();
+  let mergedRemote;
+  if (localDb && typeof localDb === 'object') {
+    mergedRemote = {
+      ...localDb,
+      clients: Array.isArray(localDb.clients) ? [...localDb.clients] : [],
+      movs: Array.isArray(localDb.movs) ? [...localDb.movs] : [],
+      inv: Array.isArray(localDb.inv) ? [...localDb.inv] : [],
+      orders: Array.isArray(localDb.orders) ? [...localDb.orders] : [],
+      tasks: Array.isArray(localDb.tasks) ? [...localDb.tasks] : [],
+      invoices: Array.isArray(localDb.invoices) ? [...localDb.invoices] : [],
+      trash: Array.isArray(localDb.trash) ? [...localDb.trash] : []
+    };
+    reconcileLocalAndRemoteCollections(mergedRemote, {
+      showConflictToast: options.showConflictToast !== false
+    });
+    const meta = remoteDocs.meta || {};
+    mergedRemote._sync = {
+      rev: Math.max(Number(localDb?._sync?.rev) || 0, Number(meta.rev) || 0),
+      deviceId: meta.deviceId || localDb?._sync?.deviceId || '',
+      updatedAt: meta.updatedAtIso || localDb?._sync?.updatedAt || ''
+    };
+    mergedRemote._media = {
+      version: 1,
+      shards: [],
+      items: sanitizeMediaItemsMap({
+        ...(localDb?._media?.items || {}),
+        ...(meta.mediaItems || {})
+      })
+    };
+  } else {
+    mergedRemote = buildRemoteDbObject();
+  }
+
+  const remoteRev = Number(remoteDocs.meta?.rev) || Number(mergedRemote?._sync?.rev) || 0;
   if (remoteRev > 0) {
     lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, remoteRev);
   }
   if (typeof window.applyRemoteDbFromFirebase === 'function') {
     await window.applyRemoteDbFromFirebase(mergedRemote);
   }
-  snapshotKnownIdsFromDb(mergedRemote);
+  if (!hasPendingDeletes() && pendingChangedDocs.size === 0) {
+    snapshotKnownIdsFromDb(mergedRemote);
+  }
   notifyAppUi();
 }
 
@@ -1282,13 +1842,16 @@ function attachRealtimeListeners(user, options = {}) {
   }
 
   const uid = user.uid;
+  ensurePersistentSyncQueuesLoaded(uid);
   const localDb = getLocalDbSnapshot();
+  if (localDb) reconcileLocalDeletesAgainstSeed(localDb);
+
   const localHasData = hasAnyRecordsInDb(localDb);
   const lastDeltaSync = getLastDeltaSync(uid);
-  const useDeltaMode = !forceFull && localHasData && lastDeltaSync > 0;
+  const useDeltaMode = !forceFull && (localHasData || hasPendingDeletes()) && lastDeltaSync > 0;
 
   syncListenMode = useDeltaMode ? 'delta' : 'full';
-  if (useDeltaMode) {
+  if (useDeltaMode && localDb) {
     seedRemoteMirrorFromLocalDb(localDb, uid);
   }
 
@@ -1463,12 +2026,13 @@ export async function pushLocalDbToFirestore(isAuto = true) {
     return false;
   }
 
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+  const realOnline = await checkRealInternetConnection();
+  if (!realOnline) {
     if (typeof window.onFirebaseRuntimeError === 'function') {
       window.onFirebaseRuntimeError({
         kind: 'offline',
         code: 'offline',
-        message: 'Sin conexión a internet. Los cambios están guardados en este dispositivo y se subirán al reconectar.',
+        message: 'Sin internet real · Guardado local seguro',
         upgradeLink: ''
       });
     }
@@ -1487,16 +2051,15 @@ export async function pushLocalDbToFirestore(isAuto = true) {
   }
 
   if (!isAuto) {
-    permanentErrorRetryCount = 0;
-    retryDelayMs = 4000;
-    if (retryPushTimer) {
-      clearTimeout(retryPushTimer);
-      retryPushTimer = null;
-    }
+    resetRetryBackoff();
   }
 
   const localDb = getLocalDbSnapshot();
   if (!localDb) return false;
+
+  const uid = currentUser.uid;
+  ensurePersistentSyncQueuesLoaded(uid);
+  reconcileLocalDeletesAgainstSeed(localDb);
 
   isPushingBatch = true;
   suppressSnapshotApply = true;
@@ -1504,7 +2067,6 @@ export async function pushLocalDbToFirestore(isAuto = true) {
     window.onFirebasePushStart();
   }
 
-  const uid = currentUser.uid;
   let success = false;
 
   try {
@@ -1626,7 +2188,7 @@ export async function pushLocalDbToFirestore(isAuto = true) {
 
       const remoteMap = remoteDocs[colName];
 
-      // Creates & Updates
+      // Creates & Updates (con comparación updatedAt para nunca pisar un remoto más reciente)
       for (const [docId, serialized] of localById.entries()) {
         const existingRemote = remoteMap.get(docId);
         const docPath = `users/${uid}/${colName}/${docId}`;
@@ -1659,7 +2221,13 @@ export async function pushLocalDbToFirestore(isAuto = true) {
             serialized
           });
         } else if (colName !== 'trash') {
-          // Trash is write-once immutable; only diff non-trash docs
+          const remoteTs = Number(existingRemote.updatedAt) || Number(existingRemote.createdAt) || 0;
+          const localTs = Number(serialized.updatedAt) || Number(serialized.createdAt) || 0;
+          if (remoteTs > localTs && pendingChangedDocs.has(`${colName}::${docId}`)) {
+            // El registro remoto es más reciente -> no lo pisamos
+            continue;
+          }
+
           // Preservar createdAt inmutable del documento remoto si existe para no violar affectedKeys()
           if (
             colName !== 'inv' &&
@@ -1671,8 +2239,8 @@ export async function pushLocalDbToFirestore(isAuto = true) {
           }
 
           const cleanRemote = stripTsFieldsForComparison(existingRemote);
-          if (!stableEqual(serialized, cleanRemote)) {
-            const minNextTs = Math.max(Number(existingRemote.updatedAt) || 0, lastKnownDeltaTs);
+          if (!stableEqual(serialized, cleanRemote) || pendingChangedDocs.has(`${colName}::${docId}`)) {
+            const minNextTs = Math.max(remoteTs, lastKnownDeltaTs);
             if ((Number(serialized.updatedAt) || 0) <= minNextTs) {
               serialized.updatedAt = Math.max(pushNowTs, minNextTs + 1);
               const rawIt = rawItemById.get(docId);
@@ -1715,9 +2283,14 @@ export async function pushLocalDbToFirestore(isAuto = true) {
         }
       }
 
-      // Deletes (only delete remote docs that this device previously synced/knew about)
-      for (const docId of remoteMap.keys()) {
-        if (!localById.has(docId) && lastSyncedIds[colName].has(docId)) {
+      // Deletes: unir los detectados en remoteMap + los persistidos en pendingDeletes (incluso si la app se cerró offline)
+      const deleteCandidates = new Set([
+        ...remoteMap.keys(),
+        ...pendingDeletes[colName].keys()
+      ]);
+      for (const docId of deleteCandidates) {
+        const isQueuedPendingDelete = pendingDeletes[colName].has(docId);
+        if (!localById.has(docId) && (isQueuedPendingDelete || lastSyncedIds[colName].has(docId))) {
           const docPath = `users/${uid}/${colName}/${docId}`;
           batchOps.push({
             type: 'delete',
@@ -1734,7 +2307,7 @@ export async function pushLocalDbToFirestore(isAuto = true) {
       const localArr = Array.isArray(localDb[colName]) ? localDb[colName] : [];
       const localIds = new Set(localArr.map(it => getLocalItemDocId(colName, it)).filter(Boolean));
       for (const remoteId of remoteDocs[colName].keys()) {
-        if (!localIds.has(remoteId) && !lastSyncedIds[colName].has(remoteId)) {
+        if (!localIds.has(remoteId) && !lastSyncedIds[colName].has(remoteId) && !pendingDeletes[colName].has(remoteId)) {
           return true;
         }
       }
@@ -1789,11 +2362,14 @@ export async function pushLocalDbToFirestore(isAuto = true) {
 
       const batchResult = await commitOperationsInBatches(batchOps);
 
-      // Update local mirror of remoteDocs only for ops that actually succeeded
+      // Solo limpiamos pendingDeletes y actualizamos lastSyncedIds para operaciones CONFIRMADAS por Firestore
       for (const op of batchResult.succeededOps) {
         if (op.colName && op.docId) {
           if (op.type === 'delete') {
             remoteDocs[op.colName].delete(op.docId);
+            pendingDeletes[op.colName].delete(op.docId);
+            lastSyncedIds[op.colName].delete(op.docId);
+            pendingChangedDocs.delete(`${op.colName}::${op.docId}`);
           } else if (op.serialized) {
             const prevRemote = remoteDocs[op.colName].get(op.docId);
             remoteDocs[op.colName].set(op.docId, {
@@ -1801,9 +2377,15 @@ export async function pushLocalDbToFirestore(isAuto = true) {
               fsCreatedAt: (prevRemote && prevRemote.fsCreatedAt) ? prevRemote.fsCreatedAt : new Date(),
               fsUpdatedAt: new Date()
             });
+            pendingDeletes[op.colName].delete(op.docId);
+            lastSyncedIds[op.colName].add(op.docId);
+            pendingChangedDocs.delete(`${op.colName}::${op.docId}`);
           }
         }
       }
+      savePendingDeletesToStorage(uid);
+      saveLastSyncedIdsToStorage(uid);
+      savePendingChangedDocsToStorage(uid);
 
       if (batchResult.globalError) {
         handleFirestoreError(batchResult.globalError, OperationType.WRITE, 'batch');
@@ -1816,19 +2398,15 @@ export async function pushLocalDbToFirestore(isAuto = true) {
       }
     }
 
-    snapshotKnownIdsFromDb(localDb);
+    if (!hasPendingDeletes()) {
+      snapshotKnownIdsFromDb(localDb);
+    }
 
     if (hasRemoteAdditionsToPull) {
-      await applyRemoteToLocalApp();
+      await applyRemoteToLocalApp({ showConflictToast: true });
     }
 
-    retryDelayMs = 4000;
-    permanentErrorRetryCount = 0;
-    if (retryPushTimer) {
-      clearTimeout(retryPushTimer);
-      retryPushTimer = null;
-    }
-
+    resetRetryBackoff();
     lastAppliedRemoteRev = Math.max(lastAppliedRemoteRev, revBeforeSend);
     const maxSyncedTs = computeMaxSyncedTimestampFromRemoteOrDb(localDb);
     if (maxSyncedTs > 0) {
@@ -1875,7 +2453,7 @@ export async function pushLocalDbToFirestore(isAuto = true) {
     notifyAppUi();
     if (queuedPushAfterFinish) {
       queuedPushAfterFinish = false;
-      setTimeout(() => { pushLocalDbToFirestore(true); }, 80);
+      setTimeout(() => { pushLocalDbToFirestore(true); }, 100);
     }
   }
 
@@ -1933,8 +2511,13 @@ function scheduleRetryPush(classified = null) {
 
   const delay = retryDelayMs;
   retryDelayMs = Math.min(60000, Math.round(retryDelayMs * 1.5));
-  retryPushTimer = setTimeout(() => {
+  retryPushTimer = setTimeout(async () => {
     retryPushTimer = null;
+    const realOnline = await checkRealInternetConnection();
+    if (!realOnline) {
+      notifyAppUi();
+      return;
+    }
     pushLocalDbToFirestore(true);
   }, delay);
 }
@@ -2039,13 +2622,98 @@ export async function signOutGoogle() {
   notifyAppUi();
 }
 
+export async function resumeSyncOnConnectivity(source = 'online') {
+  if (inFlightResumePromise) return inFlightResumePromise;
+  const now = Date.now();
+  if ((now - lastResumeRunAt) < 900 && !isPushingBatch) {
+    // Cooldown breve para evitar ráfagas online + focus + visibilitychange en el mismo segundo
+  }
+  inFlightResumePromise = (async () => {
+    lastResumeRunAt = Date.now();
+    const realOnline = await checkRealInternetConnection(REAL_NET_CHECK_TIMEOUT_MS, true);
+    if (!realOnline) {
+      if (typeof window.onFirebaseRuntimeError === 'function') {
+        window.onFirebaseRuntimeError({
+          kind: 'offline',
+          code: 'offline',
+          message: 'Sin internet real · Guardado local seguro',
+          upgradeLink: ''
+        });
+      }
+      notifyAppUi();
+      return false;
+    }
+
+    resetRetryBackoff();
+    if (!currentUser || !currentUser.emailVerified) {
+      notifyAppUi();
+      return false;
+    }
+
+    if (!workspaceReady) {
+      try {
+        await ensureWorkspaceDoc(currentUser, 0);
+        attachRealtimeListeners(currentUser);
+      } catch (e) {}
+    }
+
+    const localDb = getLocalDbSnapshot();
+    if (localDb) reconcileLocalDeletesAgainstSeed(localDb);
+
+    // 1. Subir primero cambios y borrados locales pendientes ANTES de aplicar remotos
+    if (hasPendingLocalWork(localDb)) {
+      const pushed = await pushLocalDbToFirestore(true);
+      if (!pushed) return false;
+    }
+
+    // 2. Verificar si hay novedades remotas más nuevas
+    if (syncListenMode === 'delta') {
+      try {
+        const metaSnap = await getDoc(doc(firestoreDb, 'users', currentUser.uid, 'meta', 'syncState'));
+        const metaData = metaSnap.exists() ? metaSnap.data() : null;
+        remoteDocs.meta = metaData;
+        const remoteRev = Number(metaData && metaData.rev) || 0;
+        const curLocalRev = Number(getLocalDbSnapshot()?._sync?.rev) || 0;
+        if (metaData && remoteRev > curLocalRev && remoteRev > lastAppliedRemoteRev) {
+          await pullIncrementalDeltas(currentUser.uid, getLastDeltaSync(currentUser.uid), {
+            targetRev: remoteRev,
+            applyUi: true
+          });
+        }
+      } catch (e) {}
+    }
+    notifyAppUi();
+    return true;
+  })().finally(() => {
+    inFlightResumePromise = null;
+  });
+
+  return inFlightResumePromise;
+}
+
 export async function forceSyncNow() {
   await init();
+  const realOnline = await checkRealInternetConnection(REAL_NET_CHECK_TIMEOUT_MS, true);
+  if (!realOnline) {
+    if (typeof window.onFirebaseRuntimeError === 'function') {
+      window.onFirebaseRuntimeError({
+        kind: 'offline',
+        code: 'offline',
+        message: 'Sin internet real · Guardado local seguro',
+        upgradeLink: ''
+      });
+    }
+    notifyAppUi();
+    return false;
+  }
   if (!currentUser || !currentUser.emailVerified) {
     return false;
   }
+  resetRetryBackoff();
   const uid = currentUser.uid;
+  ensurePersistentSyncQueuesLoaded(uid);
   const localDb = getLocalDbSnapshot();
+  if (localDb) reconcileLocalDeletesAgainstSeed(localDb);
   const localRev = Number(localDb && localDb._sync && localDb._sync.rev) || 0;
 
   if (syncListenMode === 'delta') {
@@ -2055,12 +2723,21 @@ export async function forceSyncNow() {
       remoteDocs.meta = metaData;
       const remoteRev = Number(metaData && metaData.rev) || 0;
 
+      if (hasPendingLocalWork(localDb) || localRev > remoteRev) {
+        if (metaData && remoteRev > 0) {
+          await pullIncrementalDeltas(uid, getLastDeltaSync(uid), { targetRev: remoteRev, applyUi: false });
+          reconcileLocalAndRemoteCollections(localDb, { showConflictToast: true });
+        }
+        const pushed = await pushLocalDbToFirestore(false);
+        if (pushed && remoteRev > localRev) {
+          await applyRemoteToLocalApp({ showConflictToast: false });
+        }
+        return pushed;
+      }
+
       if (metaData && remoteRev > localRev) {
         await pullIncrementalDeltas(uid, getLastDeltaSync(uid), { targetRev: remoteRev, applyUi: true });
         return true;
-      }
-      if (localRev > remoteRev || (typeof window.hasPendingFirebaseOrMediaSync === 'function' && window.hasPendingFirebaseOrMediaSync())) {
-        return await pushLocalDbToFirestore(false);
       }
       if (metaData && remoteRev === localRev) {
         if (typeof window.clearStaleLocalDirtyFlag === 'function') {
@@ -2081,17 +2758,21 @@ export async function forceSyncNow() {
   const remoteHasData = hasAnyRecordsInRemote();
   const remoteRev = Number(remoteDocs.meta && remoteDocs.meta.rev) || 0;
 
-  // Si la nube tiene datos y es igual o más reciente, descargamos limpiamente
-  // evitando que flags viejos bloqueen la aplicación de los datos más recientes
+  if (hasPendingLocalWork(localDb) || localRev > remoteRev) {
+    if (remoteHasData) reconcileLocalAndRemoteCollections(localDb, { showConflictToast: true });
+    const pushed = await pushLocalDbToFirestore(false);
+    if (pushed && remoteHasData) await applyRemoteToLocalApp({ showConflictToast: false });
+    return pushed;
+  }
+
   if (remoteHasData && remoteRev >= localRev) {
     if (typeof window.clearStaleLocalDirtyFlag === 'function') {
       window.clearStaleLocalDirtyFlag(remoteRev);
     }
-    await applyRemoteToLocalApp();
+    await applyRemoteToLocalApp({ showConflictToast: true });
     return true;
   }
 
-  // Si este dispositivo tiene cambios locales estrictamente más recientes o la nube está vacía, subimos
   return await pushLocalDbToFirestore(false);
 }
 
@@ -2100,9 +2781,11 @@ export async function redownloadAllFromCloud() {
   if (!currentUser || !currentUser.emailVerified) {
     return false;
   }
+  const realOnline = await checkRealInternetConnection(REAL_NET_CHECK_TIMEOUT_MS, true);
+  if (!realOnline) return false;
   const uid = currentUser.uid;
   clearLastDeltaSync(uid);
-  if (typeof window.clearStaleLocalDirtyFlag === 'function') {
+  if (!hasPendingLocalWork() && typeof window.clearStaleLocalDirtyFlag === 'function') {
     window.clearStaleLocalDirtyFlag(0);
   }
   return await new Promise((resolve) => {
@@ -2121,6 +2804,7 @@ export async function redownloadAllFromCloud() {
 }
 
 export function getPublicStatus() {
+  ensurePersistentSyncQueuesLoaded();
   return {
     initialized: Boolean(firestoreDb),
     signedIn: Boolean(currentUser && currentUser.emailVerified),
@@ -2130,13 +2814,17 @@ export function getPublicStatus() {
     projectId: firebaseConfig ? firebaseConfig.projectId : '',
     databaseId: firebaseConfig ? firebaseConfig.firestoreDatabaseId : '',
     isPushing: isPushingBatch,
-    reconciled: hasReconciledSession
+    reconciled: hasReconciledSession,
+    realOnline: isReallyOnline(),
+    pendingDeletesCount: getPendingDeletesCount(),
+    pendingChangesCount: getPendingChangesCount()
   };
 }
 
 export function init() {
   if (initPromise) return initPromise;
   initPromise = (async () => {
+    ensurePersistentSyncQueuesLoaded();
     const res = await fetch('./firebase-applet-config.json', { cache: 'no-store' });
     if (!res.ok) throw new Error('No se pudo cargar firebase-applet-config.json');
     firebaseConfig = await res.json();
@@ -2170,6 +2858,7 @@ export function init() {
     onAuthStateChanged(auth, async (user) => {
       currentUser = user || null;
       if (currentUser && currentUser.emailVerified) {
+        ensurePersistentSyncQueuesLoaded(currentUser.uid);
         try {
           await ensureWorkspaceDoc(currentUser, 0);
           attachRealtimeListeners(currentUser);
@@ -2197,11 +2886,19 @@ export function init() {
 
 export async function retryNow() {
   await init();
-  permanentErrorRetryCount = 0;
-  retryDelayMs = 4000;
-  if (retryPushTimer) {
-    clearTimeout(retryPushTimer);
-    retryPushTimer = null;
+  resetRetryBackoff();
+  const realOnline = await checkRealInternetConnection(REAL_NET_CHECK_TIMEOUT_MS, true);
+  if (!realOnline) {
+    if (typeof window.onFirebaseRuntimeError === 'function') {
+      window.onFirebaseRuntimeError({
+        kind: 'offline',
+        code: 'offline',
+        message: 'Sin internet real · Guardado local seguro',
+        upgradeLink: ''
+      });
+    }
+    notifyAppUi();
+    return false;
   }
   if (!currentUser) return false;
   if (!currentUser.emailVerified) {
@@ -2237,7 +2934,16 @@ window.RapibarbeFirebase = {
   redownloadAllFromCloud,
   fetchMediaDocFromFirestore,
   mediaKeyToDocId,
-  getStatus: getPublicStatus
+  getStatus: getPublicStatus,
+  checkRealInternetConnection,
+  isReallyOnline,
+  resetRetryBackoff,
+  resumeSyncOnConnectivity,
+  queueDelete: queuePendingDelete,
+  syncLocalDiff,
+  getPendingDeletesCount,
+  getPendingChangesCount,
+  hasPendingDeletes
 };
 
 init().catch((err) => {
