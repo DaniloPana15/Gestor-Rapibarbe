@@ -497,6 +497,10 @@ function escapeAttr(str) {
     .replace(/>/g, '&gt;');
 }
 
+function escapeHtml(str) {
+  return escapeAttr(str);
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   loadConfig();
   applyMagicLinkFromUrl();
@@ -3122,7 +3126,7 @@ function setSyncStatus(text, stateOrIsCloud, showRetryBtn = false) {
   } else if (stateOrIsCloud === 'error') {
     dotClass = 'dot-error';
   }
-  const safeText = escapeHtml(String(text || ''));
+  const safeText = escapeAttr(String(text || ''));
   const retryMarkup = showRetryBtn
     ? ' <button type="button" class="sync-inline-retry-btn" onclick="retryFirebaseSyncNow()">Reintentar ahora</button>'
     : '';
@@ -18818,9 +18822,22 @@ async function triggerPwaInstall() {
 
 function registerPwaServiceWorker() {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
-  navigator.serviceWorker.register('./sw.js', { scope: './' }).catch((err) => {
-    console.warn('No se pudo registrar el Service Worker PWA:', err);
-  });
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let reloadedOnUpdate = false;
+  if (hadController) {
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloadedOnUpdate) return;
+      reloadedOnUpdate = true;
+      window.location.reload();
+    });
+  }
+  navigator.serviceWorker.register('./sw.js', { scope: './' })
+    .then((reg) => {
+      try { reg.update(); } catch (e) {}
+    })
+    .catch((err) => {
+      console.warn('No se pudo registrar el Service Worker PWA:', err);
+    });
 }
 
 function updateOfflineBanner() {

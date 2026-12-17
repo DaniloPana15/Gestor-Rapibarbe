@@ -2171,6 +2171,11 @@
   </div>
 
   <div id="toast" class="toast"></div>
+  <script>
+    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.getRegistration('./').then(function (reg) { if (reg) reg.update(); }).catch(function () {});
+    }
+  </script>
   <script type="module" src="./firebase-sync.js"></script>
   <script src="script.js"></script>
 </body>
