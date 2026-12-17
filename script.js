@@ -45,10 +45,17 @@ let idbMainSaveTimer = null;
 let idbMainSaveInFlight = Promise.resolve(true);
 
 const LIST_PAGE_SIZE = 50;
-const SEARCH_DEBOUNCE_MS = 150;
+const SEARCH_DEBOUNCE_MS = 180;
 let movsDisplayLimit = LIST_PAGE_SIZE;
 let invDisplayLimit = LIST_PAGE_SIZE;
 const searchDebounceTimers = {};
+const productSearchDebounceTimers = {};
+let lastInvViewportIsMobile = typeof window !== 'undefined' ? window.innerWidth <= 768 : false;
+let lastZoneDropdownSignature = '';
+let unifiedOpsCache = null;
+let unifiedOpsCacheVersion = 0;
+let unifiedOpsBuiltVersion = -1;
+let unifiedOpsCacheLen = -1;
 let deferredPwaInstallPrompt = null;
 
 // Índices en memoria O(1) para respuestas instantáneas en búsquedas y saldos
@@ -598,6 +605,13 @@ window.addEventListener('resize', () => {
   if (dock && sessionStorage.getItem('rapibarbe_unlocked') === '1') {
     dock.style.display = window.innerWidth <= 960 ? 'flex' : 'none';
   }
+  const nowInvMobile = window.innerWidth <= 768;
+  if (nowInvMobile !== lastInvViewportIsMobile) {
+    lastInvViewportIsMobile = nowInvMobile;
+    if (typeof renderInventory === 'function' && document.getElementById('inv-body')) {
+      renderInventory();
+    }
+  }
 });
 
 function isFirebaseSignedIn() {
@@ -891,6 +905,7 @@ if (typeof window !== 'undefined') {
 }
 
 function rebuildMemoryIndexes(targetDb = db) {
+  invalidateUnifiedOpsCache();
   clientsById.clear();
   clientsByNormalizedName.clear();
   invByCode.clear();
@@ -2740,6 +2755,8 @@ async function persistData() {
   ensureDbArrays();
   stripHeavyMediaFromDb(db);
   stampLocalRevision();
+  invalidateUnifiedOpsCache();
+  rebuildMemoryIndexes(db);
   saveLocalDbSnapshot();
   await flushIdbMainSave();
 
@@ -3608,19 +3625,38 @@ function renderDashboard() {
   }).join('');
 }
 
-/* --- LISTA UNIFICADA DE OPERACIONES (VENTAS, COBROS Y PEDIDOS) --- */
-function getUnifiedOperationsList() {
-  const movEntries = (db.movs || []).map((m, idx) => ({
-    ...m,
-    tipo: normalizeOpType(m.tipo),
-    zona: resolveOperationZona(m),
-    isOrder: false,
-    createdAtMs: parseCreatedAtMs(m.createdAt),
-    sortIndex: idx
-  }));
+/* --- LISTA UNIFICADA DE OPERACIONES (VENTAS, COBROS Y PEDIDOS) CON CACHÉ --- */
+function invalidateUnifiedOpsCache() {
+  unifiedOpsCacheVersion++;
+  unifiedOpsCache = null;
+}
 
-  const ordersLen = (db.orders || []).length;
-  const orderEntries = (db.orders || []).map((o, idx) => {
+function getUnifiedOperationsList() {
+  const movsArr = Array.isArray(db.movs) ? db.movs : [];
+  const ordersArr = Array.isArray(db.orders) ? db.orders : [];
+  const totalLen = movsArr.length + ordersArr.length;
+  if (unifiedOpsCache && unifiedOpsBuiltVersion === unifiedOpsCacheVersion && unifiedOpsCacheLen === totalLen) {
+    return unifiedOpsCache;
+  }
+
+  const movEntries = movsArr.map((m, idx) => {
+    const tipoNorm = normalizeOpType(m.tipo);
+    const zona = resolveOperationZona(m);
+    const fecha = m.fecha || '';
+    const entry = {
+      ...m,
+      tipo: tipoNorm,
+      zona,
+      isOrder: false,
+      createdAtMs: parseCreatedAtMs(m.createdAt),
+      sortIndex: idx
+    };
+    entry._searchBlob = stripAccents(`${entry.barberia || ''} ${entry.barbero || ''} ${zona} ${entry.detalle || ''} ${getOpTypeLabel(tipoNorm)} ${fecha} ${formatDateDMY(fecha)}`).toLowerCase();
+    return entry;
+  });
+
+  const ordersLen = ordersArr.length;
+  const orderEntries = ordersArr.map((o, idx) => {
     const parts = (o.cliente || '').split('|');
     const barberia = (parts[0] || '').trim().toUpperCase();
     const barbero = (parts[1] || '').trim().toUpperCase();
@@ -3633,18 +3669,21 @@ function getUnifiedOperationsList() {
     const senaTag = senaNum > 0 ? ` · Seña: ${fmtMoney(senaNum)} (Resta: ${fmtMoney(Math.max(0, totalNum - senaNum))})` : '';
     const est = o.estado || 'PENDIENTE';
     const estadoTag = est === 'ENTREGADO' ? 'PEDIDO (ENTREGADO)' : (est === 'PREPARADO' ? 'PEDIDO (PREPARADO)' : 'PEDIDO');
+    const fecha = o.fecha || todayISO();
+    const zona = resolveOperationZona({ ...o, barberia, barbero });
+    const detalle = desc + senaTag + (o.notas ? ` (${o.notas})` : '');
 
-    return {
+    const entry = {
       id: o.id,
-      fecha: o.fecha || todayISO(),
+      fecha,
       createdAt: o.createdAt,
       updatedAt: o.updatedAt,
       createdAtMs: parseCreatedAtMs(o.createdAt),
       barberia,
       barbero,
-      zona: resolveOperationZona({ ...o, barberia, barbero }),
+      zona,
       tipo: estadoTag,
-      detalle: desc + senaTag + (o.notas ? ` (${o.notas})` : ''),
+      detalle,
       medio: 'ENCARGO',
       monto: totalNum,
       items: Array.isArray(o.items) ? o.items : [],
@@ -3655,15 +3694,20 @@ function getUnifiedOperationsList() {
       orderEstado: est,
       sortIndex: 100000 + (ordersLen - idx)
     };
+    entry._searchBlob = stripAccents(`${barberia} ${barbero} ${zona} ${detalle} ${estadoTag} ${fecha} ${formatDateDMY(fecha)}`).toLowerCase();
+    return entry;
   });
 
-  return [...movEntries, ...orderEntries].sort((a, b) => {
+  unifiedOpsCache = [...movEntries, ...orderEntries].sort((a, b) => {
     const cmpDate = (b.fecha || '').localeCompare(a.fecha || '');
     if (cmpDate !== 0) return cmpDate;
     const cmpTs = (b.createdAtMs || 0) - (a.createdAtMs || 0);
     if (cmpTs !== 0) return cmpTs;
     return b.sortIndex - a.sortIndex;
   });
+  unifiedOpsBuiltVersion = unifiedOpsCacheVersion;
+  unifiedOpsCacheLen = totalLen;
+  return unifiedOpsCache;
 }
 
 /* --- PRESETS DE FECHA INICIO Y FINAL UNIFICADOS --- */
@@ -5689,8 +5733,17 @@ function renderProductSuggestions(inputId, boxId, selectFnName, opts = {}) {
   box.innerHTML = matches.map(({ product: p, matchedAlias }) => {
     const st = getEffectiveInvStock(p);
     const isCombo = isInvCombo(p);
-    const stockMeta = isCombo ? `🎁 Combo · ${st} disp.` : `Stock: ${st} u.`;
-    const priceMeta = fmtMoney(p.venta);
+    const stockMeta = isCombo ? `🎁 ${st} disp.` : `Stock: ${st} u.`;
+    const costoNum = isCombo
+      ? (Number(p.costo) > 0 ? Number(p.costo) : computeComboCost(p))
+      : (Number(p.costo) || 0);
+    const ventaNum = Number(p.venta) || 0;
+    const salePillHtml = ventaNum > 0
+      ? `<span class="prod-suggest-price is-sale">Venta: ${fmtMoney(ventaNum)}</span>`
+      : `<span class="prod-suggest-warn">⚠️ Sin venta</span>`;
+    const costPillHtml = costoNum > 0
+      ? `<span class="prod-suggest-price is-cost">Compra: ${fmtMoney(costoNum)}</span>`
+      : `<span class="prod-suggest-warn">⚠️ Sin costo</span>`;
     const aliasMeta = matchedAlias ? ` · 🏷️ ${matchedAlias}` : '';
     const thumbSrc = getInvThumbSrc(p);
     const jsCode = escJs(p.codigo);
@@ -5704,8 +5757,9 @@ function renderProductSuggestions(inputId, boxId, selectFnName, opts = {}) {
             : `<span class="prod-suggest-placeholder">${isCombo ? '🎁' : '📦'}</span>`
           }
           <span class="prod-suggest-info">
-            <span class="prod-suggest-title">${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)}</span>
-            <span class="prod-suggest-meta">${escapeAttr(stockMeta)} · ${escapeAttr(priceMeta)}${escapeAttr(aliasMeta)}</span>
+            <span class="prod-suggest-title">${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)}${isCombo ? '<span class="prod-suggest-combo-tag">COMBO</span>' : ''}</span>
+            <span class="prod-suggest-meta">${escapeAttr(stockMeta)}${escapeAttr(aliasMeta)}</span>
+            <span class="prod-suggest-prices">${salePillHtml}${costPillHtml}</span>
           </span>
         </button>
         ${allowInlineEdit ? `<button type="button" class="prod-suggest-edit-btn" onclick="event.stopPropagation(); openProductModalFromOp('${jsInputId}', '${jsCode}')" title="Editar este producto en Stock">✏️</button>` : ''}
@@ -6048,8 +6102,24 @@ function updateOpProductEditBtn(inputId, btnId) {
 }
 
 function onOpProductSearchInput(inputId, boxId, selectFnName, editBtnId) {
-  renderProductSuggestions(inputId, boxId, selectFnName);
-  if (editBtnId) updateOpProductEditBtn(inputId, editBtnId);
+  if (productSearchDebounceTimers[boxId]) {
+    clearTimeout(productSearchDebounceTimers[boxId]);
+  }
+  productSearchDebounceTimers[boxId] = setTimeout(() => {
+    delete productSearchDebounceTimers[boxId];
+    renderProductSuggestions(inputId, boxId, selectFnName);
+    if (editBtnId) updateOpProductEditBtn(inputId, editBtnId);
+  }, 85);
+}
+
+function onComboProductSearchInput(inputId, boxId, selectFnName) {
+  if (productSearchDebounceTimers[boxId]) {
+    clearTimeout(productSearchDebounceTimers[boxId]);
+  }
+  productSearchDebounceTimers[boxId] = setTimeout(() => {
+    delete productSearchDebounceTimers[boxId];
+    renderProductSuggestions(inputId, boxId, selectFnName, { excludeCombos: true });
+  }, 85);
 }
 
 function openProductModalFromOp(sourceContext = 'prod-pick-search', codigo = null) {
@@ -9294,13 +9364,27 @@ function clearSearchInput(inputId, renderFn) {
   if (typeof renderFn === 'function') renderFn();
 }
 
+function syncMovementsQuickTypeChips(typeVal) {
+  const cleanType = typeVal || 'TODOS';
+  const selectEl = document.getElementById('movs-type-filter');
+  if (selectEl && selectEl.value !== cleanType) selectEl.value = cleanType;
+  document.querySelectorAll('#movs-quick-type-chips .chip').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset?.movType === cleanType);
+  });
+}
+
+function setMovementsTypeFilter(typeVal) {
+  movsDisplayLimit = LIST_PAGE_SIZE;
+  syncMovementsQuickTypeChips(typeVal || 'TODOS');
+  renderMovements({ historyOnly: true });
+}
+
 function resetMovementsFilters() {
   movsDisplayLimit = LIST_PAGE_SIZE;
   const searchEl = document.getElementById('movs-history-search');
   if (searchEl) searchEl.value = '';
   toggleSearchClearBtn('movs-history-search');
-  const typeEl = document.getElementById('movs-type-filter');
-  if (typeEl) typeEl.value = 'TODOS';
+  syncMovementsQuickTypeChips('TODOS');
   const chkContado = document.getElementById('chk-sum-contado');
   const chkCredito = document.getElementById('chk-sum-credito');
   const chkPedido = document.getElementById('chk-sum-pedido');
@@ -9336,17 +9420,22 @@ function populateReportZoneDropdown() {
     if (z) zonesSet.add(z);
   });
 
-  const sortedZones = Array.from(zonesSet).sort((a, b) => a.localeCompare(b));
   if (activeReportZone !== 'TODAS' && !zonesSet.has(activeReportZone)) {
     zonesSet.add(activeReportZone);
   }
+  const sortedZones = Array.from(zonesSet).sort((a, b) => a.localeCompare(b));
+  const signature = sortedZones.join('\n');
 
-  sel.innerHTML = `<option value="TODAS">Todas las zonas</option>` +
-    sortedZones.map(z => `<option value="${escapeAttr(z)}">${escapeAttr(z)}</option>`).join('');
+  if (signature !== lastZoneDropdownSignature) {
+    lastZoneDropdownSignature = signature;
+    sel.innerHTML = `<option value="TODAS">Todas las zonas</option>` +
+      sortedZones.map(z => `<option value="${escapeAttr(z)}">${escapeAttr(z)}</option>`).join('');
+  }
   sel.value = activeReportZone;
 }
 
-function renderMovements() {
+function renderMovements(options = {}) {
+  const historyOnly = Boolean(options && options.historyOnly);
   const startInput = document.getElementById('report-start-date');
   const endInput = document.getElementById('report-end-date');
   let startDate = (startInput && startInput.value) ? startInput.value.trim() : '';
@@ -9370,10 +9459,6 @@ function renderMovements() {
   }
   activeReportPreset = detectedPreset;
 
-  document.querySelectorAll('#report-date-presets .chip').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset?.preset === activeReportPreset);
-  });
-
   const isInDateRange = (fechaStr) => {
     if (!hasDateFilter) return true;
     const f = String(fechaStr || '').trim();
@@ -9395,114 +9480,143 @@ function renderMovements() {
     else rangeHumanLabel = `Hasta ${formatDateDMY(endDate)}`;
   }
 
-  populateReportZoneDropdown();
-  const selZoneEl = document.getElementById('report-zone-filter');
-  activeReportZone = selZoneEl ? (selZoneEl.value || 'TODAS') : 'TODAS';
-
   const typeFilter = document.getElementById('movs-type-filter')?.value || 'TODOS';
+  syncMovementsQuickTypeChips(typeFilter);
   const incContado = document.getElementById('chk-sum-contado')?.checked ?? true;
   const incCredito = document.getElementById('chk-sum-credito')?.checked ?? true;
   const incPedido = document.getElementById('chk-sum-pedido')?.checked ?? true;
 
-  let rangeContado = 0, rangeContadoCount = 0;
-  let rangeCredito = 0, rangeCreditoCount = 0;
-  let rangePedido = 0, rangePedidoCount = 0;
-  let rangeCobrado = 0;
-  const zoneSalesMap = {};
+  if (!historyOnly) {
+    document.querySelectorAll('#report-date-presets .chip').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset?.preset === activeReportPreset);
+    });
 
-  (db.movs || []).forEach(m => {
-    if (!isInDateRange(m.fecha)) return;
-    const monto = Number(m.monto) || 0;
-    const normTipo = normalizeOpType(m.tipo);
-    const zona = resolveOperationZona(m);
+    populateReportZoneDropdown();
+    const selZoneEl = document.getElementById('report-zone-filter');
+    activeReportZone = selZoneEl ? (selZoneEl.value || 'TODAS') : 'TODAS';
 
-    const includeInZoneChart = (normTipo === 'VENTA CONTADO' && incContado) || (normTipo === 'VENTA A CREDITO' && incCredito);
-    if (includeInZoneChart && monto > 0) {
-      if (!zoneSalesMap[zona]) zoneSalesMap[zona] = { total: 0, count: 0 };
-      zoneSalesMap[zona].total += monto;
-      zoneSalesMap[zona].count += 1;
+    let rangeContado = 0, rangeContadoCount = 0;
+    let rangeCredito = 0, rangeCreditoCount = 0;
+    let rangePedido = 0, rangePedidoCount = 0;
+    let rangeCobrado = 0;
+    const zoneSalesMap = {};
+
+    (db.movs || []).forEach(m => {
+      if (!isInDateRange(m.fecha)) return;
+      const monto = Number(m.monto) || 0;
+      const normTipo = normalizeOpType(m.tipo);
+      const zona = resolveOperationZona(m);
+
+      const includeInZoneChart = (normTipo === 'VENTA CONTADO' && incContado) || (normTipo === 'VENTA A CREDITO' && incCredito);
+      if (includeInZoneChart && monto > 0) {
+        if (!zoneSalesMap[zona]) zoneSalesMap[zona] = { total: 0, count: 0 };
+        zoneSalesMap[zona].total += monto;
+        zoneSalesMap[zona].count += 1;
+      }
+
+      if (activeReportZone !== 'TODAS' && zona !== activeReportZone) return;
+
+      if (normTipo === 'VENTA CONTADO') { rangeContado += monto; rangeContadoCount++; }
+      if (normTipo === 'VENTA A CREDITO') { rangeCredito += monto; rangeCreditoCount++; }
+      if (normTipo === 'ABONO / PAGO') { rangeCobrado += monto; }
+    });
+
+    (db.orders || []).forEach(o => {
+      if (!isInDateRange(o.fecha)) return;
+      const monto = Number(o.totalEstimado) || 0;
+      const zona = resolveOperationZona(o);
+
+      if (incPedido && monto > 0) {
+        if (!zoneSalesMap[zona]) zoneSalesMap[zona] = { total: 0, count: 0 };
+        zoneSalesMap[zona].total += monto;
+        zoneSalesMap[zona].count += 1;
+      }
+
+      if (activeReportZone !== 'TODAS' && zona !== activeReportZone) return;
+
+      rangePedido += monto;
+      rangePedidoCount++;
+    });
+
+    let totalSeleccionado = 0;
+    let countSeleccionado = 0;
+    const activeLabels = [];
+
+    if (incContado) {
+      totalSeleccionado += rangeContado;
+      countSeleccionado += rangeContadoCount;
+      activeLabels.push('Contado');
+    }
+    if (incCredito) {
+      totalSeleccionado += rangeCredito;
+      countSeleccionado += rangeCreditoCount;
+      activeLabels.push('Crédito');
+    }
+    if (incPedido) {
+      totalSeleccionado += rangePedido;
+      countSeleccionado += rangePedidoCount;
+      activeLabels.push('Pedidos');
     }
 
-    if (activeReportZone !== 'TODAS' && zona !== activeReportZone) return;
+    if (document.getElementById('report-total-seleccionado')) {
+      document.getElementById('report-total-seleccionado').textContent = fmtMoney(totalSeleccionado);
+      const zoneTag = activeReportZone !== 'TODAS' ? ` · ${activeReportZone}` : '';
+      document.getElementById('report-selected-tags').textContent = (activeLabels.length ? activeLabels.join(' + ') : 'Ninguno') + zoneTag;
+      document.getElementById('report-total-count').innerHTML = `${countSeleccionado} ops · Cobrado: <b class="text-green">${fmtMoney(rangeCobrado)}</b>`;
 
-    if (normTipo === 'VENTA CONTADO') { rangeContado += monto; rangeContadoCount++; }
-    if (normTipo === 'VENTA A CREDITO') { rangeCredito += monto; rangeCreditoCount++; }
-    if (normTipo === 'ABONO / PAGO') { rangeCobrado += monto; }
-  });
+      document.getElementById('report-contado-monto').textContent = fmtMoney(rangeContado);
+      document.getElementById('report-contado-count').textContent = `${rangeContadoCount} ${rangeContadoCount === 1 ? 'venta' : 'ventas'}`;
 
-  (db.orders || []).forEach(o => {
-    if (!isInDateRange(o.fecha)) return;
-    const monto = Number(o.totalEstimado) || 0;
-    const zona = resolveOperationZona(o);
+      document.getElementById('report-credito-monto').textContent = fmtMoney(rangeCredito);
+      document.getElementById('report-credito-count').textContent = `${rangeCreditoCount} ${rangeCreditoCount === 1 ? 'venta' : 'ventas'}`;
 
-    if (incPedido && monto > 0) {
-      if (!zoneSalesMap[zona]) zoneSalesMap[zona] = { total: 0, count: 0 };
-      zoneSalesMap[zona].total += monto;
-      zoneSalesMap[zona].count += 1;
+      document.getElementById('report-pedido-monto').textContent = fmtMoney(rangePedido);
+      document.getElementById('report-pedido-count').textContent = `${rangePedidoCount} ${rangePedidoCount === 1 ? 'pedido' : 'pedidos'}`;
+
+      const rangeLabelEl = document.getElementById('report-range-label');
+      if (rangeLabelEl) rangeLabelEl.textContent = rangeHumanLabel;
     }
 
-    if (activeReportZone !== 'TODAS' && zona !== activeReportZone) return;
-
-    rangePedido += monto;
-    rangePedidoCount++;
-  });
-
-  let totalSeleccionado = 0;
-  let countSeleccionado = 0;
-  const activeLabels = [];
-
-  if (incContado) {
-    totalSeleccionado += rangeContado;
-    countSeleccionado += rangeContadoCount;
-    activeLabels.push('Contado');
+    const zoneListEl = document.getElementById('sales-by-zone-list');
+    if (zoneListEl) {
+      const zoneEntries = Object.entries(zoneSalesMap).sort((a, b) => b[1].total - a[1].total);
+      const maxZone = Math.max(...zoneEntries.map(([, v]) => v.total), 1);
+      zoneListEl.innerHTML = zoneEntries.length ? zoneEntries.map(([zona, stat]) => {
+        const isActive = activeReportZone === zona;
+        const pct = Math.max(4, Math.round((stat.total / maxZone) * 100));
+        return `
+          <div class="bar-row zone-bar-row ${isActive ? 'is-active' : ''}" onclick="setReportZoneFilter('${zona.replace(/'/g, "\\'")}')">
+            <div class="bar-labels">
+              <span><strong>${escapeAttr(zona)}</strong> <span class="muted">(${stat.count})</span></span>
+              <span class="font-bold">${fmtMoney(stat.total)}</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      }).join('') : '<p class="muted" style="font-size:12px;">Sin ventas registradas en este período.</p>';
+    }
+  } else {
+    const selZoneEl = document.getElementById('report-zone-filter');
+    if (selZoneEl && selZoneEl.value) activeReportZone = selZoneEl.value;
   }
-  if (incCredito) {
-    totalSeleccionado += rangeCredito;
-    countSeleccionado += rangeCreditoCount;
-    activeLabels.push('Crédito');
+
+  const cardContado = document.getElementById('card-chk-contado');
+  const cardCredito = document.getElementById('card-chk-credito');
+  const cardPedido = document.getElementById('card-chk-pedido');
+  if (cardContado) {
+    cardContado.classList.toggle('report-card-off', !incContado);
+    cardContado.classList.toggle('is-kpi-highlighted', typeFilter === 'VENTAS' || typeFilter === 'VENTA CONTADO');
+    cardContado.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'VENTAS' && typeFilter !== 'VENTA CONTADO');
   }
-  if (incPedido) {
-    totalSeleccionado += rangePedido;
-    countSeleccionado += rangePedidoCount;
-    activeLabels.push('Pedidos');
+  if (cardCredito) {
+    cardCredito.classList.toggle('report-card-off', !incCredito);
+    cardCredito.classList.toggle('is-kpi-highlighted', typeFilter === 'VENTAS' || typeFilter === 'VENTA A CREDITO');
+    cardCredito.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'VENTAS' && typeFilter !== 'VENTA A CREDITO');
   }
-
-  if (document.getElementById('report-total-seleccionado')) {
-    document.getElementById('report-total-seleccionado').textContent = fmtMoney(totalSeleccionado);
-    const zoneTag = activeReportZone !== 'TODAS' ? ` · ${activeReportZone}` : '';
-    document.getElementById('report-selected-tags').textContent = (activeLabels.length ? activeLabels.join(' + ') : 'Ninguno') + zoneTag;
-    document.getElementById('report-total-count').innerHTML = `${countSeleccionado} ops · Cobrado: <b class="text-green">${fmtMoney(rangeCobrado)}</b>`;
-
-    document.getElementById('report-contado-monto').textContent = fmtMoney(rangeContado);
-    document.getElementById('report-contado-count').textContent = `${rangeContadoCount} ${rangeContadoCount === 1 ? 'venta' : 'ventas'}`;
-
-    document.getElementById('report-credito-monto').textContent = fmtMoney(rangeCredito);
-    document.getElementById('report-credito-count').textContent = `${rangeCreditoCount} ${rangeCreditoCount === 1 ? 'venta' : 'ventas'}`;
-
-    document.getElementById('report-pedido-monto').textContent = fmtMoney(rangePedido);
-    document.getElementById('report-pedido-count').textContent = `${rangePedidoCount} ${rangePedidoCount === 1 ? 'pedido' : 'pedidos'}`;
-
-    const rangeLabelEl = document.getElementById('report-range-label');
-    if (rangeLabelEl) rangeLabelEl.textContent = rangeHumanLabel;
-
-    const cardContado = document.getElementById('card-chk-contado');
-    const cardCredito = document.getElementById('card-chk-credito');
-    const cardPedido = document.getElementById('card-chk-pedido');
-    if (cardContado) {
-      cardContado.classList.toggle('report-card-off', !incContado);
-      cardContado.classList.toggle('is-kpi-highlighted', typeFilter === 'VENTAS' || typeFilter === 'VENTA CONTADO');
-      cardContado.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'VENTAS' && typeFilter !== 'VENTA CONTADO');
-    }
-    if (cardCredito) {
-      cardCredito.classList.toggle('report-card-off', !incCredito);
-      cardCredito.classList.toggle('is-kpi-highlighted', typeFilter === 'VENTAS' || typeFilter === 'VENTA A CREDITO');
-      cardCredito.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'VENTAS' && typeFilter !== 'VENTA A CREDITO');
-    }
-    if (cardPedido) {
-      cardPedido.classList.toggle('report-card-off', !incPedido);
-      cardPedido.classList.toggle('is-kpi-highlighted', typeFilter === 'PEDIDO');
-      cardPedido.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'PEDIDO');
-    }
+  if (cardPedido) {
+    cardPedido.classList.toggle('report-card-off', !incPedido);
+    cardPedido.classList.toggle('is-kpi-highlighted', typeFilter === 'PEDIDO');
+    cardPedido.classList.toggle('is-kpi-dimmed', typeFilter !== 'TODOS' && typeFilter !== 'PEDIDO');
   }
 
   const activeChipEl = document.getElementById('report-active-filter-chip');
@@ -9522,25 +9636,6 @@ function renderMovements() {
     ];
     if (typeLabelMap[typeFilter]) chipParts.push(typeLabelMap[typeFilter]);
     activeChipEl.textContent = chipParts.join(' · ');
-  }
-
-  const zoneListEl = document.getElementById('sales-by-zone-list');
-  if (zoneListEl) {
-    const zoneEntries = Object.entries(zoneSalesMap).sort((a, b) => b[1].total - a[1].total);
-    const maxZone = Math.max(...zoneEntries.map(([, v]) => v.total), 1);
-    zoneListEl.innerHTML = zoneEntries.length ? zoneEntries.map(([zona, stat]) => {
-      const isActive = activeReportZone === zona;
-      const pct = Math.max(4, Math.round((stat.total / maxZone) * 100));
-      return `
-        <div class="bar-row zone-bar-row ${isActive ? 'is-active' : ''}" onclick="setReportZoneFilter('${zona.replace(/'/g, "\\'")}')">
-          <div class="bar-labels">
-            <span><strong>${escapeAttr(zona)}</strong> <span class="muted">(${stat.count})</span></span>
-            <span class="font-bold">${fmtMoney(stat.total)}</span>
-          </div>
-          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-        </div>
-      `;
-    }).join('') : '<p class="muted" style="font-size:12px;">Sin ventas registradas en este período.</p>';
   }
 
   const tbody = document.getElementById('all-movs-body');
@@ -9564,7 +9659,7 @@ function renderMovements() {
     if (typeFilter === 'PAGO FACTURA' && normTipo !== 'PAGO FACTURA') return false;
 
     if (q) {
-      const hay = stripAccents(`${item.barberia} ${item.barbero} ${item.zona || ''} ${item.detalle} ${getOpTypeLabel(item.tipo)} ${itemFecha} ${formatDateDMY(itemFecha)}`).toLowerCase();
+      const hay = item._searchBlob || stripAccents(`${item.barberia} ${item.barbero} ${item.zona || ''} ${item.detalle} ${getOpTypeLabel(item.tipo)} ${itemFecha} ${formatDateDMY(itemFecha)}`).toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -11685,6 +11780,13 @@ function getFilteredInventoryItems() {
     const st = getEffectiveInvStock(i);
     if (activeInvFilter === 'BAJO') return st > 0 && st <= 3;
     if (activeInvFilter === 'SIN_STOCK') return st <= 0;
+    if (activeInvFilter === 'SIN_PRECIO') {
+      const c = isInvCombo(i)
+        ? (Number(i.costo) > 0 ? Number(i.costo) : computeComboCost(i))
+        : (Number(i.costo) || 0);
+      const v = Number(i.venta) || 0;
+      return c <= 0 || v <= 0;
+    }
     return true;
   };
 
@@ -11754,8 +11856,10 @@ function toggleSelectAllVisibleInv(checked) {
   renderInventory();
 }
 
-function renderInventorySummary(filteredItemsArg = null) {
-  syncComboDerivedFields();
+function renderInventorySummary(filteredItemsArg = null, options = {}) {
+  if (!options || !options.skipComboSync) {
+    syncComboDerivedFields();
+  }
   pruneInvSelection();
   const visibleItems = Array.isArray(filteredItemsArg) ? filteredItemsArg : getFilteredInventoryItems();
   const selectedCount = selectedInvCodes.size;
@@ -11778,6 +11882,7 @@ function renderInventorySummary(filteredItemsArg = null) {
   const selCountEl = document.getElementById('inv-selected-count');
   const selBarEl = document.getElementById('inv-selection-bar');
   const selBarTextEl = document.getElementById('inv-selection-bar-text');
+  const selBarDeleteBtn = document.getElementById('inv-bar-delete-btn');
   const selBarClearBtn = document.getElementById('inv-bar-clear-btn');
   const scopeDescEl = document.getElementById('inv-summary-scope-desc');
 
@@ -11787,11 +11892,15 @@ function renderInventorySummary(filteredItemsArg = null) {
   if (clearSelBtn) clearSelBtn.style.display = selectedCount > 0 ? 'inline-flex' : 'none';
 
   if (selBarEl) {
-    selBarEl.style.display = isSelectedScope ? 'flex' : 'none';
+    selBarEl.style.display = (isSelectedScope || selectedCount > 0) ? 'flex' : 'none';
     if (selBarTextEl) {
       selBarTextEl.textContent = selectedCount > 0
         ? `☑️ ${selectedCount} ${selectedCount === 1 ? 'producto seleccionado' : 'productos seleccionados'}`
         : '☑️ Modo selección activo · Marcá los casilleros en la lista de abajo';
+    }
+    if (selBarDeleteBtn) {
+      selBarDeleteBtn.style.display = selectedCount > 0 ? 'inline-flex' : 'none';
+      selBarDeleteBtn.textContent = `🗑️ Eliminar seleccionados (${selectedCount})`;
     }
     if (selBarClearBtn) {
       selBarClearBtn.style.display = selectedCount > 0 ? 'inline-flex' : 'none';
@@ -12035,9 +12144,15 @@ function renderInventory() {
 
   const pageItems = items.slice(0, invDisplayLimit);
 
+  const isMobileInvView = typeof window !== 'undefined' && window.innerWidth <= 768;
+  lastInvViewportIsMobile = isMobileInvView;
+
   const tbody = document.getElementById('inv-body');
   if (tbody) {
-    tbody.innerHTML = pageItems.length ? pageItems.map(i => {
+    if (isMobileInvView) {
+      tbody.innerHTML = '';
+    } else {
+      tbody.innerHTML = pageItems.length ? pageItems.map(i => {
       const isCombo = isInvCombo(i);
       const safeCode = escapeAttr(i.codigo);
       const isChecked = selectedInvCodes.has(String(i.codigo || ''));
@@ -12096,11 +12211,15 @@ function renderInventory() {
         </tr>
       `;
     }).join('') : `<tr><td colspan="${isSelectionMode ? 8 : 7}" class="text-center muted" style="padding:24px;">No hay productos que coincidan con este filtro.</td></tr>`;
+    }
   }
 
   const cardsEl = document.getElementById('inv-cards-list');
   if (cardsEl) {
-    cardsEl.innerHTML = pageItems.length ? pageItems.map(i => {
+    if (!isMobileInvView) {
+      cardsEl.innerHTML = '';
+    } else {
+      cardsEl.innerHTML = pageItems.length ? pageItems.map(i => {
       const isCombo = isInvCombo(i);
       const safeCode = escapeAttr(i.codigo);
       const isChecked = selectedInvCodes.has(String(i.codigo || ''));
@@ -12168,6 +12287,7 @@ function renderInventory() {
         </div>
       `;
     }).join('') : `<div class="inv-empty-card muted">No hay productos que coincidan con este filtro.</div>`;
+    }
   }
 
   const invLoadWrap = document.getElementById('inv-load-more-wrap');
@@ -12182,7 +12302,7 @@ function renderInventory() {
     }
   }
 
-  renderInventorySummary(items);
+  renderInventorySummary(items, { skipComboSync: true });
 }
 
 /* --- UNIFICAR ARTÍCULO DUPLICADO CON OTRO EXISTENTE --- */
@@ -15331,6 +15451,82 @@ function deleteProductFromModal() {
   deleteProduct(originalCode, () => closeModal('product-modal'));
 }
 
+function deleteSelectedInventoryItems() {
+  pruneInvSelection();
+  const selectedCodes = Array.from(selectedInvCodes);
+  if (!selectedCodes.length) {
+    showToast('Marcá al menos un producto para eliminar');
+    return false;
+  }
+
+  const codeSet = new Set(selectedCodes.map(c => String(c || '').trim().toUpperCase()));
+  const targets = (db.inv || []).filter(p => codeSet.has(String(p.codigo || '').trim().toUpperCase()));
+  if (!targets.length) {
+    clearInvSelection();
+    return false;
+  }
+
+  const targetCount = targets.length;
+  const previewNames = targets.slice(0, 3).map(p => `${p.producto} (${p.codigo})`).join(', ');
+  const itemSubTxt = targetCount > 3
+    ? `${previewNames} y ${targetCount - 3} más`
+    : previewNames;
+
+  const pendingOrdersCount = (db.orders || []).filter(o =>
+    (o.estado || 'PENDIENTE') !== 'ENTREGADO' &&
+    Array.isArray(o.items) &&
+    o.items.some(it => codeSet.has(String(it.codigo || '').trim().toUpperCase()))
+  ).length;
+
+  const affectedCombosCount = (db.inv || []).filter(c =>
+    isInvCombo(c) &&
+    !codeSet.has(String(c.codigo || '').trim().toUpperCase()) &&
+    Array.isArray(c.components) &&
+    c.components.some(comp => codeSet.has(String(comp.codigo || '').trim().toUpperCase()))
+  ).length;
+
+  const extraParts = [];
+  if (pendingOrdersCount > 0) {
+    extraParts.push(`Incluye artículos presentes en ${pendingOrdersCount} pedido(s) pendiente(s).`);
+  }
+  if (affectedCombosCount > 0) {
+    extraParts.push(`${affectedCombosCount} combo(s) recalcularán sus componentes automáticamente.`);
+  }
+
+  openTrashConfirmModal({
+    modalTitle: '🗑️ ¿Mover seleccionados a la Papelera?',
+    typeLabel: `📦 ${targetCount} ${targetCount === 1 ? 'producto seleccionado' : 'productos seleccionados'}`,
+    itemTitle: targetCount === 1
+      ? `${targets[0].producto} (${targets[0].codigo})`
+      : `Se moverán ${targetCount} productos a la Papelera (24h)`,
+    itemSub: itemSubTxt,
+    question: targetCount === 1
+      ? '¿Confirmás mover este producto a la Papelera de 24h?'
+      : `¿Confirmás mover estos ${targetCount} productos a la Papelera de 24h?`,
+    extraWarning: extraParts.join(' '),
+    confirmBtnText: `🗑️ Sí, mover (${targetCount}) a Papelera`,
+    onConfirm: async () => {
+      let movedCount = 0;
+
+      targets.forEach(prod => {
+        const entry = moveProductToTrash(prod.codigo, { deferSync: true });
+        if (entry) movedCount++;
+      });
+
+      selectedInvCodes.clear();
+      activeInvSummaryScope = 'ALL';
+      if (typeof renderCart === 'function') renderCart();
+      if (typeof renderEditOpCart === 'function') renderEditOpCart(true);
+      syncComboDerivedFields();
+
+      await persistData();
+      showInvStockFeedback(`🗑️ ${movedCount} ${movedCount === 1 ? 'producto movido' : 'productos movidos'} a la papelera`);
+      showToast(`🗑️ ${movedCount} ${movedCount === 1 ? 'producto movido' : 'productos movidos'} a la papelera (24h)`);
+    }
+  });
+  return true;
+}
+
 /* --- COMBOS DINÁMICOS EN INVENTARIO (INTEGRADOS EN MODAL DE PRODUCTO) --- */
 function renderComboComponentsList() {
   const listEl = document.getElementById('combo-components-list');
@@ -18020,7 +18216,8 @@ function moveClientToTrash(id) {
   );
 }
 
-function moveProductToTrash(codigo) {
+function moveProductToTrash(codigo, opts = {}) {
+  const deferSync = Boolean(opts && opts.deferSync);
   const cleanCode = String(codigo || '').trim().toUpperCase();
   const idx = (db.inv || []).findIndex(x => String(x.codigo || '').trim().toUpperCase() === cleanCode);
   if (idx === -1) return null;
@@ -18042,9 +18239,11 @@ function moveProductToTrash(codigo) {
   db.inv.splice(idx, 1);
   currentCart = currentCart.filter(it => String(it.codigo || '').toUpperCase() !== cleanCode);
   editOpCart = editOpCart.filter(it => String(it.codigo || '').toUpperCase() !== cleanCode);
-  if (typeof renderCart === 'function') renderCart();
-  if (typeof renderEditOpCart === 'function') renderEditOpCart(true);
-  syncComboDerivedFields();
+  if (!deferSync) {
+    if (typeof renderCart === 'function') renderCart();
+    if (typeof renderEditOpCart === 'function') renderEditOpCart(true);
+    syncComboDerivedFields();
+  }
 
   return pushTrashEntry(
     'PRODUCT',
@@ -18578,7 +18777,7 @@ function onDebouncedSearchInput(target) {
     agenda: () => typeof renderAgenda === 'function' && renderAgenda(),
     movs: () => {
       movsDisplayLimit = LIST_PAGE_SIZE;
-      if (typeof renderMovements === 'function') renderMovements();
+      if (typeof renderMovements === 'function') renderMovements({ historyOnly: true });
     },
     orders: () => typeof renderOrders === 'function' && renderOrders(),
     clients: () => typeof renderClients === 'function' && renderClients(),
@@ -18607,7 +18806,7 @@ function onDebouncedSearchInput(target) {
 
 function loadMoreMovements() {
   movsDisplayLimit += LIST_PAGE_SIZE;
-  renderMovements();
+  renderMovements({ historyOnly: true });
 }
 
 function loadMoreInventory() {

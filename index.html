@@ -540,7 +540,7 @@
               </div>
               <div class="form-group">
                 <label for="movs-type-filter">Tipo de operación</label>
-                <select id="movs-type-filter" class="movs-type-select" onchange="renderMovements()">
+                <select id="movs-type-filter" class="movs-type-select" onchange="setMovementsTypeFilter(this.value)">
                   <option value="TODOS">Todos</option>
                   <option value="VENTAS">Ventas (Contado + Crédito)</option>
                   <option value="VENTA CONTADO">Contado</option>
@@ -552,10 +552,20 @@
               </div>
             </div>
 
+            <div class="route-filters movs-quick-type-chips" id="movs-quick-type-chips" aria-label="Filtro rápido por tipo de operación">
+              <button type="button" class="chip active" data-mov-type="TODOS" onclick="setMovementsTypeFilter('TODOS')">Todos</button>
+              <button type="button" class="chip" data-mov-type="VENTAS" onclick="setMovementsTypeFilter('VENTAS')">Ventas</button>
+              <button type="button" class="chip" data-mov-type="VENTA CONTADO" onclick="setMovementsTypeFilter('VENTA CONTADO')">Contado</button>
+              <button type="button" class="chip" data-mov-type="VENTA A CREDITO" onclick="setMovementsTypeFilter('VENTA A CREDITO')">Crédito</button>
+              <button type="button" class="chip" data-mov-type="PEDIDO" onclick="setMovementsTypeFilter('PEDIDO')">Pedidos</button>
+              <button type="button" class="chip" data-mov-type="ABONO / PAGO" onclick="setMovementsTypeFilter('ABONO / PAGO')">Abonos</button>
+              <button type="button" class="chip" data-mov-type="PAGO FACTURA" onclick="setMovementsTypeFilter('PAGO FACTURA')">Facturas</button>
+            </div>
+
             <div class="master-search-reset-row">
               <div class="movs-search-wrap search-input-box">
                 <input type="text" id="movs-history-search" placeholder="🔍 Buscar cliente, zona o detalle..." oninput="onDebouncedSearchInput('movs')" />
-                <button type="button" class="search-clear-x" id="clear-x-movs-history-search" onclick="clearSearchInput('movs-history-search', renderMovements)" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
+                <button type="button" class="search-clear-x" id="clear-x-movs-history-search" onclick="clearSearchInput('movs-history-search', () => renderMovements({ historyOnly: true }))" aria-label="Limpiar búsqueda" title="Limpiar búsqueda">✕</button>
               </div>
               <button type="button" class="btn-clear-filter" onclick="resetMovementsFilters()">✕ Limpiar todo</button>
             </div>
@@ -927,7 +937,10 @@
 
           <div id="inv-selection-bar" class="inv-calm-hint inv-selection-bar" style="display:none;">
             <span id="inv-selection-bar-text">☑️ Modo selección activo · Marcá los productos abajo</span>
-            <button type="button" class="btn-clear-filter inv-clear-sel-btn" id="inv-bar-clear-btn" onclick="clearInvSelection()" style="display:none;">Limpiar</button>
+            <div class="inv-selection-bar-actions">
+              <button type="button" class="btn-sm btn-danger-outline inv-bulk-del-btn" id="inv-bar-delete-btn" onclick="deleteSelectedInventoryItems()" style="display:none;">🗑️ Eliminar seleccionados (0)</button>
+              <button type="button" class="btn-clear-filter inv-clear-sel-btn" id="inv-bar-clear-btn" onclick="clearInvSelection()" style="display:none;">Limpiar</button>
+            </div>
           </div>
 
           <!-- BARRA TOTAL SELECCIONADO -->
@@ -986,6 +999,7 @@
             <button type="button" class="chip active" data-inv-filter="TODOS" onclick="setInventoryFilter('TODOS', this)">Todos</button>
             <button type="button" class="chip" data-inv-filter="BAJO" onclick="setInventoryFilter('BAJO', this)">Stock Bajo</button>
             <button type="button" class="chip" data-inv-filter="SIN_STOCK" onclick="setInventoryFilter('SIN_STOCK', this)">Sin Stock (0)</button>
+            <button type="button" class="chip" data-inv-filter="SIN_PRECIO" onclick="setInventoryFilter('SIN_PRECIO', this)">Sin precio</button>
           </div>
         </div>
 
@@ -1615,7 +1629,7 @@
             🧩 Productos del Stock que integran este combo
           </label>
           <div class="picker-row combo-picker-row">
-            <input type="text" id="combo-comp-search" autocomplete="off" placeholder="Buscar producto del stock..." oninput="renderProductSuggestions('combo-comp-search', 'combo-comp-suggestions', 'selectComboProductChip', { excludeCombos: true })" onkeydown="handleProductPickerKeydown(event, 'combo-comp-search', 'combo-comp-suggestions', addComboComponentRow, 'combo')" aria-label="Buscar producto del stock" />
+            <input type="text" id="combo-comp-search" autocomplete="off" placeholder="Buscar producto del stock..." oninput="onComboProductSearchInput('combo-comp-search', 'combo-comp-suggestions', 'selectComboProductChip')" onkeydown="handleProductPickerKeydown(event, 'combo-comp-search', 'combo-comp-suggestions', addComboComponentRow, 'combo')" aria-label="Buscar producto del stock" />
             <input type="number" id="combo-comp-qty" value="1" min="1" step="1" style="width:72px; text-align:center;" onkeydown="handleProductQtyKeydown(event, addComboComponentRow)" aria-label="Cantidad por combo" />
             <button type="button" class="btn-ghost" onclick="addComboComponentRow()" title="Agregar componente">+</button>
           </div>
