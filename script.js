@@ -34,6 +34,10 @@ const RAPIBARBE_DIRTY_KEY = 'rapibarbe_pending_sync_v1';
 const RAPIBARBE_CLOUD_REV_KEY = 'rapibarbe_cloud_rev_v1';
 const RAPIBARBE_DIRTY_MEDIA_KEY = 'rapibarbe_dirty_media_v1';
 const RAPIBARBE_MEDIA_REVS_KEY = 'rapibarbe_synced_media_revs_v1';
+const ALERTS_CONFIG_KEY = 'rapibarbe_alerts_config_v1';
+const SEEN_ALERTS_KEY = 'rapibarbe_seen_alerts_v1';
+const TELEGRAM_CONFIG_KEY = 'rapibarbe_telegram_config_v1';
+const CUSTOM_ALERT_AUDIO_KEY = 'custom_alert_audio';
 
 const invPhotoCache = new Map();
 const taskPhotoCache = new Map();
@@ -57,6 +61,18 @@ let unifiedOpsCacheVersion = 0;
 let unifiedOpsBuiltVersion = -1;
 let unifiedOpsCacheLen = -1;
 let deferredPwaInstallPrompt = null;
+let alertsMonitorTimer = null;
+let alertsConfig = { lowStockThreshold: 3, soundType: 'chime', customSoundName: '', browserNotify: false };
+let telegramConfig = { botToken: '', chatId: '', onOrder: true, onStock0: true, onTask: true };
+let seenAlertsRegistry = {};
+let activeAlertsModalFilter = 'TODAS';
+let activeAlarmTaskId = '';
+let customAlertAudioDataUrl = '';
+let customAlertAudioMime = '';
+let alertsBaselineReady = false;
+let knownOrderIdsBaseline = new Set();
+let knownTaskIdsBaseline = new Set();
+let knownPositiveStockCodesBaseline = new Set();
 
 // Índices en memoria O(1) para respuestas instantáneas en búsquedas y saldos
 let clientsById = new Map();
@@ -510,8 +526,11 @@ function escapeHtml(str) {
 
 document.addEventListener('DOMContentLoaded', async () => {
   loadConfig();
+  loadAlertsAndTelegramConfig();
   applyMagicLinkFromUrl();
   await loadLocalDataAsync();
+  refreshTelegramEventBaseline();
+  hydrateCustomAlertAudioFromIdb();
   reconcilePendingSyncStateWithLoadedDb();
   hydrateMediaFromIdb().then(() => migrateLegacyInvPhotosToIdb());
   if (document.getElementById('mov-fecha')) {
@@ -527,6 +546,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (document.getElementById('task-fecha')) {
     document.getElementById('task-fecha').value = todayISO();
   }
+  if (document.getElementById('task-recordatorio')) {
+    document.getElementById('task-recordatorio').value = '15';
+  }
   toggleProductPicker();
   setupAudioDropzone();
   setupInvAudioDropzone();
@@ -536,6 +558,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   registerPwaServiceWorker();
   refreshRealInternetConnection({ updateUi: true });
   renderCloudStatusPanel();
+  evaluateAlertCenter({ allowSound: false, allowBrowserNotify: false, seedOnly: true });
 
   document.addEventListener('click', (ev) => {
     const insideWrap = ev.target && ev.target.closest && ev.target.closest('.autocomplete-wrap');
@@ -546,13 +569,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     showApp();
   }
 
-  setInterval(() => {
+  if (alertsMonitorTimer) clearInterval(alertsMonitorTimer);
+  alertsMonitorTimer = setInterval(() => {
     purgeExpiredTrashItems({ silent: true });
+    evaluateAlertCenter({ allowSound: true, allowBrowserNotify: true });
   }, 60000);
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       purgeExpiredTrashItems({ silent: true });
+      evaluateAlertCenter({ allowSound: false, allowBrowserNotify: false });
       handleConnectivityResume('visibility');
     } else if (document.visibilityState === 'hidden') {
       flushIdbMainSave();
@@ -1490,12 +1516,36 @@ function makeCleanDbCloneForStorage(sourceDb = db) {
   };
 }
 
+function writeLocalStorageDbBackup(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return false;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    return true;
+  } catch (e) {
+    try {
+      // Si supera la cuota por historial extenso, preservamos una copia compacta de respaldo sin thumbs
+      const compactInv = Array.isArray(snapshot.inv) ? snapshot.inv.map(it => {
+        if (!it || typeof it !== 'object') return it;
+        const copy = { ...it };
+        delete copy.thumb;
+        delete copy.foto;
+        return copy;
+      }) : [];
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...snapshot, inv: compactInv }));
+      return true;
+    } catch (e2) {
+      return false;
+    }
+  }
+}
+
 function flushIdbMainSave() {
   if (idbMainSaveTimer) {
     clearTimeout(idbMainSaveTimer);
     idbMainSaveTimer = null;
   }
   const snapshot = makeCleanDbCloneForStorage(db);
+  writeLocalStorageDbBackup(snapshot);
   idbMainSaveInFlight = idbPut(APP_STATE_STORE, {
     key: APP_STATE_MAIN_KEY,
     value: snapshot,
@@ -1507,15 +1557,13 @@ function flushIdbMainSave() {
 function saveLocalDbSnapshot() {
   syncInvAliasesToLocalStorage(db.inv);
   rebuildMemoryIndexes(db);
+  const snapshot = makeCleanDbCloneForStorage(db);
+  writeLocalStorageDbBackup(snapshot);
   if (idbMainSaveTimer) clearTimeout(idbMainSaveTimer);
   idbMainSaveTimer = setTimeout(() => {
     idbMainSaveTimer = null;
     flushIdbMainSave();
   }, 20);
-  try {
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem('rapibarbe_db_v2');
-  } catch (e) {}
   return true;
 }
 
@@ -2308,29 +2356,61 @@ async function ensureMediaItemDownloaded(mediaKey) {
   return isMediaPresentInLocalCache(mediaKey);
 }
 
+function countRecordsInDbCandidate(candidate) {
+  if (!candidate || typeof candidate !== 'object') return 0;
+  return ['clients', 'movs', 'inv', 'orders', 'tasks', 'invoices', 'trash']
+    .reduce((sum, key) => sum + (Array.isArray(candidate[key]) ? candidate[key].length : 0), 0);
+}
+
 async function loadLocalDataAsync() {
-  let loadedFromIdb = false;
+  let loadedFromAnyLocal = false;
+  let idbReadFailed = false;
   let idbRecord = null;
   try {
     idbRecord = await idbGet(APP_STATE_STORE, APP_STATE_MAIN_KEY);
   } catch (e) {
+    idbReadFailed = true;
     idbRecord = null;
   }
 
-  if (idbRecord && idbRecord.value && typeof idbRecord.value === 'object') {
-    db = idbRecord.value;
-    loadedFromIdb = true;
-  } else {
-    const legacySaved = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('rapibarbe_db_v2');
-    if (legacySaved) {
-      try {
-        db = JSON.parse(legacySaved);
-      } catch (e) {
-        db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
-      }
-    } else {
-      db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
+  if (!idbRecord && idbReadFailed) {
+    await new Promise(r => setTimeout(r, 120));
+    try {
+      idbRecord = await idbGet(APP_STATE_STORE, APP_STATE_MAIN_KEY);
+      idbReadFailed = false;
+    } catch (e2) {}
+  }
+
+  let lsCandidate = null;
+  try {
+    const lsRaw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('rapibarbe_db_v2');
+    if (lsRaw) {
+      const parsed = JSON.parse(lsRaw);
+      if (parsed && typeof parsed === 'object') lsCandidate = parsed;
     }
+  } catch (e) {}
+
+  const idbCandidate = (idbRecord && idbRecord.value && typeof idbRecord.value === 'object') ? idbRecord.value : null;
+
+  if (idbCandidate && lsCandidate) {
+    const idbRev = Number(idbCandidate._sync?.rev) || Number(idbRecord.updatedAt) || 0;
+    const lsRev = Number(lsCandidate._sync?.rev) || 0;
+    const idbCount = countRecordsInDbCandidate(idbCandidate);
+    const lsCount = countRecordsInDbCandidate(lsCandidate);
+    if (lsRev > idbRev || (lsRev === idbRev && lsCount > idbCount)) {
+      db = lsCandidate;
+    } else {
+      db = idbCandidate;
+    }
+    loadedFromAnyLocal = true;
+  } else if (idbCandidate) {
+    db = idbCandidate;
+    loadedFromAnyLocal = true;
+  } else if (lsCandidate) {
+    db = lsCandidate;
+    loadedFromAnyLocal = true;
+  } else {
+    db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
   }
 
   ensureDbArrays();
@@ -2339,13 +2419,12 @@ async function loadLocalDataAsync() {
   const purged = purgeExpiredTrashItemsCore(Date.now(), false);
   rebuildMemoryIndexes(db);
 
-  if (!loadedFromIdb || dedup.mergedCount > 0 || purged > 0) {
+  // Nunca pisar IndexedDB con fábrica vacía si hubo fallo de lectura o no hay datos reales todavía
+  if ((loadedFromAnyLocal && (!idbCandidate || dedup.mergedCount > 0 || purged > 0)) || (!loadedFromAnyLocal && !idbReadFailed && countRecordsInDbCandidate(db) > 0)) {
     await flushIdbMainSave();
+  } else if (loadedFromAnyLocal) {
+    writeLocalStorageDbBackup(makeCleanDbCloneForStorage(db));
   }
-  try {
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem('rapibarbe_db_v2');
-  } catch (e) {}
 }
 
 function loadLocalData() {
@@ -2760,6 +2839,8 @@ async function persistData() {
   saveLocalDbSnapshot();
   await flushIdbMainSave();
 
+  dispatchTelegramAlertsForLocalDiff();
+
   if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.syncLocalDiff === 'function') {
     window.RapibarbeFirebase.syncLocalDiff(db);
   }
@@ -2782,6 +2863,7 @@ async function persistData() {
   }
 
   renderAll();
+  evaluateAlertCenter({ allowSound: true, allowBrowserNotify: true });
   await migrateLegacyInvPhotosToIdb();
 }
 
@@ -3060,6 +3142,8 @@ window.applyRemoteDbFromFirebase = async (remoteRecord) => {
   }
 
   renderAll();
+  refreshTelegramEventBaseline();
+  evaluateAlertCenter({ allowSound: true, allowBrowserNotify: true });
   if ((purgedRemote > 0 || dedup.mergedCount > 0) && isFirebaseSignedIn() && window.RapibarbeFirebase) {
     window.RapibarbeFirebase.schedulePush(250);
   }
@@ -3167,6 +3251,7 @@ function showApp() {
   if (dock && window.innerWidth <= 960) dock.style.display = 'flex';
   renderAll();
   refreshAllSyncStatusUi();
+  evaluateAlertCenter({ allowSound: false, allowBrowserNotify: false });
   hydrateMediaFromIdb().then(async () => {
     await migrateLegacyInvPhotosToIdb();
     if (isFirebaseSignedIn() && hasPendingMainOrMediaSync()) {
@@ -3422,9 +3507,14 @@ function renderAll() {
   renderInvoices();
   populateDatalists();
   if (typeof updateTrashBadges === 'function') updateTrashBadges();
+  if (typeof updateAlertsTopbarBadge === 'function') updateAlertsTopbarBadge();
   const trashModal = document.getElementById('trash-modal');
   if (trashModal && trashModal.style.display === 'flex' && typeof renderTrashModal === 'function') {
     renderTrashModal();
+  }
+  const alertsModal = document.getElementById('alerts-center-modal');
+  if (alertsModal && alertsModal.style.display === 'flex' && typeof renderAlertsCenterModal === 'function') {
+    renderAlertsCenterModal();
   }
 }
 
@@ -4730,12 +4820,111 @@ function resetTaskFilters() {
   renderAgenda();
 }
 
+function toggleTaskCustomReminder(target = 'new') {
+  const prefix = target === 'edit' ? 'edit-task' : 'task';
+  const sel = document.getElementById(`${prefix}-recordatorio`);
+  const customInput = document.getElementById(`${prefix}-recordatorio-custom`);
+  if (!sel || !customInput) return;
+  const isCustom = sel.value === 'CUSTOM';
+  customInput.style.display = isCustom ? 'block' : 'none';
+  if (isCustom && !customInput.value) customInput.value = '45';
+}
+
+function getTaskReminderMinutesFromForm(target = 'new') {
+  const prefix = target === 'edit' ? 'edit-task' : 'task';
+  const sel = document.getElementById(`${prefix}-recordatorio`);
+  const customInput = document.getElementById(`${prefix}-recordatorio-custom`);
+  if (!sel) return 0;
+  if (sel.value === 'CUSTOM') {
+    const raw = Number(customInput?.value || 0);
+    return Number.isFinite(raw) ? Math.min(43200, Math.max(0, Math.round(raw))) : 0;
+  }
+  const raw = Number(sel.value || 0);
+  return Number.isFinite(raw) ? Math.min(43200, Math.max(0, Math.round(raw))) : 0;
+}
+
+function setTaskReminderFormValue(target = 'new', minutes = 15) {
+  const prefix = target === 'edit' ? 'edit-task' : 'task';
+  const sel = document.getElementById(`${prefix}-recordatorio`);
+  const customInput = document.getElementById(`${prefix}-recordatorio-custom`);
+  if (!sel) return;
+  const m = Math.max(0, Math.round(Number(minutes) || 0));
+  const presets = ['0', '15', '30', '60', '1440'];
+  if (presets.includes(String(m))) {
+    sel.value = String(m);
+    if (customInput) {
+      customInput.style.display = 'none';
+      customInput.value = '';
+    }
+  } else {
+    sel.value = 'CUSTOM';
+    if (customInput) {
+      customInput.style.display = 'block';
+      customInput.value = String(m);
+    }
+  }
+}
+
+function formatReminderMinutesLabel(minutes) {
+  const m = Math.max(0, Math.round(Number(minutes) || 0));
+  if (!m) return '';
+  if (m >= 1440 && m % 1440 === 0) {
+    const d = m / 1440;
+    return `${d} ${d === 1 ? 'día' : 'días'} antes`;
+  }
+  if (m >= 60 && m % 60 === 0) {
+    const h = m / 60;
+    return `${h} ${h === 1 ? 'hora' : 'horas'} antes`;
+  }
+  return `${m} min antes`;
+}
+
+function getTaskDueDateTimeMs(t) {
+  if (!t) return null;
+  const endDate = String(t.fechaFin || t.fecha || '').trim();
+  if (!endDate) return null;
+  const endTime = String(t.horaFin || '').trim();
+  const isoStr = endTime ? `${endDate}T${endTime}:00` : `${endDate}T23:59:59`;
+  const parsed = new Date(isoStr).getTime();
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function getTaskTriggerDateTimeMs(t) {
+  if (!t) return null;
+  const startDate = String(t.fechaInicio || '').trim();
+  const startTime = String(t.horaInicio || '').trim();
+  const endDate = String(t.fechaFin || t.fecha || '').trim();
+  const endTime = String(t.horaFin || '').trim();
+  let anchorDate = '';
+  let anchorTime = '';
+  if (startDate && startTime) {
+    anchorDate = startDate;
+    anchorTime = startTime;
+  } else if (endDate && endTime) {
+    anchorDate = endDate;
+    anchorTime = endTime;
+  } else if (endDate) {
+    anchorDate = endDate;
+    anchorTime = '09:00';
+  } else if (startDate) {
+    anchorDate = startDate;
+    anchorTime = '09:00';
+  }
+  if (!anchorDate) return null;
+  const parsed = new Date(`${anchorDate}T${anchorTime}:00`).getTime();
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function resetTaskForm() {
   const form = document.getElementById('task-form');
   if (form) form.reset();
   if (document.getElementById('task-titulo')) document.getElementById('task-titulo').value = '';
   if (document.getElementById('task-desc')) document.getElementById('task-desc').value = '';
+  if (document.getElementById('task-fecha-inicio')) document.getElementById('task-fecha-inicio').value = '';
+  if (document.getElementById('task-hora-inicio')) document.getElementById('task-hora-inicio').value = '';
   if (document.getElementById('task-fecha')) document.getElementById('task-fecha').value = todayISO();
+  if (document.getElementById('task-hora-fin')) document.getElementById('task-hora-fin').value = '';
+  setTaskReminderFormValue('new', 15);
   if (document.getElementById('task-categoria')) document.getElementById('task-categoria').value = 'GENERAL';
   if (document.getElementById('task-tag-input')) document.getElementById('task-tag-input').value = '';
   if (document.getElementById('task-images-input')) document.getElementById('task-images-input').value = '';
@@ -4751,7 +4940,11 @@ function resetEditTaskForm() {
   if (document.getElementById('edit-task-id')) document.getElementById('edit-task-id').value = '';
   if (document.getElementById('edit-task-titulo')) document.getElementById('edit-task-titulo').value = '';
   if (document.getElementById('edit-task-desc')) document.getElementById('edit-task-desc').value = '';
+  if (document.getElementById('edit-task-fecha-inicio')) document.getElementById('edit-task-fecha-inicio').value = '';
+  if (document.getElementById('edit-task-hora-inicio')) document.getElementById('edit-task-hora-inicio').value = '';
   if (document.getElementById('edit-task-fecha')) document.getElementById('edit-task-fecha').value = todayISO();
+  if (document.getElementById('edit-task-hora-fin')) document.getElementById('edit-task-hora-fin').value = '';
+  setTaskReminderFormValue('edit', 0);
   if (document.getElementById('edit-task-categoria')) document.getElementById('edit-task-categoria').value = 'GENERAL';
   if (document.getElementById('edit-task-tag-input')) document.getElementById('edit-task-tag-input').value = '';
   if (document.getElementById('edit-task-images-input')) document.getElementById('edit-task-images-input').value = '';
@@ -4768,7 +4961,11 @@ async function saveScheduledTask(e) {
   const pendingTagInput = document.getElementById('task-tag-input')?.value?.trim();
   if (pendingTagInput) addTaskTagFromInput('new');
 
-  const fecha = document.getElementById('task-fecha').value || todayISO();
+  const fechaInicio = document.getElementById('task-fecha-inicio')?.value || '';
+  const horaInicio = document.getElementById('task-hora-inicio')?.value || '';
+  const fecha = document.getElementById('task-fecha').value || fechaInicio || todayISO();
+  const horaFin = document.getElementById('task-hora-fin')?.value || '';
+  const recordatorioMinutos = getTaskReminderMinutesFromForm('new');
   const categoria = normalizeTaskCategory(document.getElementById('task-categoria')?.value || 'GENERAL');
   const titulo = document.getElementById('task-titulo').value.trim();
   const desc = (document.getElementById('task-desc')?.value || '').trim();
@@ -4788,6 +4985,11 @@ async function saveScheduledTask(e) {
   db.tasks.unshift({
     id: taskId,
     fecha,
+    fechaInicio,
+    horaInicio,
+    fechaFin: fecha,
+    horaFin,
+    recordatorioMinutos,
     categoria,
     tags: [...newTaskTags],
     titulo,
@@ -4808,7 +5010,17 @@ function openEditTaskModal(id) {
   const t = (db.tasks || []).find(x => x.id === id);
   if (!t) return;
   document.getElementById('edit-task-id').value = t.id;
-  document.getElementById('edit-task-fecha').value = t.fecha || todayISO();
+  if (document.getElementById('edit-task-fecha-inicio')) {
+    document.getElementById('edit-task-fecha-inicio').value = t.fechaInicio || '';
+  }
+  if (document.getElementById('edit-task-hora-inicio')) {
+    document.getElementById('edit-task-hora-inicio').value = t.horaInicio || '';
+  }
+  document.getElementById('edit-task-fecha').value = t.fechaFin || t.fecha || todayISO();
+  if (document.getElementById('edit-task-hora-fin')) {
+    document.getElementById('edit-task-hora-fin').value = t.horaFin || '';
+  }
+  setTaskReminderFormValue('edit', Number(t.recordatorioMinutos) || 0);
   if (document.getElementById('edit-task-categoria')) {
     document.getElementById('edit-task-categoria').value = normalizeTaskCategory(t.categoria, t.tipo);
   }
@@ -4861,7 +5073,18 @@ async function saveEditedTask(e) {
 
   const nowTs = Date.now();
   const imgs = [...editTaskImages];
-  t.fecha = document.getElementById('edit-task-fecha').value || todayISO();
+  const fechaInicio = document.getElementById('edit-task-fecha-inicio')?.value || '';
+  const horaInicio = document.getElementById('edit-task-hora-inicio')?.value || '';
+  const fechaFin = document.getElementById('edit-task-fecha').value || fechaInicio || todayISO();
+  const horaFin = document.getElementById('edit-task-hora-fin')?.value || '';
+  const recordatorioMinutos = getTaskReminderMinutesFromForm('edit');
+
+  t.fecha = fechaFin;
+  t.fechaInicio = fechaInicio;
+  t.horaInicio = horaInicio;
+  t.fechaFin = fechaFin;
+  t.horaFin = horaFin;
+  t.recordatorioMinutos = recordatorioMinutos;
   t.categoria = normalizeTaskCategory(document.getElementById('edit-task-categoria')?.value || 'GENERAL');
   t.tags = [...editTaskTags];
   t.titulo = document.getElementById('edit-task-titulo').value.trim();
@@ -4909,7 +5132,7 @@ function deleteScheduledTask(id) {
   openTrashConfirmModal({
     typeLabel: '📌 Tarea / Agenda',
     itemTitle: target.titulo || 'Tarea sin título',
-    itemSub: `${target.fecha || ''}${target.categoria ? ' · ' + target.categoria : ''}`,
+    itemSub: `${target.fechaFin || target.fecha || ''}${target.categoria ? ' · ' + target.categoria : ''}`,
     question: '¿Estás seguro de borrar esta tarea y ponerla en la papelera?',
     onConfirm: async () => {
       moveTaskToTrash(target.id);
@@ -4924,13 +5147,16 @@ function renderAgenda() {
   if (!listEl) return;
 
   const today = todayISO();
+  const nowMs = Date.now();
   const q = stripAccents(document.getElementById('task-search')?.value || '').trim().toLowerCase();
   const sortMode = document.getElementById('task-sort')?.value || 'RECIENTES';
 
   let tasks = [...(db.tasks || [])].sort((a, b) => {
     if (Boolean(a.done) !== Boolean(b.done)) return a.done ? 1 : -1;
     if (sortMode === 'PROGRAMADA') {
-      const cmp = (a.fecha || '').localeCompare(b.fecha || '');
+      const dueA = `${a.fechaFin || a.fecha || ''} ${a.horaFin || '23:59'}`;
+      const dueB = `${b.fechaFin || b.fecha || ''} ${b.horaFin || '23:59'}`;
+      const cmp = dueA.localeCompare(dueB);
       if (cmp !== 0) return cmp;
       return parseCreatedAtMs(b.createdAt) - parseCreatedAtMs(a.createdAt);
     }
@@ -4947,14 +5173,21 @@ function renderAgenda() {
     tasks = tasks.filter(t => {
       const catMeta = TASK_CATEGORIES[normalizeTaskCategory(t.categoria, t.tipo)] || TASK_CATEGORIES.GENERAL;
       const tagsStr = Array.isArray(t.tags) ? t.tags.join(' ') : '';
-      const hay = stripAccents(`${t.titulo || ''} ${t.desc || ''} ${catMeta.label} ${tagsStr} ${t.fecha || ''} ${formatDateDMY(t.fecha || '')}`).toLowerCase();
+      const dueDate = t.fechaFin || t.fecha || '';
+      const hay = stripAccents(`${t.titulo || ''} ${t.desc || ''} ${catMeta.label} ${tagsStr} ${t.fechaInicio || ''} ${dueDate} ${formatDateDMY(dueDate)}`).toLowerCase();
       return hay.includes(q);
     });
   }
 
   listEl.innerHTML = tasks.length ? tasks.map(t => {
-    const isOverdue = !t.done && t.fecha && t.fecha < today;
-    const isToday = !t.done && t.fecha === today;
+    const endDate = t.fechaFin || t.fecha || '';
+    const dueMs = getTaskDueDateTimeMs(t);
+    const isOverdue = !t.done && (
+      (dueMs !== null && t.horaFin)
+        ? (dueMs < nowMs)
+        : Boolean(endDate && endDate < today)
+    );
+    const isToday = !t.done && !isOverdue && (endDate === today || t.fechaInicio === today);
     const cardClass = t.done ? 'task-done' : (isOverdue ? 'task-overdue' : (isToday ? 'task-today' : ''));
     const imgs = getTaskImagesList(t);
     const pendingCount = !imgs.length && t.hasImages ? Math.max(1, Number(t.imageCount) || 1) : 0;
@@ -4971,6 +5204,13 @@ function renderAgenda() {
       </span>
     `).join('');
 
+    const reminderTxt = formatReminderMinutesLabel(t.recordatorioMinutos);
+    const startLabel = t.fechaInicio
+      ? `${formatDateDMY(t.fechaInicio)}${t.horaInicio ? ' ' + t.horaInicio : ''}`
+      : (t.horaInicio ? t.horaInicio : '');
+    const endLabel = endDate
+      ? `${formatDateDMY(endDate)}${t.horaFin ? ' ' + t.horaFin : ''}`
+      : '';
     const createdTxt = formatFullDateTimeStamp(t.createdAt);
     const updatedTxt = (t.updatedAt && t.updatedAt > (t.createdAt || 0) + 1000) ? formatFullDateTimeStamp(t.updatedAt) : '';
 
@@ -4983,10 +5223,12 @@ function renderAgenda() {
             ${t.desc ? `<div class="task-desc-text">${escapeAttr(t.desc)}</div>` : ''}
             <div class="task-card-badges-row">
               <span class="task-cat-pill">${escapeAttr(catMeta.label)}</span>
+              ${reminderTxt ? `<span class="task-reminder-pill">🔔 ${escapeAttr(reminderTxt)}</span>` : ''}
               ${tagsHtml}
             </div>
             <div class="task-timestamps-meta">
-              ${t.fecha ? `<span>${isOverdue ? '⚠️ ' : '📅 '}Objetivo: <strong>${escapeAttr(formatDateDMY(t.fecha))}</strong></span>` : ''}
+              ${startLabel ? `<span>🚀 Inicio: <strong>${escapeAttr(startLabel)}</strong></span>` : ''}
+              ${endLabel ? `<span>${isOverdue ? '⚠️ ' : '📅 '}Límite: <strong>${escapeAttr(endLabel)}</strong></span>` : ''}
               ${createdTxt ? `<span>🕒 Creada: ${escapeAttr(createdTxt)}</span>` : ''}
               ${updatedTxt ? `<span>✏️ Editada: ${escapeAttr(updatedTxt)}</span>` : ''}
             </div>
@@ -4994,6 +5236,7 @@ function renderAgenda() {
           </div>
         </div>
         <div class="action-icon-group" style="flex-shrink:0;">
+          <button type="button" class="task-alarm-btn" onclick="openTaskAlarmModal('${t.id}')" title="Guardar alarma en Calendario (.ics o Google Calendar)">⏰ Alarma</button>
           <button class="btn-icon" onclick="openEditTaskModal('${t.id}')" title="Editar">✏️</button>
           <button class="btn-icon btn-icon-del" onclick="deleteScheduledTask('${t.id}')" title="Eliminar">🗑</button>
         </div>
@@ -19047,3 +19290,869 @@ function updateOfflineBanner() {
     banner.style.display = isOffline ? 'flex' : 'none';
   }
 }
+
+/* =====================================================
+   PARTE 2: ALARMAS OFFLINE EN CALENDARIO (.ICS / GCAL)
+   ===================================================== */
+function padTwoDigits(n) {
+  return String(Math.max(0, Math.floor(Number(n) || 0))).padStart(2, '0');
+}
+
+function formatLocalIcsDateTime(d) {
+  return (
+    d.getFullYear() +
+    padTwoDigits(d.getMonth() + 1) +
+    padTwoDigits(d.getDate()) +
+    'T' +
+    padTwoDigits(d.getHours()) +
+    padTwoDigits(d.getMinutes()) +
+    padTwoDigits(d.getSeconds())
+  );
+}
+
+function formatUtcIcsDateTime(d) {
+  return (
+    d.getUTCFullYear() +
+    padTwoDigits(d.getUTCMonth() + 1) +
+    padTwoDigits(d.getUTCDate()) +
+    'T' +
+    padTwoDigits(d.getUTCHours()) +
+    padTwoDigits(d.getUTCMinutes()) +
+    padTwoDigits(d.getUTCSeconds()) +
+    'Z'
+  );
+}
+
+function escapeIcsText(raw) {
+  return String(raw || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\r?\n/g, '\\n')
+    .replace(/,/g, '\\,')
+    .replace(/;/g, '\\;');
+}
+
+function buildTaskCalendarWindow(task) {
+  const startDate = String(task?.fechaInicio || task?.fechaFin || task?.fecha || todayISO()).trim() || todayISO();
+  const endDate = String(task?.fechaFin || task?.fecha || startDate).trim() || startDate;
+  const startTime = String(task?.horaInicio || task?.horaFin || '09:00').trim();
+  const endTime = String(task?.horaFin || '').trim();
+
+  let startObj = new Date(`${startDate}T${startTime}:00`);
+  if (Number.isNaN(startObj.getTime())) startObj = new Date();
+
+  let endObj;
+  if (endTime) {
+    endObj = new Date(`${endDate}T${endTime}:00`);
+    if (Number.isNaN(endObj.getTime()) || endObj.getTime() <= startObj.getTime()) {
+      endObj = new Date(startObj.getTime() + 60 * 60 * 1000);
+    }
+  } else if (endDate > startDate) {
+    endObj = new Date(`${endDate}T18:00:00`);
+    if (Number.isNaN(endObj.getTime()) || endObj.getTime() <= startObj.getTime()) {
+      endObj = new Date(startObj.getTime() + 60 * 60 * 1000);
+    }
+  } else {
+    endObj = new Date(startObj.getTime() + 60 * 60 * 1000);
+  }
+
+  return { startObj, endObj, startDate, endDate, startTime, endTime };
+}
+
+function buildTaskIcsContent(task) {
+  if (!task) return '';
+  const { startObj, endObj } = buildTaskCalendarWindow(task);
+  const reminderMin = Math.max(0, Math.min(43200, Math.round(Number(task.recordatorioMinutos) || 0)));
+  const uid = `${String(task.id || 'TSK').replace(/[^a-zA-Z0-9_-]/g, '')}@rapibarbe.app`;
+  const summary = escapeIcsText(`Rapibarbe: ${task.titulo || 'Tarea pendiente'}`);
+  const descParts = [];
+  if (task.desc) descParts.push(task.desc);
+  if (Array.isArray(task.tags) && task.tags.length) descParts.push(`Etiquetas: ${task.tags.join(', ')}`);
+  const description = escapeIcsText(descParts.join('\n') || 'Recordatorio generado desde Gestor de Rapibarbe');
+
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Rapibarbe//Gestor PWA//ES',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:${uid}`,
+    `DTSTAMP:${formatUtcIcsDateTime(new Date())}`,
+    `DTSTART:${formatLocalIcsDateTime(startObj)}`,
+    `DTEND:${formatLocalIcsDateTime(endObj)}`,
+    `SUMMARY:${summary}`,
+    `DESCRIPTION:${description}`
+  ];
+
+  if (reminderMin > 0) {
+    lines.push(
+      'BEGIN:VALARM',
+      'ACTION:DISPLAY',
+      `DESCRIPTION:${summary}`,
+      `TRIGGER:-PT${reminderMin}M`,
+      'END:VALARM'
+    );
+  }
+
+  lines.push('END:VEVENT', 'END:VCALENDAR');
+  return lines.join('\r\n');
+}
+
+function buildTaskGoogleCalendarUrl(task) {
+  if (!task) return 'https://calendar.google.com/calendar/render?action=TEMPLATE';
+  const { startObj, endObj } = buildTaskCalendarWindow(task);
+  const datesParam = `${formatLocalIcsDateTime(startObj)}/${formatLocalIcsDateTime(endObj)}`;
+  const title = `Rapibarbe: ${task.titulo || 'Tarea'}`;
+  const detailsParts = [];
+  if (task.desc) detailsParts.push(task.desc);
+  const reminderLabel = formatReminderMinutesLabel(task.recordatorioMinutos);
+  if (reminderLabel) detailsParts.push(`Recordatorio sugerido: ${reminderLabel}`);
+  const params = new URLSearchParams({
+    action: 'TEMPLATE',
+    text: title,
+    dates: datesParam,
+    details: detailsParts.join('\n')
+  });
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+}
+
+function openTaskAlarmModal(taskId) {
+  const t = (db.tasks || []).find(x => x.id === taskId);
+  if (!t) return;
+  activeAlarmTaskId = t.id;
+
+  const nameEl = document.getElementById('task-alarm-task-name');
+  const schedEl = document.getElementById('task-alarm-schedule-text');
+  const gcalLink = document.getElementById('task-alarm-gcal-link');
+  const modal = document.getElementById('task-alarm-modal');
+
+  if (nameEl) nameEl.textContent = t.titulo || 'Tarea sin título';
+  if (schedEl) {
+    const startDate = t.fechaInicio || t.fechaFin || t.fecha || todayISO();
+    const endDate = t.fechaFin || t.fecha || startDate;
+    const remTxt = formatReminderMinutesLabel(t.recordatorioMinutos) || 'Al comenzar la tarea';
+    schedEl.innerHTML = [
+      `🚀 Inicio: <strong>${escapeAttr(formatDateDMY(startDate))} ${escapeAttr(t.horaInicio || t.horaFin || '09:00')}</strong>`,
+      `📅 Límite: <strong>${escapeAttr(formatDateDMY(endDate))}${t.horaFin ? ' ' + escapeAttr(t.horaFin) : ''}</strong>`,
+      `🔔 Aviso previo: <strong>${escapeAttr(remTxt)}</strong>`
+    ].join('<br />');
+  }
+  if (gcalLink) {
+    gcalLink.setAttribute('href', buildTaskGoogleCalendarUrl(t));
+  }
+  if (modal) modal.style.display = 'flex';
+}
+
+function downloadActiveTaskIcs() {
+  const t = (db.tasks || []).find(x => x.id === activeAlarmTaskId);
+  if (!t) return;
+  const icsText = buildTaskIcsContent(t);
+  if (!icsText) return;
+  const blob = new Blob([icsText], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const cleanTitle = stripAccents(t.titulo || 'tarea').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'alarma';
+  a.href = url;
+  a.download = `rapibarbe-${cleanTitle}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => {
+    try { URL.revokeObjectURL(url); } catch (e) {}
+  }, 2000);
+  closeModal('task-alarm-modal');
+  showToast('📅 Archivo de alarma (.ics) descargado · Abrilo para guardarlo en tu calendario');
+}
+
+/* =====================================================
+   PARTE 3: CENTRO DE ALERTAS, AUDIO OFFLINE Y TELEGRAM ($0)
+   ===================================================== */
+function loadSeenAlertsRegistry() {
+  try {
+    const raw = localStorage.getItem(SEEN_ALERTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        seenAlertsRegistry = parsed;
+        return;
+      }
+    }
+  } catch (e) {}
+  seenAlertsRegistry = {};
+}
+
+function saveSeenAlertsRegistry() {
+  const cutoff = Date.now() - (45 * 24 * 60 * 60 * 1000);
+  const pruned = {};
+  Object.entries(seenAlertsRegistry || {}).forEach(([k, val]) => {
+    if (!val || typeof val !== 'object') return;
+    const latest = Math.max(Number(val.notifiedAt) || 0, Number(val.readAt) || 0);
+    if (latest >= cutoff) pruned[k] = val;
+  });
+  seenAlertsRegistry = pruned;
+  try {
+    localStorage.setItem(SEEN_ALERTS_KEY, JSON.stringify(pruned));
+  } catch (e) {}
+}
+
+function loadAlertsAndTelegramConfig() {
+  try {
+    const rawA = localStorage.getItem(ALERTS_CONFIG_KEY);
+    if (rawA) {
+      const parsedA = JSON.parse(rawA);
+      if (parsedA && typeof parsedA === 'object') {
+        alertsConfig = {
+          lowStockThreshold: Math.max(0, Math.min(500, Math.round(Number(parsedA.lowStockThreshold ?? 3) || 0))),
+          soundType: ['chime', 'bell', 'pulse', 'custom', 'mute'].includes(parsedA.soundType) ? parsedA.soundType : 'chime',
+          customSoundName: String(parsedA.customSoundName || ''),
+          browserNotify: Boolean(parsedA.browserNotify)
+        };
+      }
+    }
+  } catch (e) {}
+
+  try {
+    const rawT = localStorage.getItem(TELEGRAM_CONFIG_KEY);
+    if (rawT) {
+      const parsedT = JSON.parse(rawT);
+      if (parsedT && typeof parsedT === 'object') {
+        telegramConfig = {
+          botToken: String(parsedT.botToken || '').trim(),
+          chatId: String(parsedT.chatId || '').trim(),
+          onOrder: parsedT.onOrder !== false,
+          onStock0: parsedT.onStock0 !== false,
+          onTask: parsedT.onTask !== false
+        };
+      }
+    }
+  } catch (e) {}
+
+  loadSeenAlertsRegistry();
+  syncAlertsAndTelegramInputsUi();
+}
+
+function syncAlertsAndTelegramInputsUi() {
+  const thEl = document.getElementById('alert-stock-threshold');
+  if (thEl) thEl.value = String(alertsConfig.lowStockThreshold ?? 3);
+
+  const soundEl = document.getElementById('alert-sound-select');
+  if (soundEl) soundEl.value = alertsConfig.soundType || 'chime';
+
+  const audioNameEl = document.getElementById('alert-custom-audio-name');
+  const clearAudioBtn = document.getElementById('alert-custom-audio-clear');
+  if (audioNameEl) {
+    audioNameEl.textContent = alertsConfig.customSoundName
+      ? `Audio cargado: ${alertsConfig.customSoundName}`
+      : 'Sin audio personalizado cargado';
+  }
+  if (clearAudioBtn) {
+    clearAudioBtn.style.display = alertsConfig.customSoundName ? 'inline-flex' : 'none';
+  }
+
+  const tgTokenEl = document.getElementById('tg-bot-token');
+  const tgChatEl = document.getElementById('tg-chat-id');
+  const tgOrdEl = document.getElementById('tg-on-order');
+  const tgStkEl = document.getElementById('tg-on-stock0');
+  const tgTskEl = document.getElementById('tg-on-task');
+  if (tgTokenEl) tgTokenEl.value = telegramConfig.botToken || '';
+  if (tgChatEl) tgChatEl.value = telegramConfig.chatId || '';
+  if (tgOrdEl) tgOrdEl.checked = telegramConfig.onOrder !== false;
+  if (tgStkEl) tgStkEl.checked = telegramConfig.onStock0 !== false;
+  if (tgTskEl) tgTskEl.checked = telegramConfig.onTask !== false;
+
+  updateBrowserNotifyStatusLabel();
+}
+
+function updateBrowserNotifyStatusLabel() {
+  const el = document.getElementById('alert-browser-notify-status');
+  if (!el) return;
+  if (typeof Notification === 'undefined') {
+    el.textContent = 'Estado: este navegador no admite avisos';
+    return;
+  }
+  if (Notification.permission === 'granted') {
+    el.textContent = 'Estado: ✅ Activas en este dispositivo';
+  } else if (Notification.permission === 'denied') {
+    el.textContent = 'Estado: 🚫 Bloqueadas en permisos del navegador';
+  } else {
+    el.textContent = 'Estado: pendiente de activar';
+  }
+}
+
+async function requestBrowserNotificationPermission() {
+  if (typeof Notification === 'undefined') {
+    showToast('Este navegador no admite notificaciones del sistema');
+    return;
+  }
+  try {
+    const perm = await Notification.requestPermission();
+    alertsConfig.browserNotify = perm === 'granted';
+    localStorage.setItem(ALERTS_CONFIG_KEY, JSON.stringify(alertsConfig));
+    updateBrowserNotifyStatusLabel();
+    if (perm === 'granted') {
+      showToast('🔔 Notificaciones activadas en este dispositivo');
+      try {
+        new Notification('Rapibarbe', {
+          body: 'Las alertas de stock, pedidos y tareas ya están activas.',
+          icon: './icon-192.png'
+        });
+      } catch (e) {}
+    } else {
+      showToast('Permiso de notificaciones no otorgado');
+    }
+  } catch (e) {
+    updateBrowserNotifyStatusLabel();
+  }
+}
+
+async function hydrateCustomAlertAudioFromIdb() {
+  try {
+    const rec = await idbGet(APP_STATE_STORE, CUSTOM_ALERT_AUDIO_KEY);
+    if (rec && rec.dataUrl) {
+      customAlertAudioDataUrl = String(rec.dataUrl);
+      customAlertAudioMime = String(rec.mime || '');
+      if (rec.name && !alertsConfig.customSoundName) {
+        alertsConfig.customSoundName = String(rec.name);
+      }
+      syncAlertsAndTelegramInputsUi();
+    }
+  } catch (e) {}
+}
+
+function handleCustomAlertAudioUpload(event) {
+  const file = event?.target?.files?.[0];
+  if (!file) return;
+  if (file.size > 3 * 1024 * 1024) {
+    showToast('⚠️ El audio debe pesar menos de 3 MB');
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const dataUrl = String(reader.result || '');
+    if (!dataUrl.startsWith('data:audio')) {
+      showToast('⚠️ Seleccioná un archivo de audio válido (.mp3, .wav, .ogg)');
+      return;
+    }
+    customAlertAudioDataUrl = dataUrl;
+    customAlertAudioMime = file.type || 'audio/mpeg';
+    alertsConfig.customSoundName = file.name || 'audio-alerta';
+    alertsConfig.soundType = 'custom';
+    try {
+      await idbPut(APP_STATE_STORE, {
+        key: CUSTOM_ALERT_AUDIO_KEY,
+        dataUrl: customAlertAudioDataUrl,
+        mime: customAlertAudioMime,
+        name: alertsConfig.customSoundName,
+        updatedAt: Date.now()
+      });
+      localStorage.setItem(ALERTS_CONFIG_KEY, JSON.stringify(alertsConfig));
+    } catch (e) {}
+    syncAlertsAndTelegramInputsUi();
+    showToast(`🎵 Audio "${alertsConfig.customSoundName}" guardado offline`);
+    playConfiguredAlertSound(true);
+  };
+  reader.readAsDataURL(file);
+  event.target.value = '';
+}
+
+async function clearCustomAlertAudio() {
+  customAlertAudioDataUrl = '';
+  customAlertAudioMime = '';
+  alertsConfig.customSoundName = '';
+  if (alertsConfig.soundType === 'custom') alertsConfig.soundType = 'chime';
+  try {
+    await idbDelete(APP_STATE_STORE, CUSTOM_ALERT_AUDIO_KEY);
+    localStorage.setItem(ALERTS_CONFIG_KEY, JSON.stringify(alertsConfig));
+  } catch (e) {}
+  syncAlertsAndTelegramInputsUi();
+  showToast('Audio personalizado eliminado');
+}
+
+function onAlertSoundSelectChange() {
+  const sel = document.getElementById('alert-sound-select');
+  if (!sel) return;
+  alertsConfig.soundType = sel.value || 'chime';
+  try {
+    localStorage.setItem(ALERTS_CONFIG_KEY, JSON.stringify(alertsConfig));
+  } catch (e) {}
+}
+
+function playSynthesizedTone(kind = 'chime') {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return false;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+
+    const scheduleNote = (freq, startOffset, duration, type = 'sine', peakGain = 0.14) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration + 0.02);
+    };
+
+    if (kind === 'bell') {
+      scheduleNote(880, 0, 0.35, 'triangle', 0.16);
+      scheduleNote(1318.5, 0.03, 0.42, 'sine', 0.12);
+    } else if (kind === 'pulse') {
+      scheduleNote(784, 0, 0.15, 'square', 0.08);
+      scheduleNote(784, 0.2, 0.18, 'square', 0.09);
+      scheduleNote(987.77, 0.42, 0.24, 'triangle', 0.12);
+    } else {
+      scheduleNote(1046.5, 0, 0.22, 'sine', 0.13);
+      scheduleNote(1318.51, 0.12, 0.32, 'sine', 0.14);
+    }
+
+    setTimeout(() => {
+      try { ctx.close(); } catch (e) {}
+    }, 1100);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function playConfiguredAlertSound(isManualTest = false) {
+  const mode = document.getElementById('alert-sound-select')?.value || alertsConfig.soundType || 'chime';
+  if (mode === 'mute') {
+    if (isManualTest) showToast('🔕 Tenés el sonido en Silencio');
+    return false;
+  }
+  if (mode === 'custom') {
+    if (!customAlertAudioDataUrl) {
+      await hydrateCustomAlertAudioFromIdb();
+    }
+    if (customAlertAudioDataUrl) {
+      try {
+        const audio = new Audio(customAlertAudioDataUrl);
+        audio.volume = 0.85;
+        await audio.play();
+        return true;
+      } catch (e) {
+        return playSynthesizedTone('chime');
+      }
+    }
+  }
+  return playSynthesizedTone(mode);
+}
+
+function saveAlertsAndTelegramConfig(e) {
+  if (e && typeof e.preventDefault === 'function') e.preventDefault();
+  const thresholdRaw = Number(document.getElementById('alert-stock-threshold')?.value ?? 3);
+  alertsConfig.lowStockThreshold = Number.isFinite(thresholdRaw) ? Math.max(0, Math.min(500, Math.round(thresholdRaw))) : 3;
+  alertsConfig.soundType = document.getElementById('alert-sound-select')?.value || 'chime';
+
+  telegramConfig = {
+    botToken: String(document.getElementById('tg-bot-token')?.value || '').trim(),
+    chatId: String(document.getElementById('tg-chat-id')?.value || '').trim(),
+    onOrder: document.getElementById('tg-on-order') ? Boolean(document.getElementById('tg-on-order').checked) : true,
+    onStock0: document.getElementById('tg-on-stock0') ? Boolean(document.getElementById('tg-on-stock0').checked) : true,
+    onTask: document.getElementById('tg-on-task') ? Boolean(document.getElementById('tg-on-task').checked) : true
+  };
+
+  try {
+    localStorage.setItem(ALERTS_CONFIG_KEY, JSON.stringify(alertsConfig));
+    localStorage.setItem(TELEGRAM_CONFIG_KEY, JSON.stringify(telegramConfig));
+  } catch (err) {}
+
+  evaluateAlertCenter({ allowSound: false, allowBrowserNotify: false });
+  showToast('💾 Configuración de alertas y Telegram guardada');
+}
+
+async function sendTelegramAlert(messageText, opts = {}) {
+  const token = String(opts.botToken ?? telegramConfig.botToken ?? '').trim();
+  const chatId = String(opts.chatId ?? telegramConfig.chatId ?? '').trim();
+  if (!token || !chatId) return { ok: false, skipped: true };
+
+  const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (browserOffline || (!opts.isTest && !isRealOnlineState)) {
+    return { ok: false, offline: true };
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => {
+    try { controller.abort(); } catch (e) {}
+  }, 6000) : null;
+
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller ? controller.signal : undefined,
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: String(messageText || '').slice(0, 3800)
+      })
+    });
+    const data = await resp.json().catch(() => null);
+    return { ok: Boolean(resp.ok && data && data.ok), status: resp.status, data };
+  } catch (err) {
+    return { ok: false, networkError: true };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function sendTelegramTestMessage() {
+  const token = String(document.getElementById('tg-bot-token')?.value || telegramConfig.botToken || '').trim();
+  const chatId = String(document.getElementById('tg-chat-id')?.value || telegramConfig.chatId || '').trim();
+  if (!token || !chatId) {
+    showToast('⚠️ Completá primero tu Bot Token y Chat ID');
+    return;
+  }
+  saveAlertsAndTelegramConfig(null);
+  const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (browserOffline) {
+    showToast('🟠 Sin conexión en este momento para enviar la prueba');
+    return;
+  }
+  showToast('✈️ Enviando mensaje de prueba a Telegram...');
+  const res = await sendTelegramAlert(
+    `✅ Prueba exitosa de Gestor Rapibarbe\n📅 ${formatFullDateTimeStamp(Date.now())}\nLas alertas gratuitas a tu celular y PC ya quedaron listas.`,
+    { botToken: token, chatId, isTest: true }
+  );
+  if (res.ok) {
+    showToast('✅ ¡Mensaje enviado! Revisá tu Telegram');
+  } else {
+    showToast('⚠️ No se pudo enviar. Verificá Bot Token, Chat ID y haber tocado "Iniciar" en tu bot.');
+  }
+}
+
+function refreshTelegramEventBaseline() {
+  knownOrderIdsBaseline = new Set((db.orders || []).map(o => o && o.id).filter(Boolean));
+  knownTaskIdsBaseline = new Set((db.tasks || []).map(t => t && t.id).filter(Boolean));
+  knownPositiveStockCodesBaseline = new Set(
+    (db.inv || [])
+      .filter(p => p && !isInvCombo(p) && (Number(p.stock) || 0) > 0)
+      .map(p => String(p.codigo || p.id || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+  alertsBaselineReady = true;
+}
+
+function dispatchTelegramAlertsForLocalDiff() {
+  if (!alertsBaselineReady) {
+    refreshTelegramEventBaseline();
+    return;
+  }
+
+  const hasTgCreds = Boolean(telegramConfig.botToken && telegramConfig.chatId);
+  const newOrders = (db.orders || []).filter(o => o && o.id && !knownOrderIdsBaseline.has(o.id));
+  const newTasks = (db.tasks || []).filter(t => t && t.id && !knownTaskIdsBaseline.has(t.id));
+  const stockZeroHit = (db.inv || []).filter(p => {
+    if (!p || isInvCombo(p)) return false;
+    const key = String(p.codigo || p.id || '').trim().toUpperCase();
+    return key && knownPositiveStockCodesBaseline.has(key) && (Number(p.stock) || 0) <= 0;
+  });
+
+  refreshTelegramEventBaseline();
+  if (!hasTgCreds) return;
+
+  if (telegramConfig.onOrder && newOrders.length > 0) {
+    newOrders.slice(0, 3).forEach(o => {
+      const itemsLine = Array.isArray(o.items) && o.items.length
+        ? o.items.map(it => `${it.qty}x ${it.producto}`).join(', ')
+        : (o.detalleManual || 'Sin detalle');
+      const msg = [
+        `📦 NUEVO PEDIDO EN RAPIBARBE`,
+        `💈 Cliente: ${String(o.cliente || 'Sin nombre').replace('|', ' · ')}`,
+        `🧾 Detalle: ${itemsLine}`,
+        `💰 Total est.: ${fmtMoney(o.totalEstimado || 0)}`
+      ].join('\n');
+      void sendTelegramAlert(msg);
+    });
+  }
+
+  if (telegramConfig.onStock0 && stockZeroHit.length > 0) {
+    const names = stockZeroHit.slice(0, 5).map(p => `• ${p.codigo} - ${p.producto}`).join('\n');
+    const msg = `🔴 STOCK EN 0 (AGOTADO)\n${names}\nFecha: ${formatFullDateTimeStamp(Date.now())}`;
+    void sendTelegramAlert(msg);
+  }
+
+  if (telegramConfig.onTask && newTasks.length > 0) {
+    newTasks.slice(0, 3).forEach(t => {
+      const endDate = t.fechaFin || t.fecha || todayISO();
+      const remTxt = formatReminderMinutesLabel(t.recordatorioMinutos) || 'Sin aviso previo';
+      const msg = [
+        `📌 NUEVA TAREA EN AGENDA`,
+        `📝 ${t.titulo || 'Sin título'}`,
+        `📅 Límite: ${formatDateDMY(endDate)}${t.horaFin ? ' ' + t.horaFin : ''}`,
+        `🔔 Recordatorio: ${remTxt}`
+      ].join('\n');
+      void sendTelegramAlert(msg);
+    });
+  }
+}
+
+function collectCurrentAlerts() {
+  const alerts = [];
+  const threshold = Math.max(0, Math.round(Number(alertsConfig.lowStockThreshold ?? 3) || 0));
+  const nowMs = Date.now();
+  const today = todayISO();
+  const sevenDaysAgoDate = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+  // 1. Stock bajo / agotado
+  (db.inv || []).forEach(p => {
+    if (!p || isInvCombo(p)) return;
+    const stock = Number(p.stock) || 0;
+    if (stock <= threshold) {
+      const code = String(p.codigo || p.id || '').trim().toUpperCase();
+      alerts.push({
+        key: `STOCK:${code}:${stock <= 0 ? 'ZERO' : 'LOW'}`,
+        category: 'STOCK',
+        severity: stock <= 0 ? 'critical' : 'warning',
+        title: stock <= 0 ? `🔴 Sin stock: ${p.producto}` : `📦 Stock bajo (${stock} u.): ${p.producto}`,
+        subtitle: `Código ${code} · Stock actual: ${stock} (umbral ≤ ${threshold})`,
+        tab: 'inventario',
+        ts: Number(p.updatedAt) || nowMs
+      });
+    }
+  });
+
+  // 2. Pedidos pendientes / preparados
+  (db.orders || []).forEach(o => {
+    const estado = String(o?.estado || 'PENDIENTE').toUpperCase();
+    if (estado !== 'ENTREGADO') {
+      const itemsPreview = Array.isArray(o.items) && o.items.length
+        ? o.items.slice(0, 2).map(it => `${it.qty}x ${it.producto}`).join(', ')
+        : (o.detalleManual || 'Pedido pendiente');
+      alerts.push({
+        key: `ORDER:${o.id}:${estado}`,
+        category: 'PEDIDO',
+        severity: estado === 'PENDIENTE' ? 'warning' : 'info',
+        title: `📋 Pedido ${estado}: ${String(o.cliente || 'Cliente').replace('|', ' · ')}`,
+        subtitle: `${itemsPreview} · ${fmtMoney(o.totalEstimado || 0)}`,
+        tab: 'pedidos',
+        ts: Number(o.createdAt) || nowMs
+      });
+    }
+  });
+
+  // 3. Deudas vencidas o cerca/sobre el límite de categoría
+  (db.clients || []).forEach(c => {
+    const saldo = getClientBalance(c);
+    if (saldo <= 0) return;
+    const tier = getClientTierMeta(c);
+    const ratio = tier.limit > 0 ? saldo / tier.limit : 0;
+    const b1 = (c.barberia || '').trim().toUpperCase();
+    const b2 = (c.barbero || '').trim().toUpperCase();
+    const clientMovs = movsByClientKey.size > 0
+      ? (movsByClientKey.get(`${b1}||${b2}`) || []).map(x => x.m)
+      : (db.movs || []).filter(m =>
+          (m.barberia || '').trim().toUpperCase() === b1 && (m.barbero || '').trim().toUpperCase() === b2
+        );
+    const latestDate = clientMovs.reduce((max, m) => (m.fecha > max ? m.fecha : max), '');
+    const isStale = !latestDate || latestDate < sevenDaysAgoDate;
+
+    if (ratio >= 0.85 || isStale) {
+      const overCap = ratio >= 1;
+      alerts.push({
+        key: `DEBT:${c.id}:${overCap ? 'OVERCAP' : (ratio >= 0.85 ? 'NEARCAP' : 'STALE')}`,
+        category: 'DEUDA',
+        severity: overCap ? 'critical' : 'warning',
+        title: `${overCap ? '🚨 Límite superado' : '💸 Cobranza pendiente'}: ${c.barberia}${c.barbero ? ' · ' + c.barbero : ''}`,
+        subtitle: `Saldo: ${fmtMoney(saldo)} · Nivel ${tier.label} (tope ${fmtMoney(tier.limit)})${isStale ? ' · +7 días sin abono' : ''}`,
+        tab: 'clientes',
+        ts: Number(c.updatedAt) || nowMs
+      });
+    }
+  });
+
+  // 4. Tareas vencidas o dentro de su ventana de recordatorio
+  (db.tasks || []).forEach(t => {
+    if (!t || t.done) return;
+    const endDate = t.fechaFin || t.fecha || '';
+    const dueMs = getTaskDueDateTimeMs(t);
+    const isOverdue = (dueMs !== null && t.horaFin)
+      ? (dueMs < nowMs)
+      : Boolean(endDate && endDate < today);
+    const triggerMs = getTaskTriggerDateTimeMs(t);
+    const remMin = Math.max(0, Number(t.recordatorioMinutos) || 0);
+    const inReminderWindow = triggerMs !== null && remMin > 0 && nowMs >= (triggerMs - remMin * 60000);
+    const isDueToday = endDate === today || t.fechaInicio === today;
+
+    if (isOverdue || inReminderWindow || isDueToday) {
+      alerts.push({
+        key: `TASK:${t.id}:${isOverdue ? 'OVER' : (inReminderWindow ? 'REM' : 'TODAY')}`,
+        category: 'TAREA',
+        severity: isOverdue ? 'critical' : 'warning',
+        title: `${isOverdue ? '⚠️ Tarea vencida' : '⏰ Recordatorio de tarea'}: ${t.titulo}`,
+        subtitle: `${endDate ? 'Límite ' + formatDateDMY(endDate) + (t.horaFin ? ' ' + t.horaFin : '') : 'Pendiente'}${remMin ? ' · ' + formatReminderMinutesLabel(remMin) : ''}`,
+        tab: 'agenda',
+        taskId: t.id,
+        ts: Number(t.updatedAt) || Number(t.createdAt) || nowMs
+      });
+    }
+  });
+
+  const sevRank = { critical: 0, warning: 1, info: 2 };
+  alerts.sort((a, b) => {
+    const sDiff = (sevRank[a.severity] ?? 2) - (sevRank[b.severity] ?? 2);
+    if (sDiff !== 0) return sDiff;
+    return (b.ts || 0) - (a.ts || 0);
+  });
+
+  return alerts;
+}
+
+function updateAlertsTopbarBadge(precomputedAlerts = null) {
+  const alerts = precomputedAlerts || collectCurrentAlerts();
+  const unreadCount = alerts.filter(a => !(seenAlertsRegistry[a.key] && seenAlertsRegistry[a.key].readAt)).length;
+  const badgeEl = document.getElementById('alerts-topbar-count');
+  const btnEl = document.getElementById('alerts-topbar-btn');
+  if (badgeEl) {
+    if (unreadCount > 0) {
+      badgeEl.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
+      badgeEl.style.display = 'inline-flex';
+    } else {
+      badgeEl.style.display = 'none';
+    }
+  }
+  if (btnEl) {
+    btnEl.classList.toggle('has-unread', unreadCount > 0);
+  }
+  return { alerts, unreadCount };
+}
+
+function evaluateAlertCenter(opts = {}) {
+  const { alerts, unreadCount } = updateAlertsTopbarBadge();
+  const nowMs = Date.now();
+  const repeatCooldownMs = 6 * 60 * 60 * 1000;
+  let registryChanged = false;
+  const newlyTriggered = [];
+
+  alerts.forEach(a => {
+    const entry = seenAlertsRegistry[a.key] || {};
+    const lastNotifiedAt = Number(entry.notifiedAt) || 0;
+    if (!lastNotifiedAt || (nowMs - lastNotifiedAt) > repeatCooldownMs) {
+      seenAlertsRegistry[a.key] = {
+        readAt: Number(entry.readAt) || 0,
+        notifiedAt: nowMs
+      };
+      registryChanged = true;
+      newlyTriggered.push(a);
+    }
+  });
+
+  if (registryChanged) {
+    saveSeenAlertsRegistry();
+  }
+
+  if (!opts.seedOnly && newlyTriggered.length > 0) {
+    if (opts.allowSound) {
+      playConfiguredAlertSound(false);
+    }
+    if (opts.allowBrowserNotify && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      const top = newlyTriggered[0];
+      try {
+        new Notification(top.title, {
+          body: top.subtitle,
+          icon: './icon-192.png'
+        });
+      } catch (e) {}
+    }
+  }
+
+  const alertsModal = document.getElementById('alerts-center-modal');
+  if (alertsModal && alertsModal.style.display === 'flex') {
+    renderAlertsCenterModal(alerts);
+  }
+  return { total: alerts.length, unreadCount };
+}
+
+function setAlertsModalFilter(filterKey, btn) {
+  activeAlertsModalFilter = filterKey || 'TODAS';
+  document.querySelectorAll('#alerts-center-filters .chip').forEach(c => c.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderAlertsCenterModal();
+}
+
+function openAlertsCenterModal() {
+  const modal = document.getElementById('alerts-center-modal');
+  if (!modal) return;
+  renderAlertsCenterModal();
+  modal.style.display = 'flex';
+}
+
+function markSingleAlertSeenAndGo(alertKey, targetTab) {
+  if (alertKey) {
+    const prev = seenAlertsRegistry[alertKey] || {};
+    seenAlertsRegistry[alertKey] = {
+      notifiedAt: Number(prev.notifiedAt) || Date.now(),
+      readAt: Date.now()
+    };
+    saveSeenAlertsRegistry();
+    updateAlertsTopbarBadge();
+  }
+  closeModal('alerts-center-modal');
+  if (targetTab) switchTab(targetTab);
+}
+
+function markAllAlertsAsSeen() {
+  const alerts = collectCurrentAlerts();
+  const nowMs = Date.now();
+  alerts.forEach(a => {
+    const prev = seenAlertsRegistry[a.key] || {};
+    seenAlertsRegistry[a.key] = {
+      notifiedAt: Number(prev.notifiedAt) || nowMs,
+      readAt: nowMs
+    };
+  });
+  saveSeenAlertsRegistry();
+  updateAlertsTopbarBadge(alerts);
+  renderAlertsCenterModal(alerts);
+  showToast('✓ Todas las alertas marcadas como vistas');
+}
+
+function renderAlertsCenterModal(precomputedAlerts = null) {
+  const listEl = document.getElementById('alerts-center-list');
+  const subEl = document.getElementById('alerts-center-subtitle');
+  if (!listEl) return;
+
+  const allAlerts = precomputedAlerts || collectCurrentAlerts();
+  const unreadCount = allAlerts.filter(a => !(seenAlertsRegistry[a.key] && seenAlertsRegistry[a.key].readAt)).length;
+  if (subEl) {
+    subEl.textContent = allAlerts.length
+      ? `${allAlerts.length} aviso(s) activos · ${unreadCount} sin revisar`
+      : 'Todo al día: sin alertas pendientes';
+  }
+
+  const filtered = activeAlertsModalFilter === 'TODAS'
+    ? allAlerts
+    : allAlerts.filter(a => a.category === activeAlertsModalFilter);
+
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="muted" style="padding:20px; text-align:center;">🎉 No hay alertas activas en esta categoría.</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered.map(a => {
+    const isSeen = Boolean(seenAlertsRegistry[a.key] && seenAlertsRegistry[a.key].readAt);
+    const sevClass = a.severity === 'critical' ? 'is-critical' : (a.severity === 'warning' ? 'is-warning' : '');
+    const safeKey = escapeAttr(a.key);
+    const safeTab = escapeAttr(a.tab || 'dashboard');
+    const alarmBtn = a.taskId
+      ? `<button type="button" class="task-alarm-btn" onclick="openTaskAlarmModal('${escapeAttr(a.taskId)}')">⏰ Alarma</button>`
+      : '';
+    return `
+      <div class="alert-center-item ${sevClass} ${isSeen ? 'is-seen' : ''}">
+        <div class="alert-center-item-main">
+          <div class="alert-center-item-title">${escapeAttr(a.title)}</div>
+          <div class="alert-center-item-sub">${escapeAttr(a.subtitle)}</div>
+        </div>
+        <div class="alert-center-item-actions">
+          ${alarmBtn}
+          <button type="button" class="btn-ghost btn-sm" onclick="markSingleAlertSeenAndGo('${safeKey}', '${safeTab}')">Ir →</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+

@@ -215,12 +215,18 @@ service cloud.firestore {
           'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'fecha', 'categoria', 'tags', 'titulo', 'desc',
+          'id', 'fecha', 'fechaInicio', 'horaInicio', 'fechaFin', 'horaFin', 'recordatorioMinutos',
+          'categoria', 'tags', 'titulo', 'desc',
           'hasImages', 'imageCount', 'done', 'createdAt', 'updatedAt',
           'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && isValidId(data.id) && data.id == taskId
         && data.fecha is string && data.fecha.size() <= 32
+        && (!('fechaInicio' in data) || (data.fechaInicio is string && data.fechaInicio.size() <= 32))
+        && (!('horaInicio' in data) || (data.horaInicio is string && data.horaInicio.size() <= 16))
+        && (!('fechaFin' in data) || (data.fechaFin is string && data.fechaFin.size() <= 32))
+        && (!('horaFin' in data) || (data.horaFin is string && data.horaFin.size() <= 16))
+        && (!('recordatorioMinutos' in data) || ((data.recordatorioMinutos is int || data.recordatorioMinutos is float) && data.recordatorioMinutos >= 0 && data.recordatorioMinutos <= 43200))
         && data.categoria in ['GENERAL', 'COMPRAS', 'LOGISTICA', 'STOCK', 'CONTENIDO', 'ADMIN']
         && data.tags is list && data.tags.size() <= 20 && (data.tags.size() == 0 || data.tags[0] is string)
         && data.titulo is string && data.titulo.size() >= 1 && data.titulo.size() <= 240
@@ -495,7 +501,10 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['done', 'updatedAt', 'fsUpdatedAt'])
             ||
             // Action: Edit task details or attachments
-            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'categoria', 'tags', 'titulo', 'desc', 'hasImages', 'imageCount', 'done', 'updatedAt', 'fsUpdatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fecha', 'fechaInicio', 'horaInicio', 'fechaFin', 'horaFin', 'recordatorioMinutos',
+              'categoria', 'tags', 'titulo', 'desc', 'hasImages', 'imageCount', 'done', 'updatedAt', 'fsUpdatedAt'
+            ])
           );
         allow delete: if isOwner(userId) && isValidId(taskId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
       }

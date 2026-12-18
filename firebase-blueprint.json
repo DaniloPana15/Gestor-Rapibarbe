@@ -446,6 +446,30 @@
           "type": "string",
           "maxLength": 32
         },
+        "fechaInicio": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional start date (YYYY-MM-DD)."
+        },
+        "horaInicio": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Optional start time (HH:MM)."
+        },
+        "fechaFin": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional end/target date (YYYY-MM-DD)."
+        },
+        "horaFin": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Optional end/target time (HH:MM)."
+        },
+        "recordatorioMinutos": {
+          "type": "number",
+          "description": "Optional advance reminder in minutes before start/end (0 to 43200)."
+        },
         "categoria": {
           "type": "string",
           "enum": ["GENERAL", "COMPRAS", "LOGISTICA", "STOCK", "CONTENIDO", "ADMIN"]

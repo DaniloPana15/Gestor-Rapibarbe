@@ -40,6 +40,8 @@ export const OperationType = Object.freeze({
 
 const COLLECTION_NAMES = ['clients', 'movs', 'inv', 'orders', 'tasks', 'invoices', 'trash'];
 const FIREBASE_UID_KEY = 'rapibarbe_fb_uid_v1';
+const FIREBASE_LAST_PROFILE_KEY = 'rapibarbe_fb_last_profile_v1';
+const FIREBASE_EXPLICIT_SIGNOUT_KEY = 'rapibarbe_fb_logged_out_v1';
 const FIREBASE_BOOTSTRAP_KEY = 'rapibarbe_fb_bootstrapped_v1';
 const DELTA_SYNC_PREFIX = 'rapibarbe_last_delta_sync_';
 const PENDING_DELETES_PREFIX = 'rapibarbe_pending_deletes_';
@@ -55,6 +57,7 @@ let auth = null;
 let firestoreDb = null;
 let initPromise = null;
 let currentUser = null;
+let offlineCachedProfile = null;
 let workspaceReady = false;
 let unsubscribers = [];
 let metaUnsubscriber = null;
@@ -79,6 +82,69 @@ let inFlightNetCheckPromise = null;
 let inFlightResumePromise = null;
 let lastResumeRunAt = 0;
 const MAX_PERMANENT_ERROR_RETRIES = 2;
+
+function saveLastConnectedProfile(user) {
+  if (!user || !user.uid) return;
+  try {
+    const profile = {
+      uid: String(user.uid).trim(),
+      email: String(user.email || '').trim(),
+      displayName: String(user.displayName || '').trim(),
+      emailVerified: Boolean(user.emailVerified !== false),
+      savedAt: Date.now()
+    };
+    localStorage.setItem(FIREBASE_LAST_PROFILE_KEY, JSON.stringify(profile));
+    localStorage.setItem(FIREBASE_UID_KEY, profile.uid);
+    localStorage.removeItem(FIREBASE_EXPLICIT_SIGNOUT_KEY);
+  } catch (e) {}
+}
+
+function getLastConnectedProfile() {
+  try {
+    if (localStorage.getItem(FIREBASE_EXPLICIT_SIGNOUT_KEY) === '1') return null;
+    const raw = localStorage.getItem(FIREBASE_LAST_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.uid && String(parsed.uid).trim()) {
+      return {
+        uid: String(parsed.uid).trim(),
+        email: String(parsed.email || '').trim(),
+        displayName: String(parsed.displayName || '').trim(),
+        emailVerified: parsed.emailVerified !== false,
+        savedAt: Number(parsed.savedAt) || 0
+      };
+    }
+  } catch (e) {}
+  return null;
+}
+
+function clearLastConnectedProfile(markExplicitSignOut = false) {
+  try {
+    localStorage.removeItem(FIREBASE_LAST_PROFILE_KEY);
+    if (markExplicitSignOut) {
+      localStorage.setItem(FIREBASE_EXPLICIT_SIGNOUT_KEY, '1');
+    }
+  } catch (e) {}
+}
+
+async function tryHydrateCurrentUserFromAuth() {
+  if (currentUser && currentUser.emailVerified) return currentUser;
+  if (!auth) return currentUser;
+  try {
+    if (typeof auth.authStateReady === 'function') {
+      await auth.authStateReady();
+    }
+  } catch (e) {}
+  if (auth.currentUser) {
+    currentUser = auth.currentUser;
+    if (currentUser.emailVerified) {
+      offlineCachedProfile = null;
+      saveLastConnectedProfile(currentUser);
+      ensurePersistentSyncQueuesLoaded(currentUser.uid);
+    }
+  }
+  return currentUser;
+}
 
 function getMyDeviceId() {
   if (typeof window.getDeviceId === 'function') {
@@ -919,9 +985,21 @@ function serializeEntity(colName, item, uid, docId) {
     const rawImgCount = Number(item.imageCount);
     const imgCount = Math.min(15, Math.max(0, Number.isFinite(rawImgCount) ? Math.round(rawImgCount) : 0));
     const descRaw = item.desc !== undefined ? item.desc : (item.notas || '');
+    const fechaInicio = strClamp(item.fechaInicio || '', 32);
+    const horaInicio = strClamp(item.horaInicio || '', 16);
+    const fechaFin = strClamp(item.fechaFin || item.fecha || '', 32);
+    const horaFin = strClamp(item.horaFin || '', 16);
+    const fecha = strClamp(item.fecha || fechaFin || fechaInicio || '', 32);
+    const rawRec = Number(item.recordatorioMinutos);
+    const recordatorioMinutos = Number.isFinite(rawRec) ? Math.min(43200, Math.max(0, Math.round(rawRec))) : 0;
     return {
       id: cleanId,
-      fecha: strClamp(item.fecha || '', 32),
+      fecha,
+      fechaInicio,
+      horaInicio,
+      fechaFin,
+      horaFin,
+      recordatorioMinutos,
       categoria: normalizeTaskCategorySafe(item.categoria),
       tags,
       titulo: strClamp(String(item.titulo ?? '').trim() || 'Sin título', 240),
@@ -2574,8 +2652,11 @@ export async function signInWithGoogle() {
   provider.setCustomParameters({ prompt: 'select_account' });
   try {
     const cred = await signInWithPopup(auth, provider);
-    if (cred && cred.user && !cred.user.emailVerified) {
-      if (typeof window.showToast === 'function') {
+    if (cred && cred.user) {
+      if (cred.user.emailVerified) {
+        offlineCachedProfile = null;
+        saveLastConnectedProfile(cred.user);
+      } else if (typeof window.showToast === 'function') {
         window.showToast('⚠️ Tu cuenta Google requiere correo verificado para sincronizar.');
       }
     }
@@ -2615,9 +2696,12 @@ export async function signInWithGoogle() {
 }
 
 export async function signOutGoogle() {
-  if (!auth) return;
+  clearLastConnectedProfile(true);
+  offlineCachedProfile = null;
   clearSubscriptions();
-  await signOut(auth);
+  if (auth) {
+    try { await signOut(auth); } catch (e) {}
+  }
   currentUser = null;
   notifyAppUi();
 }
@@ -2645,10 +2729,15 @@ export async function resumeSyncOnConnectivity(source = 'online') {
     }
 
     resetRetryBackoff();
+    await tryHydrateCurrentUserFromAuth();
     if (!currentUser || !currentUser.emailVerified) {
       notifyAppUi();
       return false;
     }
+
+    offlineCachedProfile = null;
+    saveLastConnectedProfile(currentUser);
+    ensurePersistentSyncQueuesLoaded(currentUser.uid);
 
     if (!workspaceReady) {
       try {
@@ -2706,10 +2795,17 @@ export async function forceSyncNow() {
     notifyAppUi();
     return false;
   }
+  resetRetryBackoff();
+  await tryHydrateCurrentUserFromAuth();
   if (!currentUser || !currentUser.emailVerified) {
     return false;
   }
-  resetRetryBackoff();
+  if (!workspaceReady) {
+    try {
+      await ensureWorkspaceDoc(currentUser, 0);
+      attachRealtimeListeners(currentUser);
+    } catch (e) {}
+  }
   const uid = currentUser.uid;
   ensurePersistentSyncQueuesLoaded(uid);
   const localDb = getLocalDbSnapshot();
@@ -2804,13 +2900,19 @@ export async function redownloadAllFromCloud() {
 }
 
 export function getPublicStatus() {
-  ensurePersistentSyncQueuesLoaded();
+  const savedProfile = offlineCachedProfile || getLastConnectedProfile();
+  const activeIdentity = (currentUser && currentUser.emailVerified)
+    ? currentUser
+    : savedProfile;
+  const scopeUid = activeIdentity ? activeIdentity.uid : '';
+  ensurePersistentSyncQueuesLoaded(scopeUid);
   return {
     initialized: Boolean(firestoreDb),
-    signedIn: Boolean(currentUser && currentUser.emailVerified),
-    uid: currentUser ? currentUser.uid : '',
-    email: currentUser ? (currentUser.email || '') : '',
-    displayName: currentUser ? (currentUser.displayName || '') : '',
+    signedIn: Boolean(activeIdentity && (activeIdentity === currentUser ? currentUser.emailVerified : activeIdentity.emailVerified !== false)),
+    offlineSessionOnly: Boolean(!(currentUser && currentUser.emailVerified) && savedProfile),
+    uid: activeIdentity ? activeIdentity.uid : '',
+    email: activeIdentity ? (activeIdentity.email || '') : '',
+    displayName: activeIdentity ? (activeIdentity.displayName || '') : '',
     projectId: firebaseConfig ? firebaseConfig.projectId : '',
     databaseId: firebaseConfig ? firebaseConfig.firestoreDatabaseId : '',
     isPushing: isPushingBatch,
@@ -2824,7 +2926,8 @@ export function getPublicStatus() {
 export function init() {
   if (initPromise) return initPromise;
   initPromise = (async () => {
-    ensurePersistentSyncQueuesLoaded();
+    offlineCachedProfile = getLastConnectedProfile();
+    ensurePersistentSyncQueuesLoaded(offlineCachedProfile ? offlineCachedProfile.uid : '');
     const res = await fetch('./firebase-applet-config.json', { cache: 'no-store' });
     if (!res.ok) throw new Error('No se pudo cargar firebase-applet-config.json');
     firebaseConfig = await res.json();
@@ -2858,13 +2961,69 @@ export function init() {
     onAuthStateChanged(auth, async (user) => {
       currentUser = user || null;
       if (currentUser && currentUser.emailVerified) {
+        offlineCachedProfile = null;
+        saveLastConnectedProfile(currentUser);
         ensurePersistentSyncQueuesLoaded(currentUser.uid);
         try {
-          await ensureWorkspaceDoc(currentUser, 0);
-          attachRealtimeListeners(currentUser);
+          const onlineNow = await checkRealInternetConnection(2200, false);
+          if (onlineNow) {
+            await ensureWorkspaceDoc(currentUser, 0);
+            attachRealtimeListeners(currentUser);
+          } else {
+            workspaceReady = false;
+            if (typeof window.onFirebaseRuntimeError === 'function') {
+              window.onFirebaseRuntimeError({
+                kind: 'offline',
+                code: 'offline',
+                message: 'Sin internet real · Guardado local seguro',
+                upgradeLink: ''
+              });
+            }
+          }
         } catch (err) {
-          console.error('Error initializing workspace:', err);
+          console.warn('Workspace init deferred (offline/transient):', err);
+          workspaceReady = false;
         }
+      } else if (!currentUser) {
+        clearSubscriptions();
+        const savedProfile = getLastConnectedProfile();
+        if (savedProfile && savedProfile.uid) {
+          const onlineNow = await checkRealInternetConnection(2200, false);
+          if (!onlineNow || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+            // Blindaje offline: nunca desloguear ni borrar colas/datos por falta de señal al recargar
+            offlineCachedProfile = savedProfile;
+            ensurePersistentSyncQueuesLoaded(savedProfile.uid);
+            if (typeof window.onFirebaseRuntimeError === 'function') {
+              window.onFirebaseRuntimeError({
+                kind: 'offline',
+                code: 'offline',
+                message: 'Sin internet real · Guardado local seguro',
+                upgradeLink: ''
+              });
+            }
+            notifyAppUi();
+            return;
+          }
+          // Si hay señal real pero Auth todavía está rehidratando, esperamos un instante antes de darlo por cerrado
+          await new Promise(resolve => setTimeout(resolve, 900));
+          if (auth && auth.currentUser) {
+            currentUser = auth.currentUser;
+            if (currentUser.emailVerified) {
+              offlineCachedProfile = null;
+              saveLastConnectedProfile(currentUser);
+              ensurePersistentSyncQueuesLoaded(currentUser.uid);
+              try {
+                await ensureWorkspaceDoc(currentUser, 0);
+                attachRealtimeListeners(currentUser);
+              } catch (err) {
+                workspaceReady = false;
+              }
+              notifyAppUi();
+              return;
+            }
+          }
+        }
+        offlineCachedProfile = null;
       } else {
         clearSubscriptions();
         if (currentUser && !currentUser.emailVerified && typeof window.onFirebaseRuntimeError === 'function') {
@@ -2900,6 +3059,7 @@ export async function retryNow() {
     notifyAppUi();
     return false;
   }
+  await tryHydrateCurrentUserFromAuth();
   if (!currentUser) return false;
   if (!currentUser.emailVerified) {
     try { await currentUser.reload(); } catch (e) {}

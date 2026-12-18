@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'rapibarbe-pro-v4';
+const CACHE_VERSION = 'rapibarbe-pro-v5';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -31,7 +31,8 @@ const BYPASS_HOSTS = [
   'generativelanguage.googleapis.com',
   'accounts.google.com',
   'apis.google.com',
-  'api.jsonbin.io'
+  'api.jsonbin.io',
+  'api.telegram.org'
 ];
 
 function shouldBypassRequest(request) {
