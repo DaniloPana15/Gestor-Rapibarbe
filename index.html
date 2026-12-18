@@ -1252,19 +1252,19 @@
         </div>
       </div>
 
-      <!-- CENTRO DE ALERTAS, SONIDOS OFFLINE Y TELEGRAM ($0) -->
-      <div class="glass-card panel-box alerts-telegram-panel" style="margin-top:20px;">
+      <!-- CENTRO DE ALERTAS, NOTIFICACIONES NATIVAS Y SONIDOS -->
+      <div class="glass-card panel-box alerts-settings-panel" style="margin-top:20px;">
         <div class="panel-head">
           <div>
-            <h2>🔔 Alertas, Sonidos Offline y Telegram (Gratis)</h2>
-            <p class="muted" style="font-size:12.5px; margin-top:4px;">Configurá alertas automáticas de stock bajo, pedidos nuevos, deudas y tareas con sonido propio, más avisos gratuitos a tu celular por Telegram aunque la app esté cerrada.</p>
+            <h2>🔔 Alertas, Notificaciones y Sonidos</h2>
+            <p class="muted" style="font-size:12.5px; margin-top:4px;">Configurá alertas automáticas de stock bajo, pedidos nuevos, deudas y tareas con sonido propio y notificaciones nativas en celular y PC.</p>
           </div>
           <button type="button" class="btn-ghost btn-sm" onclick="openAlertsCenterModal()">🔔 Ver Centro de Alertas</button>
         </div>
 
-        <form id="alerts-telegram-form" onsubmit="saveAlertsAndTelegramConfig(event)" class="alerts-config-grid">
+        <form id="alerts-config-form" onsubmit="saveAlertsConfig(event)" class="alerts-config-grid">
           <div class="alerts-config-box">
-            <h3>🔊 Alertas Locales y Sonido</h3>
+            <h3>🔊 Sonidos y Umbral de Stock</h3>
 
             <div class="form-row">
               <div class="form-group">
@@ -1291,53 +1291,29 @@
               </label>
               <button type="button" id="alert-custom-audio-clear" class="btn-danger-outline btn-sm" onclick="clearCustomAlertAudio()" style="display:none;">✕ Quitar audio</button>
             </div>
-            <div id="alert-custom-audio-name" class="muted" style="font-size:11.5px; margin-top:4px;">Sin audio personalizado cargado</div>
+            <div id="alert-custom-audio-name" class="muted" style="font-size:11.5px;">Sin audio personalizado cargado</div>
 
-            <div class="alert-notify-perm-box">
-              <div>
-                <div style="font-size:12.5px; font-weight:700;">Notificaciones en pantalla</div>
-                <div id="alert-browser-notify-status" class="muted" style="font-size:11.5px;">Estado: sin activar</div>
-              </div>
-              <button type="button" class="btn-ghost btn-sm" onclick="requestBrowserNotificationPermission()">🔔 Activar avisos</button>
+            <div style="margin-top:auto; padding-top:6px;">
+              <button type="submit" class="btn-primary btn-full">💾 Guardar configuración de alertas</button>
             </div>
           </div>
 
           <div class="alerts-config-box">
-            <h3>✈️ Alertas por Telegram (Gratis)</h3>
+            <h3>📲 Notificaciones en celular y PC</h3>
 
-            <details class="advanced-options-box" style="margin-bottom:8px;">
-              <summary class="advanced-options-summary">❓ Cómo crear tu bot gratis en 1 minuto</summary>
-              <div class="advanced-options-body" style="font-size:12px; line-height:1.5;">
-                1. Abrí Telegram, buscá <strong>@BotFather</strong>, enviá <code>/newbot</code> y copiá el <strong>Bot Token</strong>.<br />
-                2. Buscá tu bot nuevo y tocale <strong>Iniciar</strong> (o mandale "Hola").<br />
-                3. Buscá <strong>@userinfobot</strong> en Telegram, mandale un mensaje y copiá tu <strong>Id (Chat ID)</strong>. ¡Listo!
+            <div class="alert-notify-perm-box">
+              <div class="alert-notify-perm-header">
+                <div style="font-size:13px; font-weight:700;">Permiso del sistema</div>
+                <div id="alert-browser-notify-status" class="muted" style="font-size:12px; margin-top:2px;">Estado: Pendiente</div>
               </div>
-            </details>
-
-            <div class="form-group">
-              <label for="tg-bot-token">Bot Token de Telegram</label>
-              <div class="secret-input-row">
-                <input type="password" id="tg-bot-token" placeholder="123456789:AAF..." autocomplete="off" />
-                <button type="button" class="input-action-btn" onclick="toggleSecretVisibility('tg-bot-token', this)" title="Mostrar u ocultar Bot Token" aria-label="Mostrar u ocultar Bot Token">
-                  <svg class="icon-eye" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-                </button>
+              <div class="alert-notify-actions-row">
+                <button type="button" class="btn-primary btn-sm" onclick="requestBrowserNotificationPermission()">🔔 Activar notificaciones en celular/PC</button>
+                <button type="button" class="btn-ghost btn-sm" onclick="sendTestSystemNotification()">📲 Probar notificación real</button>
               </div>
             </div>
 
-            <div class="form-group">
-              <label for="tg-chat-id">Chat ID (tu usuario o grupo)</label>
-              <input type="text" id="tg-chat-id" placeholder="Ej: 1948273645 o -100123456" autocomplete="off" />
-            </div>
-
-            <div class="tg-events-checks">
-              <label class="excel-mod-check"><input type="checkbox" id="tg-on-order" checked /> <span>📦 Pedidos nuevos</span></label>
-              <label class="excel-mod-check"><input type="checkbox" id="tg-on-stock0" checked /> <span>🔴 Stock llega a 0</span></label>
-              <label class="excel-mod-check"><input type="checkbox" id="tg-on-task" checked /> <span>📌 Tareas nuevas / alarmas</span></label>
-            </div>
-
-            <div class="form-row" style="margin-top:8px;">
-              <button type="submit" class="btn-primary">💾 Guardar alertas y Telegram</button>
-              <button type="button" class="btn-ghost" onclick="sendTelegramTestMessage()">✈️ Enviar prueba</button>
+            <div class="field-hint-box" style="display:block; font-size:12px; line-height:1.5;">
+              💡 Cuando ocurre una alerta de stock bajo, pedido nuevo, deuda o tarea, aparece un cartel nativo en la barra superior de tu celular o en la esquina inferior derecha de tu PC (con sonido y vibración) y al tocarlo abre Gestor Rapibarbe.
             </div>
           </div>
         </form>
@@ -2353,7 +2329,7 @@
         <div class="alerts-center-actions">
           <button type="button" class="btn-ghost btn-sm" onclick="playConfiguredAlertSound(true)">🔊 Probar sonido</button>
           <button type="button" class="btn-ghost btn-sm" onclick="markAllAlertsAsSeen()">✓ Marcar vistas</button>
-          <button type="button" class="btn-primary btn-sm" onclick="closeModal('alerts-center-modal'); switchTab('nube');">⚙️ Sonido y Telegram</button>
+          <button type="button" class="btn-primary btn-sm" onclick="closeModal('alerts-center-modal'); switchTab('nube');">⚙️ Configurar avisos</button>
         </div>
       </div>
 

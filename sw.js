@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'rapibarbe-pro-v5';
+const CACHE_VERSION = 'rapibarbe-pro-v6';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -31,8 +31,7 @@ const BYPASS_HOSTS = [
   'generativelanguage.googleapis.com',
   'accounts.google.com',
   'apis.google.com',
-  'api.jsonbin.io',
-  'api.telegram.org'
+  'api.jsonbin.io'
 ];
 
 function shouldBypassRequest(request) {
@@ -98,6 +97,36 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
   }
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const notifData = (event.notification && event.notification.data) || {};
+  const targetUrl = new URL(notifData.url || './', self.location.origin).href;
+
+  event.waitUntil((async () => {
+    const windowClients = await self.clients.matchAll({
+      type: 'window',
+      includeUncontrolled: true
+    });
+
+    for (const client of windowClients) {
+      if (client.url && client.url.startsWith(self.location.origin) && 'focus' in client) {
+        await client.focus();
+        if (notifData.tab) {
+          try {
+            client.postMessage({ type: 'OPEN_ALERT_TAB', tab: notifData.tab });
+          } catch (e) {}
+        }
+        return client;
+      }
+    }
+
+    if (self.clients.openWindow) {
+      return self.clients.openWindow(targetUrl);
+    }
+    return null;
+  })());
 });
 
 self.addEventListener('fetch', (event) => {

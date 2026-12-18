@@ -36,7 +36,6 @@ const RAPIBARBE_DIRTY_MEDIA_KEY = 'rapibarbe_dirty_media_v1';
 const RAPIBARBE_MEDIA_REVS_KEY = 'rapibarbe_synced_media_revs_v1';
 const ALERTS_CONFIG_KEY = 'rapibarbe_alerts_config_v1';
 const SEEN_ALERTS_KEY = 'rapibarbe_seen_alerts_v1';
-const TELEGRAM_CONFIG_KEY = 'rapibarbe_telegram_config_v1';
 const CUSTOM_ALERT_AUDIO_KEY = 'custom_alert_audio';
 
 const invPhotoCache = new Map();
@@ -63,16 +62,11 @@ let unifiedOpsCacheLen = -1;
 let deferredPwaInstallPrompt = null;
 let alertsMonitorTimer = null;
 let alertsConfig = { lowStockThreshold: 3, soundType: 'chime', customSoundName: '', browserNotify: false };
-let telegramConfig = { botToken: '', chatId: '', onOrder: true, onStock0: true, onTask: true };
 let seenAlertsRegistry = {};
 let activeAlertsModalFilter = 'TODAS';
 let activeAlarmTaskId = '';
 let customAlertAudioDataUrl = '';
 let customAlertAudioMime = '';
-let alertsBaselineReady = false;
-let knownOrderIdsBaseline = new Set();
-let knownTaskIdsBaseline = new Set();
-let knownPositiveStockCodesBaseline = new Set();
 
 // Índices en memoria O(1) para respuestas instantáneas en búsquedas y saldos
 let clientsById = new Map();
@@ -526,13 +520,21 @@ function escapeHtml(str) {
 
 document.addEventListener('DOMContentLoaded', async () => {
   loadConfig();
-  loadAlertsAndTelegramConfig();
+  loadAlertsConfig();
   applyMagicLinkFromUrl();
   await loadLocalDataAsync();
-  refreshTelegramEventBaseline();
   hydrateCustomAlertAudioFromIdb();
   reconcilePendingSyncStateWithLoadedDb();
   hydrateMediaFromIdb().then(() => migrateLegacyInvPhotosToIdb());
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker && typeof navigator.serviceWorker.addEventListener === 'function') {
+    navigator.serviceWorker.addEventListener('message', (ev) => {
+      if (ev && ev.data && ev.data.type === 'OPEN_ALERT_TAB' && ev.data.tab) {
+        if (sessionStorage.getItem('rapibarbe_unlocked') === '1') {
+          switchTab(ev.data.tab);
+        }
+      }
+    });
+  }
   if (document.getElementById('mov-fecha')) {
     document.getElementById('mov-fecha').value = todayISO();
   }
@@ -2839,8 +2841,6 @@ async function persistData() {
   saveLocalDbSnapshot();
   await flushIdbMainSave();
 
-  dispatchTelegramAlertsForLocalDiff();
-
   if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.syncLocalDiff === 'function') {
     window.RapibarbeFirebase.syncLocalDiff(db);
   }
@@ -3142,7 +3142,6 @@ window.applyRemoteDbFromFirebase = async (remoteRecord) => {
   }
 
   renderAll();
-  refreshTelegramEventBaseline();
   evaluateAlertCenter({ allowSound: true, allowBrowserNotify: true });
   if ((purgedRemote > 0 || dedup.mergedCount > 0) && isFirebaseSignedIn() && window.RapibarbeFirebase) {
     window.RapibarbeFirebase.schedulePush(250);
@@ -19465,7 +19464,7 @@ function downloadActiveTaskIcs() {
 }
 
 /* =====================================================
-   PARTE 3: CENTRO DE ALERTAS, AUDIO OFFLINE Y TELEGRAM ($0)
+   PARTE 3: CENTRO DE ALERTAS, NOTIFICACIONES NATIVAS Y SONIDOS OFFLINE
    ===================================================== */
 function loadSeenAlertsRegistry() {
   try {
@@ -19495,7 +19494,7 @@ function saveSeenAlertsRegistry() {
   } catch (e) {}
 }
 
-function loadAlertsAndTelegramConfig() {
+function loadAlertsConfig() {
   try {
     const rawA = localStorage.getItem(ALERTS_CONFIG_KEY);
     if (rawA) {
@@ -19511,27 +19510,11 @@ function loadAlertsAndTelegramConfig() {
     }
   } catch (e) {}
 
-  try {
-    const rawT = localStorage.getItem(TELEGRAM_CONFIG_KEY);
-    if (rawT) {
-      const parsedT = JSON.parse(rawT);
-      if (parsedT && typeof parsedT === 'object') {
-        telegramConfig = {
-          botToken: String(parsedT.botToken || '').trim(),
-          chatId: String(parsedT.chatId || '').trim(),
-          onOrder: parsedT.onOrder !== false,
-          onStock0: parsedT.onStock0 !== false,
-          onTask: parsedT.onTask !== false
-        };
-      }
-    }
-  } catch (e) {}
-
   loadSeenAlertsRegistry();
-  syncAlertsAndTelegramInputsUi();
+  syncAlertsInputsUi();
 }
 
-function syncAlertsAndTelegramInputsUi() {
+function syncAlertsInputsUi() {
   const thEl = document.getElementById('alert-stock-threshold');
   if (thEl) thEl.value = String(alertsConfig.lowStockThreshold ?? 3);
 
@@ -19549,17 +19532,6 @@ function syncAlertsAndTelegramInputsUi() {
     clearAudioBtn.style.display = alertsConfig.customSoundName ? 'inline-flex' : 'none';
   }
 
-  const tgTokenEl = document.getElementById('tg-bot-token');
-  const tgChatEl = document.getElementById('tg-chat-id');
-  const tgOrdEl = document.getElementById('tg-on-order');
-  const tgStkEl = document.getElementById('tg-on-stock0');
-  const tgTskEl = document.getElementById('tg-on-task');
-  if (tgTokenEl) tgTokenEl.value = telegramConfig.botToken || '';
-  if (tgChatEl) tgChatEl.value = telegramConfig.chatId || '';
-  if (tgOrdEl) tgOrdEl.checked = telegramConfig.onOrder !== false;
-  if (tgStkEl) tgStkEl.checked = telegramConfig.onStock0 !== false;
-  if (tgTskEl) tgTskEl.checked = telegramConfig.onTask !== false;
-
   updateBrowserNotifyStatusLabel();
 }
 
@@ -19567,15 +19539,66 @@ function updateBrowserNotifyStatusLabel() {
   const el = document.getElementById('alert-browser-notify-status');
   if (!el) return;
   if (typeof Notification === 'undefined') {
-    el.textContent = 'Estado: este navegador no admite avisos';
+    el.textContent = 'Estado: No compatible en este navegador';
     return;
   }
   if (Notification.permission === 'granted') {
-    el.textContent = 'Estado: ✅ Activas en este dispositivo';
+    el.textContent = 'Estado: ✅ Permitido (activas en celular y PC)';
   } else if (Notification.permission === 'denied') {
-    el.textContent = 'Estado: 🚫 Bloqueadas en permisos del navegador';
+    el.textContent = 'Estado: 🚫 Bloqueado (habilitalas desde el candado de la barra)';
   } else {
-    el.textContent = 'Estado: pendiente de activar';
+    el.textContent = 'Estado: ⏳ Pendiente (tocá "Activar notificaciones")';
+  }
+}
+
+async function showNativeSystemNotification(title, opts = {}) {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
+    return false;
+  }
+  const notifTitle = String(title || 'Gestor Rapibarbe');
+  const notifOptions = {
+    body: String(opts.body || ''),
+    icon: './icon-192.png',
+    badge: './icon-192.png',
+    tag: String(opts.tag || 'rapibarbe-alert'),
+    renotify: true,
+    vibrate: [200, 100, 200],
+    silent: false,
+    data: {
+      url: './',
+      tab: String(opts.tab || 'dashboard'),
+      alertKey: String(opts.tag || '')
+    }
+  };
+
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
+    try {
+      const reg = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise(resolve => setTimeout(() => resolve(null), 1500))
+      ]);
+      if (reg && typeof reg.showNotification === 'function') {
+        await reg.showNotification(notifTitle, notifOptions);
+        return true;
+      }
+    } catch (e) {}
+  }
+
+  try {
+    new Notification(notifTitle, notifOptions);
+    return true;
+  } catch (e) {
+    try {
+      new Notification(notifTitle, {
+        body: notifOptions.body,
+        icon: './icon-192.png',
+        tag: notifOptions.tag,
+        silent: false
+      });
+      return true;
+    } catch (e2) {
+      return false;
+    }
   }
 }
 
@@ -19591,17 +19614,53 @@ async function requestBrowserNotificationPermission() {
     updateBrowserNotifyStatusLabel();
     if (perm === 'granted') {
       showToast('🔔 Notificaciones activadas en este dispositivo');
-      try {
-        new Notification('Rapibarbe', {
-          body: 'Las alertas de stock, pedidos y tareas ya están activas.',
-          icon: './icon-192.png'
-        });
-      } catch (e) {}
+      await showNativeSystemNotification('Gestor Rapibarbe', {
+        body: 'Las alertas de stock, pedidos, deudas y tareas ya están activas.',
+        tag: 'rapibarbe-perm-activated',
+        tab: 'nube'
+      });
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        playConfiguredAlertSound(false);
+      }
+    } else if (perm === 'denied') {
+      showToast('🚫 Permiso bloqueado. Podés habilitarlo desde el ícono de candado junto a la dirección.');
     } else {
-      showToast('Permiso de notificaciones no otorgado');
+      showToast('⏳ Permiso pendiente de activar');
     }
   } catch (e) {
     updateBrowserNotifyStatusLabel();
+  }
+}
+
+async function sendTestSystemNotification() {
+  if (typeof Notification === 'undefined') {
+    showToast('Este navegador no admite notificaciones del sistema');
+    return;
+  }
+  if (Notification.permission === 'default') {
+    await requestBrowserNotificationPermission();
+    return;
+  }
+  if (Notification.permission !== 'granted') {
+    updateBrowserNotifyStatusLabel();
+    showToast('🚫 Las notificaciones están bloqueadas. Habilitalas desde el candado del navegador.');
+    return;
+  }
+
+  const sent = await showNativeSystemNotification('🔔 Prueba real · Gestor Rapibarbe', {
+    body: 'Así aparecen tus avisos en la barra superior del celular o abajo a la derecha en la PC.',
+    tag: `rapibarbe-test-${Date.now()}`,
+    tab: 'nube'
+  });
+
+  if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+    playConfiguredAlertSound(false);
+  }
+
+  if (sent) {
+    showToast('📲 Notificación nativa enviada · Revisá tu barra o esquina de pantalla');
+  } else {
+    showToast('⚠️ El sistema bloqueó la notificación de prueba');
   }
 }
 
@@ -19614,7 +19673,7 @@ async function hydrateCustomAlertAudioFromIdb() {
       if (rec.name && !alertsConfig.customSoundName) {
         alertsConfig.customSoundName = String(rec.name);
       }
-      syncAlertsAndTelegramInputsUi();
+      syncAlertsInputsUi();
     }
   } catch (e) {}
 }
@@ -19647,7 +19706,7 @@ function handleCustomAlertAudioUpload(event) {
       });
       localStorage.setItem(ALERTS_CONFIG_KEY, JSON.stringify(alertsConfig));
     } catch (e) {}
-    syncAlertsAndTelegramInputsUi();
+    syncAlertsInputsUi();
     showToast(`🎵 Audio "${alertsConfig.customSoundName}" guardado offline`);
     playConfiguredAlertSound(true);
   };
@@ -19664,7 +19723,7 @@ async function clearCustomAlertAudio() {
     await idbDelete(APP_STATE_STORE, CUSTOM_ALERT_AUDIO_KEY);
     localStorage.setItem(ALERTS_CONFIG_KEY, JSON.stringify(alertsConfig));
   } catch (e) {}
-  syncAlertsAndTelegramInputsUi();
+  syncAlertsInputsUi();
   showToast('Audio personalizado eliminado');
 }
 
@@ -19743,152 +19802,18 @@ async function playConfiguredAlertSound(isManualTest = false) {
   return playSynthesizedTone(mode);
 }
 
-function saveAlertsAndTelegramConfig(e) {
+function saveAlertsConfig(e) {
   if (e && typeof e.preventDefault === 'function') e.preventDefault();
   const thresholdRaw = Number(document.getElementById('alert-stock-threshold')?.value ?? 3);
   alertsConfig.lowStockThreshold = Number.isFinite(thresholdRaw) ? Math.max(0, Math.min(500, Math.round(thresholdRaw))) : 3;
   alertsConfig.soundType = document.getElementById('alert-sound-select')?.value || 'chime';
 
-  telegramConfig = {
-    botToken: String(document.getElementById('tg-bot-token')?.value || '').trim(),
-    chatId: String(document.getElementById('tg-chat-id')?.value || '').trim(),
-    onOrder: document.getElementById('tg-on-order') ? Boolean(document.getElementById('tg-on-order').checked) : true,
-    onStock0: document.getElementById('tg-on-stock0') ? Boolean(document.getElementById('tg-on-stock0').checked) : true,
-    onTask: document.getElementById('tg-on-task') ? Boolean(document.getElementById('tg-on-task').checked) : true
-  };
-
   try {
     localStorage.setItem(ALERTS_CONFIG_KEY, JSON.stringify(alertsConfig));
-    localStorage.setItem(TELEGRAM_CONFIG_KEY, JSON.stringify(telegramConfig));
   } catch (err) {}
 
   evaluateAlertCenter({ allowSound: false, allowBrowserNotify: false });
-  showToast('💾 Configuración de alertas y Telegram guardada');
-}
-
-async function sendTelegramAlert(messageText, opts = {}) {
-  const token = String(opts.botToken ?? telegramConfig.botToken ?? '').trim();
-  const chatId = String(opts.chatId ?? telegramConfig.chatId ?? '').trim();
-  if (!token || !chatId) return { ok: false, skipped: true };
-
-  const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-  if (browserOffline || (!opts.isTest && !isRealOnlineState)) {
-    return { ok: false, offline: true };
-  }
-
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => {
-    try { controller.abort(); } catch (e) {}
-  }, 6000) : null;
-
-  try {
-    const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller ? controller.signal : undefined,
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: String(messageText || '').slice(0, 3800)
-      })
-    });
-    const data = await resp.json().catch(() => null);
-    return { ok: Boolean(resp.ok && data && data.ok), status: resp.status, data };
-  } catch (err) {
-    return { ok: false, networkError: true };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-async function sendTelegramTestMessage() {
-  const token = String(document.getElementById('tg-bot-token')?.value || telegramConfig.botToken || '').trim();
-  const chatId = String(document.getElementById('tg-chat-id')?.value || telegramConfig.chatId || '').trim();
-  if (!token || !chatId) {
-    showToast('⚠️ Completá primero tu Bot Token y Chat ID');
-    return;
-  }
-  saveAlertsAndTelegramConfig(null);
-  const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-  if (browserOffline) {
-    showToast('🟠 Sin conexión en este momento para enviar la prueba');
-    return;
-  }
-  showToast('✈️ Enviando mensaje de prueba a Telegram...');
-  const res = await sendTelegramAlert(
-    `✅ Prueba exitosa de Gestor Rapibarbe\n📅 ${formatFullDateTimeStamp(Date.now())}\nLas alertas gratuitas a tu celular y PC ya quedaron listas.`,
-    { botToken: token, chatId, isTest: true }
-  );
-  if (res.ok) {
-    showToast('✅ ¡Mensaje enviado! Revisá tu Telegram');
-  } else {
-    showToast('⚠️ No se pudo enviar. Verificá Bot Token, Chat ID y haber tocado "Iniciar" en tu bot.');
-  }
-}
-
-function refreshTelegramEventBaseline() {
-  knownOrderIdsBaseline = new Set((db.orders || []).map(o => o && o.id).filter(Boolean));
-  knownTaskIdsBaseline = new Set((db.tasks || []).map(t => t && t.id).filter(Boolean));
-  knownPositiveStockCodesBaseline = new Set(
-    (db.inv || [])
-      .filter(p => p && !isInvCombo(p) && (Number(p.stock) || 0) > 0)
-      .map(p => String(p.codigo || p.id || '').trim().toUpperCase())
-      .filter(Boolean)
-  );
-  alertsBaselineReady = true;
-}
-
-function dispatchTelegramAlertsForLocalDiff() {
-  if (!alertsBaselineReady) {
-    refreshTelegramEventBaseline();
-    return;
-  }
-
-  const hasTgCreds = Boolean(telegramConfig.botToken && telegramConfig.chatId);
-  const newOrders = (db.orders || []).filter(o => o && o.id && !knownOrderIdsBaseline.has(o.id));
-  const newTasks = (db.tasks || []).filter(t => t && t.id && !knownTaskIdsBaseline.has(t.id));
-  const stockZeroHit = (db.inv || []).filter(p => {
-    if (!p || isInvCombo(p)) return false;
-    const key = String(p.codigo || p.id || '').trim().toUpperCase();
-    return key && knownPositiveStockCodesBaseline.has(key) && (Number(p.stock) || 0) <= 0;
-  });
-
-  refreshTelegramEventBaseline();
-  if (!hasTgCreds) return;
-
-  if (telegramConfig.onOrder && newOrders.length > 0) {
-    newOrders.slice(0, 3).forEach(o => {
-      const itemsLine = Array.isArray(o.items) && o.items.length
-        ? o.items.map(it => `${it.qty}x ${it.producto}`).join(', ')
-        : (o.detalleManual || 'Sin detalle');
-      const msg = [
-        `📦 NUEVO PEDIDO EN RAPIBARBE`,
-        `💈 Cliente: ${String(o.cliente || 'Sin nombre').replace('|', ' · ')}`,
-        `🧾 Detalle: ${itemsLine}`,
-        `💰 Total est.: ${fmtMoney(o.totalEstimado || 0)}`
-      ].join('\n');
-      void sendTelegramAlert(msg);
-    });
-  }
-
-  if (telegramConfig.onStock0 && stockZeroHit.length > 0) {
-    const names = stockZeroHit.slice(0, 5).map(p => `• ${p.codigo} - ${p.producto}`).join('\n');
-    const msg = `🔴 STOCK EN 0 (AGOTADO)\n${names}\nFecha: ${formatFullDateTimeStamp(Date.now())}`;
-    void sendTelegramAlert(msg);
-  }
-
-  if (telegramConfig.onTask && newTasks.length > 0) {
-    newTasks.slice(0, 3).forEach(t => {
-      const endDate = t.fechaFin || t.fecha || todayISO();
-      const remTxt = formatReminderMinutesLabel(t.recordatorioMinutos) || 'Sin aviso previo';
-      const msg = [
-        `📌 NUEVA TAREA EN AGENDA`,
-        `📝 ${t.titulo || 'Sin título'}`,
-        `📅 Límite: ${formatDateDMY(endDate)}${t.horaFin ? ' ' + t.horaFin : ''}`,
-        `🔔 Recordatorio: ${remTxt}`
-      ].join('\n');
-      void sendTelegramAlert(msg);
-    });
-  }
+  showToast('💾 Configuración de alertas y sonido guardada');
 }
 
 function collectCurrentAlerts() {
@@ -20046,17 +19971,18 @@ function evaluateAlertCenter(opts = {}) {
   }
 
   if (!opts.seedOnly && newlyTriggered.length > 0) {
-    if (opts.allowSound) {
+    const isForeground = typeof document === 'undefined' || document.visibilityState === 'visible';
+    if (opts.allowSound && isForeground) {
       playConfiguredAlertSound(false);
     }
     if (opts.allowBrowserNotify && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-      const top = newlyTriggered[0];
-      try {
-        new Notification(top.title, {
-          body: top.subtitle,
-          icon: './icon-192.png'
+      newlyTriggered.slice(0, 3).forEach(alertItem => {
+        void showNativeSystemNotification(alertItem.title, {
+          body: alertItem.subtitle,
+          tag: alertItem.key,
+          tab: alertItem.tab || 'dashboard'
         });
-      } catch (e) {}
+      });
     }
   }
 
