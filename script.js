@@ -2370,7 +2370,7 @@ function countRecordsInDbCandidate(candidate) {
 async function loadLocalDataAsync() {
   let loadedFromAnyLocal = false;
   let idbReadFailed = false;
-  let idbRecord = null;
+  let idbRecord;
   try {
     idbRecord = await idbGet(APP_STATE_STORE, APP_STATE_MAIN_KEY);
   } catch (e) {
@@ -2952,11 +2952,22 @@ async function firebaseSignInClick() {
 
 async function firebaseSignOutClick() {
   if (!window.RapibarbeFirebase) return;
-  if (!confirm('¿Desconectar tu cuenta de Google de este dispositivo? Tus datos locales se conservarán.')) return;
-  await window.RapibarbeFirebase.signOutGoogle();
-  cloudConnectionState = 'disconnected';
-  refreshAllSyncStatusUi();
-  showToast('Cuenta Google desconectada');
+  openTrashConfirmModal({
+    modalTitle: '🚪 ¿Desconectar cuenta de Google?',
+    typeLabel: '☁️ Cuenta en la nube',
+    itemTitle: 'Sincronización con Firebase',
+    itemSub: 'Tus datos locales seguirán guardados en este dispositivo.',
+    question: '¿Confirmás que querés cerrar la sesión de Google en este dispositivo?',
+    extraWarning: 'Podés volver a conectarte en cualquier momento desde la pestaña Nube & IA.',
+    retentionText: '',
+    confirmBtnText: '🚪 Sí, desconectar',
+    onConfirm: async () => {
+      await window.RapibarbeFirebase.signOutGoogle();
+      cloudConnectionState = 'disconnected';
+      refreshAllSyncStatusUi();
+      showToast('Cuenta Google desconectada');
+    }
+  });
 }
 
 async function importFromLegacyJsonBin() {
@@ -3186,12 +3197,32 @@ function copyMagicAccessLink() {
   const baseUrl = window.location.href.split('#')[0].split('?')[0];
   const magicUrl = `${baseUrl}#setup=${encoded}`;
 
+  const fallbackCopyMagic = () => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = magicUrl;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (copied) {
+        showToast('📲 Link de Gemini/PIN copiado al portapapeles.');
+      } else {
+        showToast('No se pudo copiar automáticamente el link.');
+      }
+    } catch (e) {
+      showToast('No se pudo copiar automáticamente el link.');
+    }
+  };
+
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(magicUrl)
       .then(() => showToast('📲 Link de Gemini/PIN copiado al portapapeles.'))
-      .catch(() => prompt('Copiá este link de acceso rápido:', magicUrl));
+      .catch(fallbackCopyMagic);
   } else {
-    prompt('Copiá este link de acceso rápido:', magicUrl);
+    fallbackCopyMagic();
   }
 }
 
@@ -3608,7 +3639,7 @@ function buildWhatsAppLinkForClient(clientObj, customMode = 'PAGO') {
   if (!waPhone) return '';
 
   const saldo = getClientBalance(clientObj);
-  let text = '';
+  let text;
 
   if (customMode === 'GRABAR POLO') {
     text = `Hola ${clientObj.barbero}! Cómo va? Te escribo de Rapibarbe. Cuando pasemos por ${clientObj.zona || 'tu barbería'} te llevamos el polo de Rapibarbe para grabar un video rápido en el local, te copa?`;
@@ -8409,17 +8440,14 @@ function openEditClientFromBatchGroup(groupId) {
 
 function resolveProductToAddFromPicker(inputId, forcedCodigo = null) {
   const searchEl = document.getElementById(inputId);
-  let prod = null;
   if (forcedCodigo) {
-    prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(forcedCodigo).toUpperCase());
-  } else {
-    const raw = (searchEl?.value || '').trim();
-    if (!raw) return null;
-    const code = raw.split('|')[0].trim().toUpperCase();
-    prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === code)
-      || (findProductSuggestions(raw, 1)[0]?.product || null);
+    return (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(forcedCodigo).toUpperCase()) || null;
   }
-  return prod;
+  const raw = (searchEl?.value || '').trim();
+  if (!raw) return null;
+  const code = raw.split('|')[0].trim().toUpperCase();
+  return (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === code)
+    || (findProductSuggestions(raw, 1)[0]?.product || null);
 }
 
 function renderQuickSingleItemsList() {
@@ -15719,7 +15747,7 @@ function parseCleanMoneyOrNull(val) {
   cleaned = cleaned.replace(/[^0-9.,-]/g, '');
   if (!cleaned || !/\d/.test(cleaned)) return null;
 
-  let num = NaN;
+  let num;
   if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
     // Formato AR/EU: 1.200.000 o 1.200,50
     num = Number(cleaned.replace(/\./g, '').replace(',', '.'));
@@ -15751,7 +15779,7 @@ function parseCleanStockOrNull(val) {
     .replace(/[^0-9.,-]/g, '');
   if (!cleaned || !/\d/.test(cleaned)) return null;
 
-  let num = NaN;
+  let num;
   if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
     num = Number(cleaned.replace(/\./g, '').replace(',', '.'));
   } else if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
@@ -15784,7 +15812,6 @@ function parseBulkInventoryLine(line) {
     while (cols.length > 0 && cols[cols.length - 1] === '') cols.pop();
     if (cols.length >= 2) {
       let codigo = '';
-      let producto = '';
       let stock = null;
       let costo = null;
       let venta = null;
@@ -15795,7 +15822,7 @@ function parseBulkInventoryLine(line) {
         codigo = sanitizeProductCodeForFirestore(firstColNorm);
         startIdx = 1;
       }
-      producto = (cols[startIdx] || '').replace(/^["']|["']$/g, '').trim().toUpperCase();
+      const producto = (cols[startIdx] || '').replace(/^["']|["']$/g, '').trim().toUpperCase();
       if (/^(?:PRODUCTO|NOMBRE|ARTICULO)$/i.test(stripAccents(producto)) && startIdx <= 1) {
         return null;
       }
@@ -15966,7 +15993,7 @@ function buildBulkImportPlan(rawText) {
     const cleanCode = sanitizeProductCodeForFirestore(it.codigo);
     const match = detectInventoryImportMatch(it.producto, cleanCode, db.inv);
     const sig = `${cleanCode}::${normalizarTexto(it.producto)}`;
-    let decision = 'CREATE';
+    let decision;
     if (match.status === 'EXACT') {
       exactCount++;
       decision = 'AUTO_SUM';
@@ -16128,70 +16155,81 @@ async function applyInvBulkImport(e) {
   const nowTs = Date.now();
 
   if (mode === 'REPLACE') {
-    const ok = confirm(`⚠️ ATENCIÓN: Vas a reemplazar TODO el inventario actual (${db.inv.length} productos) por esta nueva lista de ${items.length} productos.\n\nNo se borrarán ni tocarán clientes, movimientos, pedidos ni tareas.\n\n¿Confirmás reemplazar todo el inventario?`);
-    if (!ok) return;
-
-    const oldInv = [...(db.inv || [])];
-    const nextInv = [];
-    for (const it of items) {
-      const cleanItemCode = sanitizeProductCodeForFirestore(it.codigo);
-      const oldMatch = findExactInventoryMatch(it.producto, cleanItemCode, oldInv);
-      const oldMatchCode = oldMatch ? sanitizeProductCodeForFirestore(oldMatch.codigo) : '';
-      const rawCandidateCode = cleanItemCode || oldMatchCode;
-      const code = (rawCandidateCode && !nextInv.some(p => String(p.codigo || '').toUpperCase() === rawCandidateCode))
-        ? rawCandidateCode
-        : getNextProductCode(nextInv);
-      const entry = {
-        id: (oldMatch && oldMatch.id) ? oldMatch.id : generateFixedProductId(),
-        codigo: code,
-        producto: it.producto || (oldMatch ? oldMatch.producto : code),
-        aliases: normalizeAliasList([...(oldMatch?.aliases || []), ...(it.aliases || [])], it.producto || (oldMatch ? oldMatch.producto : code)),
-        stock: (it.stock !== null && it.stock !== undefined) ? Math.max(0, Number(it.stock) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.stock) || 0) : 0),
-        costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.costo) || 0) : 0),
-        venta: (it.venta !== null && it.venta !== undefined) ? Math.max(0, Number(it.venta) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.venta) || 0) : 0),
-        hasPhoto: false,
-        thumb: '',
-        updatedAt: nowTs
-      };
-      if (it.foto) {
-        const variants = await processProductPhotoVariants(it.foto);
-        const rec = { codigo: code, ...variants, updatedAt: nowTs };
-        invPhotoCache.set(code, rec);
-        await idbPut(MEDIA_STORE_PHOTOS, rec);
-        enqueueMediaSync('INV::' + code, false);
-        entry.hasPhoto = true;
-        entry.thumb = variants.thumbDataUrl || '';
-      } else if (oldMatch) {
-        const oldCode = String(oldMatch.codigo || '').trim().toUpperCase();
-        const cachedOld = invPhotoCache.get(oldCode) || await idbGet(MEDIA_STORE_PHOTOS, oldCode);
-        if (cachedOld) {
-          if (oldCode !== code) {
-            const movedRec = { ...cachedOld, codigo: code, updatedAt: nowTs };
-            invPhotoCache.set(code, movedRec);
-            await idbPut(MEDIA_STORE_PHOTOS, movedRec);
-            enqueueMediaSync('INV::' + code, false);
-          }
+    const runReplaceInventory = async () => {
+      const oldInv = [...(db.inv || [])];
+      const nextInv = [];
+      for (const it of items) {
+        const cleanItemCode = sanitizeProductCodeForFirestore(it.codigo);
+        const oldMatch = findExactInventoryMatch(it.producto, cleanItemCode, oldInv);
+        const oldMatchCode = oldMatch ? sanitizeProductCodeForFirestore(oldMatch.codigo) : '';
+        const rawCandidateCode = cleanItemCode || oldMatchCode;
+        const code = (rawCandidateCode && !nextInv.some(p => String(p.codigo || '').toUpperCase() === rawCandidateCode))
+          ? rawCandidateCode
+          : getNextProductCode(nextInv);
+        const entry = {
+          id: (oldMatch && oldMatch.id) ? oldMatch.id : generateFixedProductId(),
+          codigo: code,
+          producto: it.producto || (oldMatch ? oldMatch.producto : code),
+          aliases: normalizeAliasList([...(oldMatch?.aliases || []), ...(it.aliases || [])], it.producto || (oldMatch ? oldMatch.producto : code)),
+          stock: (it.stock !== null && it.stock !== undefined) ? Math.max(0, Number(it.stock) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.stock) || 0) : 0),
+          costo: (it.costo !== null && it.costo !== undefined) ? Math.max(0, Number(it.costo) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.costo) || 0) : 0),
+          venta: (it.venta !== null && it.venta !== undefined) ? Math.max(0, Number(it.venta) || 0) : (oldMatch ? Math.max(0, Number(oldMatch.venta) || 0) : 0),
+          hasPhoto: false,
+          thumb: '',
+          updatedAt: nowTs
+        };
+        if (it.foto) {
+          const variants = await processProductPhotoVariants(it.foto);
+          const rec = { codigo: code, ...variants, updatedAt: nowTs };
+          invPhotoCache.set(code, rec);
+          await idbPut(MEDIA_STORE_PHOTOS, rec);
+          enqueueMediaSync('INV::' + code, false);
           entry.hasPhoto = true;
-          if (cachedOld.thumbDataUrl) entry.thumb = cachedOld.thumbDataUrl;
-        } else if (oldMatch.hasPhoto || oldMatch.thumb) {
-          entry.hasPhoto = Boolean(oldMatch.hasPhoto);
-          if (oldMatch.thumb) entry.thumb = oldMatch.thumb;
+          entry.thumb = variants.thumbDataUrl || '';
+        } else if (oldMatch) {
+          const oldCode = String(oldMatch.codigo || '').trim().toUpperCase();
+          const cachedOld = invPhotoCache.get(oldCode) || await idbGet(MEDIA_STORE_PHOTOS, oldCode);
+          if (cachedOld) {
+            if (oldCode !== code) {
+              const movedRec = { ...cachedOld, codigo: code, updatedAt: nowTs };
+              invPhotoCache.set(code, movedRec);
+              await idbPut(MEDIA_STORE_PHOTOS, movedRec);
+              enqueueMediaSync('INV::' + code, false);
+            }
+            entry.hasPhoto = true;
+            if (cachedOld.thumbDataUrl) entry.thumb = cachedOld.thumbDataUrl;
+          } else if (oldMatch.hasPhoto || oldMatch.thumb) {
+            entry.hasPhoto = Boolean(oldMatch.hasPhoto);
+            if (oldMatch.thumb) entry.thumb = oldMatch.thumb;
+          }
+          if (oldMatch.photoUrl) {
+            entry.photoUrl = oldMatch.photoUrl;
+          }
         }
-        if (oldMatch.photoUrl) {
-          entry.photoUrl = oldMatch.photoUrl;
-        }
+        nextInv.push(entry);
       }
-      nextInv.push(entry);
-    }
 
-    db.inv = nextInv;
-    syncInvAliasesToLocalStorage(db.inv);
-    syncComboDerivedFields(db.inv);
-    closeModal('inv-import-modal');
-    await persistData();
-    const msg = `✅ Inventario reemplazado: ${nextInv.length} productos${duplicatesCollapsed ? ` (${duplicatesCollapsed} duplicados unificados)` : ''}`;
-    showInvStockFeedback(msg);
-    showToast(msg);
+      db.inv = nextInv;
+      syncInvAliasesToLocalStorage(db.inv);
+      syncComboDerivedFields(db.inv);
+      closeModal('inv-import-modal');
+      await persistData();
+      const msg = `✅ Inventario reemplazado: ${nextInv.length} productos${duplicatesCollapsed ? ` (${duplicatesCollapsed} duplicados unificados)` : ''}`;
+      showInvStockFeedback(msg);
+      showToast(msg);
+    };
+
+    openTrashConfirmModal({
+      modalTitle: '⚠️ ¿Reemplazar TODO el inventario?',
+      typeLabel: '📦 Importación masiva (REEMPLAZAR)',
+      itemTitle: `${db.inv.length} productos actuales → ${items.length} productos nuevos`,
+      itemSub: 'No se borrarán ni tocarán clientes, movimientos, pedidos ni tareas.',
+      question: '¿Confirmás reemplazar todo el inventario actual por esta nueva lista?',
+      extraWarning: 'Los productos que no figuren en la nueva lista quedarán fuera del stock.',
+      retentionText: '',
+      confirmBtnText: '⚠️ Sí, reemplazar inventario',
+      onConfirm: runReplaceInventory
+    });
     return;
   }
 
@@ -18419,7 +18457,7 @@ async function saveInvoice(e) {
   const direccion = currentInvoiceAiDraft ? currentInvoiceAiDraft.direccion : '';
 
   let targetInvoiceId = editId;
-  let invRecord = null;
+  let invRecord;
 
   if (editId) {
     invRecord = (db.invoices || []).find(x => x.id === editId);
@@ -19811,21 +19849,34 @@ async function restorePreImportBackup() {
     showToast('No hay respaldo previo a la importación disponible');
     return;
   }
-  if (!confirm('¿Restaurar todos los datos al estado exacto anterior a la última importación de Excel?')) return;
-  try {
-    const snap = JSON.parse(raw);
-    if (snap && snap.db && Array.isArray(snap.db.clients) && Array.isArray(snap.db.inv)) {
-      db = snap.db;
-      ensureDbArrays();
-      await persistData();
-      renderPreImportRestoreBar();
-      showToast('↩️ Snapshot previo restaurado correctamente');
-    } else {
-      showToast('El snapshot guardado no es válido');
+  openTrashConfirmModal({
+    modalTitle: '↩️ ¿Restaurar respaldo previo?',
+    typeLabel: '📊 Snapshot antes de importar Excel',
+    itemTitle: 'Volver al estado anterior a la importación',
+    itemSub: 'Se restaurarán clientes, inventario, movimientos, pedidos y tareas.',
+    question: '¿Restaurar todos los datos al estado exacto anterior a la última importación de Excel?',
+    extraWarning: '',
+    retentionText: '',
+    confirmBtnText: '↩️ Sí, restaurar datos',
+    onConfirm: async () => {
+      try {
+        const snap = JSON.parse(raw);
+        if (snap && snap.db && Array.isArray(snap.db.clients) && Array.isArray(snap.db.inv)) {
+          db = snap.db;
+          ensureDbArrays();
+          hydrateInvAliasesIntoDb(db, true);
+          rebuildMemoryIndexes(db);
+          await persistData();
+          renderPreImportRestoreBar();
+          showToast('↩️ Snapshot previo restaurado correctamente');
+        } else {
+          showToast('El snapshot guardado no es válido');
+        }
+      } catch (e) {
+        showToast('Error al restaurar el snapshot previo');
+      }
     }
-  } catch (e) {
-    showToast('Error al restaurar el snapshot previo');
-  }
+  });
 }
 
 function exportBackup() {
@@ -19844,7 +19895,7 @@ function importBackup(e) {
   const file = e.target.files[0];
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = (ev) => {
+  reader.onload = async (ev) => {
     try {
       const parsed = JSON.parse(ev.target.result);
       if (parsed && Array.isArray(parsed.clients) && Array.isArray(parsed.inv)) {
@@ -19853,7 +19904,8 @@ function importBackup(e) {
         ensureDbArrays();
         deduplicateInventoryItems({ silent: false });
         syncInvAliasesToLocalStorage(db.inv);
-        persistData();
+        rebuildMemoryIndexes(db);
+        await persistData();
         showToast('✅ Respaldo (.json) restaurado correctamente');
       } else {
         showToast('El archivo JSON no tiene el formato de Rapibarbe');
@@ -19868,17 +19920,39 @@ function importBackup(e) {
 }
 
 function resetToExcelDefault() {
-  if (!confirm('¿Volver a los datos originales del Excel?')) return;
-  db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
-  persistData();
-  showToast('Datos originales restaurados');
+  openTrashConfirmModal({
+    modalTitle: '⚠️ ¿Volver a los datos originales?',
+    typeLabel: '🔄 Reinicio de base de datos',
+    itemTitle: 'Restaurar datos originales del Excel',
+    itemSub: 'Recomendamos exportar un respaldo .json antes de confirmar.',
+    question: '¿Confirmás volver a los datos originales del Excel?',
+    extraWarning: 'Esto reemplazará los cambios actuales en esta vista.',
+    retentionText: '',
+    confirmBtnText: '🔄 Sí, restaurar originales',
+    onConfirm: async () => {
+      db = { ...JSON.parse(JSON.stringify(INITIAL_DATA)), orders: [], tasks: [], invoices: [], trash: [] };
+      ensureDbArrays();
+      hydrateInvAliasesIntoDb(db, true);
+      rebuildMemoryIndexes(db);
+      currentCart = [];
+      pendingBatchOps = [];
+      movExtraOps = [];
+      if (typeof closeBatchReview === 'function') closeBatchReview();
+      if (typeof resetMovementForm === 'function') resetMovementForm();
+      await persistData();
+      showToast('Datos originales restaurados');
+    }
+  });
 }
 
+let toastHideTimer = null;
 function showToast(msg) {
   const t = document.getElementById('toast');
+  if (!t) return;
   t.textContent = msg;
   t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 3200);
+  if (toastHideTimer) clearTimeout(toastHideTimer);
+  toastHideTimer = setTimeout(() => t.classList.remove('show'), 3200);
 }
 
 /* =====================================================
@@ -20462,7 +20536,13 @@ function openTrashConfirmModal(opts = {}) {
     extraEl.style.display = opts.extraWarning ? 'block' : 'none';
   }
   if (retEl) {
-    retEl.textContent = opts.retentionText || '⏳ Se guardará en la Papelera y se eliminará definitivamente en 24 horas. Podés restaurarlo antes si te arrepentís.';
+    if (opts.retentionText === '') {
+      retEl.style.display = 'none';
+      retEl.textContent = '';
+    } else {
+      retEl.style.display = 'block';
+      retEl.textContent = opts.retentionText || '⏳ Se guardará en la Papelera y se eliminará definitivamente en 24 horas. Podés restaurarlo antes si te arrepentís.';
+    }
   }
   if (okBtn) {
     okBtn.textContent = opts.confirmBtnText || '🗑️ Sí, mover a Papelera';
