@@ -8106,3 +8106,293 @@ input:focus, select:focus, textarea:focus {
   }
 }
 
+/* --- GUÍA COMPACTA IA, LOTE AGRUPADO POR CLIENTE Y MULTI-OPERACIÓN --- */
+.btn-guide-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  min-height: 28px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.16);
+  border: 1px solid rgba(96, 165, 250, 0.42);
+  color: #bfdbfe;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.btn-guide-chip:hover,
+.btn-guide-chip:focus-visible {
+  background: rgba(37, 99, 235, 0.34);
+  border-color: #93c5fd;
+  color: #fff;
+  outline: none;
+}
+
+.ia-guide-rules-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  background: rgba(8, 12, 24, 0.8);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+}
+
+.ia-guide-rule-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 12.8px;
+  line-height: 1.45;
+  color: #e2e8f0;
+}
+
+.ia-guide-rule-item code {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  background: rgba(30, 64, 175, 0.28);
+  border: 1px solid rgba(96, 165, 250, 0.38);
+  color: #bfdbfe;
+  font-size: 11.5px;
+  word-break: break-word;
+}
+
+.batch-review-shell {
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  border-radius: 14px;
+  padding: 12px;
+}
+
+.batch-review-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.batch-cards-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 540px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.batch-client-group {
+  background: rgba(10, 16, 32, 0.92);
+  border: 1px solid rgba(59, 130, 246, 0.36);
+  border-radius: 13px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.batch-client-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid rgba(59, 130, 246, 0.2);
+}
+
+.batch-client-head-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.batch-subops-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.batch-subop-card {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 11px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.batch-subop-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.batch-subop-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.22);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  color: #dbeafe;
+  font-size: 11px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.batch-subop-type-select {
+  padding: 5px 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  width: auto;
+  min-width: 148px;
+}
+
+.batch-subop-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.batch-subop-text-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.inline-op-picker-box {
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: rgba(8, 12, 24, 0.62);
+  border: 1px dashed rgba(96, 165, 250, 0.34);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.inline-op-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.inline-op-chip-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.cart-item-card-compact {
+  padding: 8px 9px;
+  gap: 6px;
+}
+
+.cart-item-card-compact .cart-item-title {
+  font-size: 12.5px;
+}
+
+.mov-extra-ops-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.mov-extra-op-card {
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(96, 165, 250, 0.34);
+  border-radius: 12px;
+  padding: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mov-add-subop-btn {
+  border-style: dashed;
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #bfdbfe;
+  font-size: 12.5px;
+  font-weight: 700;
+  padding: 9px 12px;
+}
+
+.mov-add-subop-btn:hover {
+  background: rgba(37, 99, 235, 0.16);
+  border-color: #93c5fd;
+  color: #fff;
+}
+
+@media (max-width: 768px) {
+  .batch-review-shell,
+  .batch-client-group,
+  .batch-subop-card,
+  .mov-extra-op-card,
+  .inline-op-picker-box {
+    max-width: 100%;
+    box-sizing: border-box;
+    min-width: 0;
+  }
+
+  .batch-cards-scroll {
+    max-height: none;
+    overflow-y: visible;
+  }
+
+  .batch-subop-type-select {
+    flex: 1 1 150px;
+    min-width: 0;
+  }
+
+  .batch-subop-text-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .batch-subop-row > label {
+    margin-left: 0 !important;
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .batch-client-head-top {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .inline-op-chip-actions {
+    width: 100%;
+  }
+
+  .inline-op-picker-box .picker-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .inline-op-picker-box .picker-row input[type="text"] {
+    flex: 1 1 100%;
+  }
+}
+
+

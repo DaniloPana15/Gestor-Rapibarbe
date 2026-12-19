@@ -139,6 +139,9 @@ let lastQuickSingleOp = null;
 let quickSingleDraft = null;
 let pendingBatchOps = [];
 let batchUidSeq = 1;
+let batchGroupSeq = 1;
+let movExtraOps = [];
+let extraOpUidSeq = 1;
 let newTaskImages = [];
 let editTaskImages = [];
 let newTaskTags = [];
@@ -5566,6 +5569,8 @@ function selectGenericClientChip(inputId, boxId, composite, mode = '') {
     updateEditOpClientEditBtn();
   } else if (mode === 'quick-preview') {
     selectQuickPreviewClient(composite);
+  } else if (mode && mode.startsWith('batchgroup:')) {
+    selectBatchGroupClient(mode.slice(11), composite);
   } else if (mode && mode.startsWith('batch:')) {
     selectBatchItemClient(mode.slice(6), composite);
   }
@@ -5990,10 +5995,11 @@ function renderProductSuggestions(inputId, boxId, selectFnName, opts = {}) {
     const thumbSrc = getInvThumbSrc(p);
     const jsCode = escJs(p.codigo);
     const jsInputId = escJs(inputId);
+    const selectPrefix = opts.prefixArg ? `'${escJs(opts.prefixArg)}', ` : '';
 
     return `
       <div class="prod-suggest-row">
-        <button type="button" class="prod-suggest-main" data-prod-code="${escapeAttr(p.codigo)}" onclick="${selectFnName}('${jsCode}')">
+        <button type="button" class="prod-suggest-main" data-prod-code="${escapeAttr(p.codigo)}" onclick="${selectFnName}(${selectPrefix}'${jsCode}')">
           ${thumbSrc
             ? `<img src="${thumbSrc}" class="prod-suggest-thumb" alt="${escapeAttr(p.producto)}" />`
             : `<span class="prod-suggest-placeholder">${isCombo ? '🎁' : '📦'}</span>`
@@ -6023,6 +6029,27 @@ function selectComboProductChip(codigo) {
   addComboComponentRow(codigo);
 }
 
+function selectQuickProductChip(codigo) {
+  addQuickSingleProduct(codigo);
+}
+
+function selectBatchProductChip(uid, codigo) {
+  addBatchOpProduct(uid, codigo);
+}
+
+function selectExtraOpProductChip(uid, codigo) {
+  addMovExtraOpProduct(uid, codigo);
+}
+
+function dispatchProductPickerSelection(mode, codigo) {
+  if (mode === 'combo') addComboComponentRow(codigo);
+  else if (mode === 'edit-op') addEditOpCartItem(codigo);
+  else if (mode === 'quick') addQuickSingleProduct(codigo);
+  else if (typeof mode === 'string' && mode.startsWith('batch:')) addBatchOpProduct(mode.slice(6), codigo);
+  else if (typeof mode === 'string' && mode.startsWith('extra:')) addMovExtraOpProduct(mode.slice(6), codigo);
+  else addCartItem(codigo);
+}
+
 function handleProductPickerKeydown(e, inputId, boxId, fallbackAddFn, mode = 'mov') {
   if (!e || e.key !== 'Enter') return;
   e.preventDefault();
@@ -6036,18 +6063,13 @@ function handleProductPickerKeydown(e, inputId, boxId, fallbackAddFn, mode = 'mo
   const code = raw.split('|')[0].trim().toUpperCase();
   const exact = db.inv.find(p => (!opts.excludeCombos || !isInvCombo(p)) && String(p.codigo || '').toUpperCase() === code);
   if (exact) {
-    if (mode === 'combo') addComboComponentRow(exact.codigo);
-    else if (mode === 'edit-op') addEditOpCartItem(exact.codigo);
-    else addCartItem(exact.codigo);
+    dispatchProductPickerSelection(mode, exact.codigo);
     return;
   }
 
   const matches = findProductSuggestions(raw, 1, opts);
   if (matches.length) {
-    const pickedCode = matches[0].codigo;
-    if (mode === 'combo') addComboComponentRow(pickedCode);
-    else if (mode === 'edit-op') addEditOpCartItem(pickedCode);
-    else addCartItem(pickedCode);
+    dispatchProductPickerSelection(mode, matches[0].codigo);
     return;
   }
 
@@ -6343,13 +6365,13 @@ function updateOpProductEditBtn(inputId, btnId) {
   }
 }
 
-function onOpProductSearchInput(inputId, boxId, selectFnName, editBtnId) {
+function onOpProductSearchInput(inputId, boxId, selectFnName, editBtnId, prefixArg = '') {
   if (productSearchDebounceTimers[boxId]) {
     clearTimeout(productSearchDebounceTimers[boxId]);
   }
   productSearchDebounceTimers[boxId] = setTimeout(() => {
     delete productSearchDebounceTimers[boxId];
-    renderProductSuggestions(inputId, boxId, selectFnName);
+    renderProductSuggestions(inputId, boxId, selectFnName, prefixArg ? { prefixArg } : {});
     if (editBtnId) updateOpProductEditBtn(inputId, editBtnId);
   }, 85);
 }
@@ -6365,9 +6387,15 @@ function onComboProductSearchInput(inputId, boxId, selectFnName) {
 }
 
 function openProductModalFromOp(sourceContext = 'prod-pick-search', codigo = null) {
+  const isAutoAddSource = !codigo && (
+    sourceContext === 'prod-pick-search' ||
+    sourceContext === 'edit-op-prod-search' ||
+    sourceContext === 'quick-prod-pick-search' ||
+    (typeof sourceContext === 'string' && (sourceContext.startsWith('batch-prod-') || sourceContext.startsWith('extra-prod-')))
+  );
   returnProductModalContext = {
     sourceContext,
-    autoAddCreated: !codigo && (sourceContext === 'prod-pick-search' || sourceContext === 'edit-op-prod-search')
+    autoAddCreated: isAutoAddSource
   };
   openProductModal(codigo);
   if (!codigo) {
@@ -6427,6 +6455,8 @@ function resetMovementForm() {
   if (document.getElementById('mov-detalle')) document.getElementById('mov-detalle').value = '';
   if (document.getElementById('mov-obs')) document.getElementById('mov-obs').value = '';
   if (document.getElementById('voice-input')) document.getElementById('voice-input').value = '';
+  movExtraOps = [];
+  renderMovExtraOpsList();
   const banner = document.getElementById('detected-order-banner');
   if (banner) banner.style.display = 'none';
   dismissQuickSinglePreview();
@@ -6859,6 +6889,8 @@ Productos en stock: [${invList}]
 Alias frecuentes de WhatsApp/audio a considerar: "aster shei"/"after shei" = AFTER SHAVE ORIGINAL BLACK; "cuchilla seniur" = CUCHILLA PARA MAQUINA SENIOR WAHL; "pistola wmark" = SOPLADOR DE AIRE WMARK; "sacapelos" = QUITAPELO; "porta alsas" = PORTA ALZAS; "cliper" = CLIPPER; "cuello" = PAPEL DE CUELLO WMARK.
 
 REGLAS CRÍTICAS DE DESGLOSE:
+0. FORMATO PREFERIDO (1 LÍNEA = 1 OPERACIÓN SEPARADA POR "|"):
+   - Si el texto viene en líneas tipo "CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA", respetá EXACTAMENTE 1 línea = 1 operación independiente. Si el mismo cliente aparece en 2 renglones (ej: un ABONO y un PEDIDO), devolvé 2 operaciones separadas con el mismo cliente.
 1. IDENTIFICACIÓN DE CLIENTE, DEUDA ACTUAL Y FECHA:
    - Buscá coincidencia en "Clientes existentes" por barbería, barbero, apodo o zona (ej: si dice "PATRICIA | NELLY LINIER..." o solo "Nelly de Liniers", devolvé exactamente "BARBERIA | BARBERO" de la lista). Tené en cuenta su deuda actual para distinguir entre pagos a cuenta, cancelación de saldo y compras nuevas.
    - Si se menciona una fecha específica (ej: "ayer", "el 25/11", "2026-11-25"), convertila a formato ISO "YYYY-MM-DD" en el campo "fecha" (y en "fechaProgramada" si es TAREA). Si no se menciona fecha, usá "${todayISO()}".
@@ -7817,7 +7849,98 @@ function parseSingleBlockIsolated(block) {
   return ops;
 }
 
+function parsePipeDelimitedOps(rawText) {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map(l => l.replace(/^\s*(?:[-•*]|\d+[.)])\s+/, '').trim())
+    .filter(Boolean);
+
+  if (!lines.length) return [];
+
+  const pipeLines = lines.filter(l => (l.match(/\|/g) || []).length >= 2);
+  if (!pipeLines.length) return [];
+
+  const typeHintRegex = /\b(?:venta(?:\s+a)?\s+cr[eé]dito|venta(?:\s+de)?\s+contado|cr[eé]dito|fiado|contado|abono|pago|cobro|pedido|encargo|tarea|cta\.?\s*cte\.?|cuenta\s+corriente)\b/i;
+  const headerRegex = /^\s*CLIENTE\s*\|\s*TIPO\s*\|/i;
+
+  const parsedOps = [];
+  for (const line of lines) {
+    if (headerRegex.test(line)) continue;
+    const cols = line.split('|').map(c => c.trim());
+    if (cols.length < 3) continue;
+
+    // Permitir formato exacto: CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA
+    const rawCli = cols[0] || '';
+    const rawTipo = cols[1] || '';
+    if (!typeHintRegex.test(rawTipo)) continue;
+
+    const rawProd = cols[2] || '';
+    const rawMonto = cols[3] || '';
+    const rawPago = cols[4] || '';
+    const rawNota = cols.slice(5).join(' · ').trim();
+
+    let normTipo = 'VENTA A CREDITO';
+    if (/tarea|recordatorio/i.test(rawTipo)) normTipo = 'TAREA';
+    else if (/pedido|encargo/i.test(rawTipo)) normTipo = 'PEDIDO';
+    else if (/abono|pago|cobro|se[ñn]a/i.test(rawTipo) && !/venta/i.test(rawTipo)) normTipo = 'ABONO / PAGO';
+    else if (/contado/i.test(rawTipo)) normTipo = 'VENTA CONTADO';
+    else if (/cr[eé]dito|fiado|cta\.?\s*cte\.?|cuenta\s+corriente/i.test(rawTipo)) normTipo = 'VENTA A CREDITO';
+
+    let resolvedCli = CONSUMIDOR_FINAL_COMPOSITE;
+    let resolvedZona = '';
+    if (rawCli && !isAnonymousClientName(rawCli)) {
+      const cliRes = resolveClientCandidate(rawCli);
+      resolvedCli = cliRes.cliente;
+      resolvedZona = cliRes.zona || '';
+    }
+
+    const cleanProd = /^(?:-|—|n\/a|ninguno|sin\s+productos?)$/i.test(rawProd) ? '' : rawProd;
+    const matchedItems = (normTipo === 'ABONO / PAGO' || normTipo === 'TAREA' || !cleanProd)
+      ? []
+      : matchInventoryItemsFromLine(cleanProd);
+
+    const amountMatch = String(rawMonto || '').match(/\$?\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
+    let montoVal = amountMatch ? parseArsAmount(amountMatch[1]) : 0;
+    if (!montoVal && matchedItems.length) {
+      montoVal = matchedItems.reduce((acc, it) => acc + (it.qty * it.precio), 0);
+    }
+
+    const pagoSrc = `${rawPago} ${rawNota} ${rawTipo}`;
+    const medio = /transfer|mp\b|mercado\s*pago|alias/i.test(pagoSrc)
+      ? 'TRANSFERENCIA'
+      : (normTipo === 'VENTA A CREDITO' ? 'CUENTA CORRIENTE' : (normTipo === 'PEDIDO' ? 'ENCARGO' : 'EFECTIVO'));
+
+    const detectedFecha = extractDateISOFromText(`${rawNota} ${cleanProd}`) || todayISO();
+    const senaMatch = `${rawNota} ${rawPago}`.match(/se[ñn]a\s*:?\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
+    const abonoMatch = `${rawNota} ${rawPago}`.match(/(?:entrega|abon[oóa]|dej[oóa])\s*:?\s*\$?\s*([\d.,]+(?:\s*(?:mil|k))?)/i);
+
+    const combinedNotes = [cleanProd, rawNota].filter(Boolean).join(' · ').trim();
+    parsedOps.push({
+      tipo: normTipo,
+      fecha: detectedFecha,
+      fechaProgramada: detectedFecha,
+      cliente: resolvedCli,
+      zona: resolvedZona,
+      items: matchedItems,
+      resolvedItems: matchedItems,
+      montoManual: montoVal,
+      abonoParcial: (normTipo === 'VENTA A CREDITO' || normTipo === 'VENTA CONTADO') && !isAnonymousClientName(resolvedCli) && abonoMatch
+        ? parseArsAmount(abonoMatch[1])
+        : 0,
+      sena: normTipo === 'PEDIDO' && senaMatch ? parseArsAmount(senaMatch[1]) : 0,
+      medio,
+      detalle: cleanProd || '',
+      notas: rawNota || combinedNotes || getOpTypeLabel(normTipo)
+    });
+  }
+
+  return parsedOps;
+}
+
 function parseStructuredSummaryLocally(rawText) {
+  const pipeOps = parsePipeDelimitedOps(rawText);
+  if (pipeOps.length) return pipeOps;
+
   const kvOps = parseKeyValueStructuredOps(rawText);
   if (kvOps.length) return kvOps;
 
@@ -7924,22 +8047,378 @@ function syncQuickPreviewDate(val) {
   if (dmyEl) dmyEl.textContent = formatDateDMY(iso);
 }
 
+function openIaGuideModal() {
+  const modal = document.getElementById('ia-guide-prompt-modal');
+  if (!modal) return;
+  const btn = document.getElementById('btn-copy-ia-image-prompt');
+  if (btn) btn.textContent = '📋 Copiar Prompt para Imágenes';
+  modal.style.display = 'flex';
+}
+
+function copyIaImagePrompt() {
+  const promptText = [
+    'Analizá estas imágenes/capturas de ventas, cobros y pedidos de barbería y devolveme SOLO la lista limpia para pegar en mi sistema.',
+    'REGLAS ESTRICTAS:',
+    '1. 1 línea = 1 operación independiente. Si un mismo cliente hizo dos cosas (por ejemplo: pagó una deuda y pidió productos, o compró al contado y a crédito), ponelo en DOS renglones separados.',
+    '2. NO hagas saltos de línea dentro de una misma operación ni agregues títulos, resúmenes, totales ni texto extra.',
+    '3. Usá exactamente este formato separado por barras verticales "|":',
+    'CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA',
+    '4. Valores permitidos en TIPO: VENTA A CREDITO, VENTA CONTADO, ABONO / PAGO, PEDIDO.',
+    '5. Valores permitidos en PAGO: EFECTIVO, TRANSFERENCIA, CUENTA CORRIENTE, ENCARGO.',
+    '6. En MONTO poné solo el número (sin texto extra). En PRODUCTOS usá cantidad + nombre (ej: 2x Capa negra, 1x VGR V-001) o dejá vacío si es ABONO / PAGO.',
+    '7. Si una venta no tiene nombre de cliente, escribí: Consumidor Final.',
+    'Ejemplo de salida:',
+    'Barbería Diego | ABONO / PAGO | | 20000 | TRANSFERENCIA | Saldo anterior',
+    'Barbería Diego | PEDIDO | 2x Capa negra | 10000 | ENCARGO | Llevar el jueves'
+  ].join('\n');
+
+  const btn = document.getElementById('btn-copy-ia-image-prompt');
+  const markCopied = () => {
+    if (btn) {
+      btn.textContent = '✅ ¡Prompt copiado!';
+      setTimeout(() => {
+        btn.textContent = '📋 Copiar Prompt para Imágenes';
+      }, 2200);
+    }
+    showToast('✅ Prompt copiado · Pegalo en Gemini o ChatGPT con tus capturas');
+  };
+
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(promptText).then(markCopied).catch(() => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = promptText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        markCopied();
+      } catch (e) {
+        showToast('No se pudo copiar automáticamente');
+      }
+    });
+  } else {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = promptText;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      markCopied();
+    } catch (e) {
+      showToast('No se pudo copiar automáticamente');
+    }
+  }
+}
+
+function buildInlineProductPickerHtml(opts) {
+  const {
+    inputId,
+    qtyId,
+    boxId,
+    editBtnId,
+    selectFnName,
+    prefixArg = '',
+    addFnExpr,
+    mode,
+    placeholder = 'Producto o código ART-...'
+  } = opts;
+  const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const jsPrefix = escJs(prefixArg);
+  const jsInput = escJs(inputId);
+  const jsBox = escJs(boxId);
+  const jsEditBtn = escJs(editBtnId);
+  const jsMode = escJs(mode);
+  const fallbackAddExpr = `() => { ${addFnExpr} }`;
+
+  return `
+    <div class="picker-box inline-op-picker-box autocomplete-wrap">
+      <div class="inline-op-picker-head">
+        <label style="font-size:11.5px; font-weight:700; color:#93c5fd; margin:0;">📦 Stock / Productos</label>
+        <div class="inline-op-chip-actions">
+          <button type="button" id="${escapeAttr(editBtnId)}" class="btn-sm btn-edit-inline-chip" style="display:none;" onclick="openEditProductFromOpInput('${jsInput}')" title="Editar este producto en Stock">✏️ Editar</button>
+          <button type="button" class="btn-sm btn-create-cli" onclick="openProductModalFromOp('${jsInput}')" title="Crear nuevo artículo en Stock sin salir">+ Nuevo</button>
+        </div>
+      </div>
+      <div class="picker-row">
+        <input type="text" id="${escapeAttr(inputId)}" autocomplete="off" placeholder="${escapeAttr(placeholder)}" oninput="onOpProductSearchInput('${jsInput}', '${jsBox}', '${escJs(selectFnName)}', '${jsEditBtn}', '${jsPrefix}')" onchange="updateOpProductEditBtn('${jsInput}', '${jsEditBtn}')" onkeydown="handleProductPickerKeydown(event, '${jsInput}', '${jsBox}', ${fallbackAddExpr}, '${jsMode}')" />
+        <div class="picker-qty-stepper">
+          <button type="button" class="picker-step-btn" onclick="stepPickerQty('${escJs(qtyId)}', -1)" aria-label="Restar cantidad">−</button>
+          <input type="number" id="${escapeAttr(qtyId)}" value="1" min="1" style="width:46px; text-align:center;" onkeydown="handleProductQtyKeydown(event, ${fallbackAddExpr})" />
+          <button type="button" class="picker-step-btn" onclick="stepPickerQty('${escJs(qtyId)}', 1)" aria-label="Sumar cantidad">+</button>
+        </div>
+        <button type="button" class="btn-ghost picker-add-btn" onclick="${addFnExpr}" title="Agregar producto">+</button>
+      </div>
+      <div id="${escapeAttr(boxId)}" class="cli-suggest-list" style="display:none;"></div>
+    </div>
+  `;
+}
+
+function buildInlineCartItemsHtml(items, scopeKey, handlers) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return '';
+  const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+  return list.map((item, idx) => {
+    const qty = Math.max(1, Number(item.qty) || 1);
+    const precio = Math.max(0, Number(item.precio) || 0);
+    const sub = qty * precio;
+    const prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(item.codigo || '').toUpperCase());
+    const safeCode = escapeAttr(item.codigo || '');
+    const jsCode = escJs(prod ? prod.codigo : item.codigo || '');
+    const thumbSrc = prod ? getInvThumbSrc(prod) : '';
+    const stockLive = prod ? getEffectiveInvStock(prod) : null;
+    const isCombo = prod ? isInvCombo(prod) : false;
+    const cartCtx = escJs(handlers.editCartContext || 'cart');
+
+    return `
+      <div class="cart-item-card cart-item-card-compact">
+        <div class="cart-item-top">
+          <button type="button" class="cart-item-thumb-btn" onclick="${thumbSrc && prod ? `openProductLightbox('${jsCode}')` : (prod ? `openProductModalFromOp('${cartCtx}', '${jsCode}')` : '')}" title="${thumbSrc ? 'Ver foto ampliada' : (prod ? 'Editar en Stock' : 'Producto')}">
+            ${thumbSrc
+              ? `<img src="${thumbSrc}" class="cart-item-thumb" alt="${escapeAttr(item.producto)}" />`
+              : `<span class="cart-item-thumb-empty">${isCombo ? '🎁' : '📦'}</span>`
+            }
+          </button>
+          <div class="cart-item-info">
+            <div class="cart-item-title">${escapeAttr(item.producto)}</div>
+            <div class="cart-item-meta">
+              <span>${safeCode || 'Manual'}</span>
+              ${stockLive !== null ? `<span>· Stock: <strong>${stockLive} u.</strong></span>` : ''}
+            </div>
+          </div>
+          <div class="cart-item-head-actions">
+            ${prod ? `<button type="button" class="cart-item-edit-btn" onclick="openProductModalFromOp('${cartCtx}', '${jsCode}')" title="Editar artículo en Stock">✏️</button>` : ''}
+            <button type="button" class="cart-item-del-btn" onclick="${handlers.onRemove(idx)}" title="Quitar producto">✕</button>
+          </div>
+        </div>
+        <div class="cart-item-controls">
+          <div class="cart-qty-stepper">
+            <button type="button" class="cart-qty-btn" onclick="${handlers.onQtyDelta(idx, -1)}" aria-label="Restar 1">−</button>
+            <input type="number" min="1" step="1" class="cart-qty-input" value="${qty}" oninput="${handlers.onQtySet(idx, 'this.value', false)}" onchange="${handlers.onQtySet(idx, 'this.value', true)}" aria-label="Cantidad" />
+            <button type="button" class="cart-qty-btn" onclick="${handlers.onQtyDelta(idx, 1)}" aria-label="Sumar 1">+</button>
+          </div>
+          <label class="cart-price-field" title="Precio unitario en esta operación">
+            <span>$</span>
+            <input type="number" min="0" step="any" class="cart-price-input" value="${precio}" oninput="${handlers.onPriceSet(idx, 'this.value', false)}" onchange="${handlers.onPriceSet(idx, 'this.value', true)}" aria-label="Precio unitario" />
+          </label>
+          <strong class="cart-item-sub" id="${escapeAttr(scopeKey)}-sub-${idx}">${fmtMoney(sub)}</strong>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function prefillClientModalFromRawName(rawTyped) {
+  const clean = String(rawTyped || '').trim();
+  if (!clean || isAnonymousClientName(clean)) return;
+  if (clean.includes('|')) {
+    const parts = clean.split('|');
+    const bEl = document.getElementById('cli-barberia');
+    const pEl = document.getElementById('cli-barbero');
+    if (bEl) bEl.value = (parts[0] || '').trim();
+    if (pEl) pEl.value = (parts[1] || '').trim();
+  } else {
+    const bEl = document.getElementById('cli-barberia');
+    if (bEl) bEl.value = clean;
+  }
+}
+
+function openCreateClientFromQuickPreview() {
+  returnNewClientToSaleForm = false;
+  returnEditedClientContext = { targetInputId: 'quick-preview-cliente', isCreate: true };
+  openClientModal(null);
+  const rawTyped = (document.getElementById('quick-preview-cliente')?.value || quickSingleDraft?.cliente || '').trim();
+  prefillClientModalFromRawName(rawTyped);
+}
+
+function openCreateClientFromBatchGroup(groupId) {
+  const inputId = `batch-group-${groupId}-cliente`;
+  returnNewClientToSaleForm = false;
+  returnEditedClientContext = { targetInputId: inputId, batchGroupId: groupId, isCreate: true };
+  openClientModal(null);
+  const grpOp = pendingBatchOps.find(x => x._groupId === groupId);
+  const rawTyped = (document.getElementById(inputId)?.value || grpOp?.cliente || '').trim();
+  prefillClientModalFromRawName(rawTyped);
+}
+
+function openEditClientFromBatchGroup(groupId) {
+  const inputId = `batch-group-${groupId}-cliente`;
+  const inp = document.getElementById(inputId);
+  const grpOp = pendingBatchOps.find(x => x._groupId === groupId);
+  const matched = resolveMatchedClientForEdit(inp ? inp.value : (grpOp?.cliente || ''));
+  if (!matched) {
+    showToast('Seleccioná un cliente registrado para editarlo o tocá "+ Crear cliente"');
+    return;
+  }
+  returnNewClientToSaleForm = false;
+  returnEditedClientContext = { targetInputId: inputId, batchGroupId: groupId };
+  openClientModal(matched.id);
+}
+
+function resolveProductToAddFromPicker(inputId, forcedCodigo = null) {
+  const searchEl = document.getElementById(inputId);
+  let prod = null;
+  if (forcedCodigo) {
+    prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === String(forcedCodigo).toUpperCase());
+  } else {
+    const raw = (searchEl?.value || '').trim();
+    if (!raw) return null;
+    const code = raw.split('|')[0].trim().toUpperCase();
+    prod = (db.inv || []).find(p => String(p.codigo || '').toUpperCase() === code)
+      || (findProductSuggestions(raw, 1)[0]?.product || null);
+  }
+  return prod;
+}
+
+function renderQuickSingleItemsList() {
+  const listEl = document.getElementById('quick-preview-items-list');
+  if (!listEl || !quickSingleDraft) return;
+  listEl.innerHTML = buildInlineCartItemsHtml(quickSingleDraft.resolvedItems, 'quick-item', {
+    editCartContext: 'quick-cart',
+    onRemove: (i) => `removeQuickSingleProduct(${i})`,
+    onQtyDelta: (i, d) => `changeQuickSingleProductQty(${i}, ${d})`,
+    onQtySet: (i, valExpr, commit) => `setQuickSingleProductQty(${i}, ${valExpr}, ${commit})`,
+    onPriceSet: (i, valExpr, commit) => `setQuickSingleProductPrice(${i}, ${valExpr}, ${commit})`
+  });
+}
+
+function syncQuickSingleTotalsFromItems() {
+  if (!quickSingleDraft) return;
+  const items = Array.isArray(quickSingleDraft.resolvedItems) ? quickSingleDraft.resolvedItems : [];
+  if (items.length) {
+    const total = items.reduce((acc, it) => acc + (Math.max(1, Number(it.qty) || 1) * Math.max(0, Number(it.precio) || 0)), 0);
+    quickSingleDraft.montoManual = Math.round(total);
+    quickSingleDraft.notas = items.map(it => `${Math.max(1, Number(it.qty) || 1)}x ${it.producto}`).join(', ');
+    const montoEl = document.getElementById('quick-preview-monto');
+    const detEl = document.getElementById('quick-preview-detalle');
+    if (montoEl) montoEl.value = quickSingleDraft.montoManual;
+    if (detEl) detEl.value = quickSingleDraft.notas;
+  }
+  lastQuickSingleOp = { ...quickSingleDraft };
+  updateQuickSingleCardUI();
+}
+
+function addQuickSingleProduct(forcedCodigo = null) {
+  if (!quickSingleDraft) return;
+  const prod = resolveProductToAddFromPicker('quick-prod-pick-search', forcedCodigo);
+  if (!prod) {
+    showToast('Producto no encontrado en stock. Usá "+ Nuevo" para crearlo.');
+    return;
+  }
+  const qtyEl = document.getElementById('quick-prod-pick-qty');
+  const qty = Math.max(1, Math.round(Number(qtyEl?.value) || 1));
+  if (!Array.isArray(quickSingleDraft.resolvedItems)) quickSingleDraft.resolvedItems = [];
+  const existing = quickSingleDraft.resolvedItems.find(x => String(x.codigo || '').toUpperCase() === String(prod.codigo || '').toUpperCase());
+  if (existing) existing.qty = Math.max(1, (Number(existing.qty) || 1) + qty);
+  else quickSingleDraft.resolvedItems.push({ codigo: prod.codigo, producto: prod.producto, qty, precio: Math.max(0, Number(prod.venta) || 0) });
+
+  const searchEl = document.getElementById('quick-prod-pick-search');
+  if (searchEl) searchEl.value = '';
+  if (qtyEl) qtyEl.value = 1;
+  updateOpProductEditBtn('quick-prod-pick-search', 'quick-edit-prod-btn');
+  hideSuggestionBox('quick-prod-pick-suggestions');
+  renderQuickSingleItemsList();
+  syncQuickSingleTotalsFromItems();
+}
+
+function removeQuickSingleProduct(idx) {
+  if (!quickSingleDraft || !Array.isArray(quickSingleDraft.resolvedItems)) return;
+  quickSingleDraft.resolvedItems.splice(idx, 1);
+  renderQuickSingleItemsList();
+  if (quickSingleDraft.resolvedItems.length) {
+    syncQuickSingleTotalsFromItems();
+  } else {
+    lastQuickSingleOp = { ...quickSingleDraft };
+    updateQuickSingleCardUI();
+  }
+}
+
+function changeQuickSingleProductQty(idx, delta) {
+  if (!quickSingleDraft?.resolvedItems?.[idx]) return;
+  const item = quickSingleDraft.resolvedItems[idx];
+  item.qty = Math.max(1, Math.round((Number(item.qty) || 1) + delta));
+  renderQuickSingleItemsList();
+  syncQuickSingleTotalsFromItems();
+}
+
+function setQuickSingleProductQty(idx, rawVal, commit = false) {
+  if (!quickSingleDraft?.resolvedItems?.[idx]) return;
+  const item = quickSingleDraft.resolvedItems[idx];
+  const parsed = Math.round(Number(rawVal));
+  if (!commit && (!Number.isFinite(parsed) || parsed < 1)) return;
+  item.qty = Math.max(1, Number.isFinite(parsed) ? parsed : 1);
+  const subEl = document.getElementById(`quick-item-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtMoney(item.qty * (Number(item.precio) || 0));
+  syncQuickSingleTotalsFromItems();
+  if (commit) renderQuickSingleItemsList();
+}
+
+function setQuickSingleProductPrice(idx, rawVal, commit = false) {
+  if (!quickSingleDraft?.resolvedItems?.[idx]) return;
+  const item = quickSingleDraft.resolvedItems[idx];
+  const parsed = Number(rawVal);
+  if (!commit && (!Number.isFinite(parsed) || parsed < 0)) return;
+  item.precio = Math.max(0, Number.isFinite(parsed) ? parsed : 0);
+  const subEl = document.getElementById(`quick-item-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtMoney((Number(item.qty) || 1) * item.precio);
+  syncQuickSingleTotalsFromItems();
+  if (commit) renderQuickSingleItemsList();
+}
+
+function addAnotherOpFromQuickPreview() {
+  if (!quickSingleDraft) return;
+  const baseOp = {
+    ...quickSingleDraft,
+    _uid: createBatchUid(),
+    _groupId: 'GRP-' + (batchGroupSeq++),
+    totalCalculado: Number(quickSingleDraft.montoManual) || 0,
+    resolvedItems: Array.isArray(quickSingleDraft.resolvedItems) ? quickSingleDraft.resolvedItems.map(it => ({ ...it })) : []
+  };
+  const nextTipo = baseOp.tipo === 'ABONO / PAGO' ? 'PEDIDO' : 'ABONO / PAGO';
+  const secondOp = {
+    _uid: createBatchUid(),
+    _groupId: baseOp._groupId,
+    tipo: nextTipo,
+    medio: nextTipo === 'PEDIDO' ? 'ENCARGO' : 'EFECTIVO',
+    cliente: baseOp.cliente,
+    zona: baseOp.zona,
+    fecha: baseOp.fecha || todayISO(),
+    fechaProgramada: baseOp.fecha || todayISO(),
+    resolvedItems: [],
+    montoManual: 0,
+    totalCalculado: 0,
+    abonoParcial: 0,
+    sena: 0,
+    notas: '',
+    obs: ''
+  };
+  dismissQuickSinglePreview();
+  renderBatchReview([baseOp, secondOp]);
+  showToast('➕ Agregá la segunda operación para este cliente');
+}
+
 function showQuickSinglePreview(op) {
   const box = document.getElementById('quick-single-preview');
   if (!box) return;
 
   const normTipo = normalizeOpType(op.tipo);
-  const resolvedItems = Array.isArray(op.resolvedItems) ? [...op.resolvedItems] : [];
+  const resolvedItems = Array.isArray(op.resolvedItems) ? op.resolvedItems.map(it => ({ ...it })) : [];
   if (!resolvedItems.length && Array.isArray(op.items) && op.items.length) {
     op.items.forEach(it => {
       const prod = db.inv.find(p => p.codigo === it.codigo) || findBestInventoryMatch(it.codigo || it.producto || it.name || '');
       if (prod) {
-        resolvedItems.push({ codigo: prod.codigo, producto: prod.producto, qty: Number(it.qty) || 1, precio: Number(prod.venta) || 0 });
+        resolvedItems.push({ codigo: prod.codigo, producto: prod.producto, qty: Number(it.qty) || 1, precio: Number(it.precio ?? prod.venta) || 0 });
       }
     });
   }
   if (!resolvedItems.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'TAREA' && normTipo !== 'PAGO FACTURA') {
-    const rawDetailText = (op.notas || op.detalle || '').trim();
+    const rawDetailText = (op.detalle || op.notas || '').trim();
     if (rawDetailText) {
       const aliasMatched = matchInventoryItemsFromLine(rawDetailText);
       aliasMatched.forEach(it => resolvedItems.push(it));
@@ -7956,7 +8435,8 @@ function showQuickSinglePreview(op) {
   const zona = resolveOperationZona({ ...op, cliente: cli });
   const fechaISO = normalizeOperationDateISO(op.fecha || op.fechaProgramada || document.getElementById('mov-fecha')?.value || todayISO());
   const medio = op.medio || (normTipo === 'VENTA A CREDITO' ? 'CUENTA CORRIENTE' : (normTipo === 'PEDIDO' ? 'ENCARGO' : 'EFECTIVO'));
-  const detalle = (op.notas || op.detalle || (resolvedItems.length ? resolvedItems.map(i => `${i.qty}x ${i.producto}`).join(', ') : '') || '').trim();
+  const detalle = (op.detalle || (resolvedItems.length ? resolvedItems.map(i => `${i.qty}x ${i.producto}`).join(', ') : (op.notas || '')) || '').trim();
+  const obs = (op.obs || (op.detalle && op.notas && op.notas !== op.detalle ? op.notas : '') || '').trim();
 
   if (document.getElementById('mov-fecha')) document.getElementById('mov-fecha').value = fechaISO;
 
@@ -7971,12 +8451,14 @@ function showQuickSinglePreview(op) {
     abonoParcial,
     sena: Number(op.sena) || 0,
     notas: detalle,
+    obs,
     resolvedItems
   };
   lastQuickSingleOp = { ...quickSingleDraft };
 
   const isAnon = isAnonymousClientName(cli);
   const showAbonoRow = (normTipo === 'VENTA A CREDITO' || (normTipo === 'VENTA CONTADO' && !isAnon));
+  const showPicker = normTipo !== 'ABONO / PAGO' && normTipo !== 'TAREA' && normTipo !== 'PAGO FACTURA';
   const { matched } = isAnon ? { matched: null } : findLiveClientMatchInfo(cli);
   const deudaActual = matched ? getClientBalance(matched) : 0;
   const suggestionsHtml = renderClientSuggestionsHtml(cli, 'selectQuickPreviewClient');
@@ -7988,7 +8470,7 @@ function showQuickSinglePreview(op) {
         <span class="kpi-badge badge-green">⚡ Modo Rápido (Edición Directa)</span>
         <span id="quick-preview-zona-badge" class="kpi-badge badge-purple" style="${zona && zona !== 'MOSTRADOR / SIN ZONA' && zona !== 'SIN ZONA' ? '' : 'display:none;'}">📍 ${escapeAttr(zona)}</span>
       </div>
-      <button type="button" class="btn-icon" onclick="dismissQuickSinglePreview()" title="Cerrar vista rápida">✕</button>
+      <button type="button" class="btn-icon btn-icon-del" onclick="dismissQuickSinglePreview()" title="Eliminar / cerrar esta operación">🗑</button>
     </div>
 
     <div id="quick-preview-alert" class="inline-alert inline-alert-error" style="display:none;"></div>
@@ -8016,8 +8498,9 @@ function showQuickSinglePreview(op) {
       <div class="quick-preview-field quick-preview-field-full autocomplete-wrap">
         <label for="quick-preview-cliente">
           <span>Cliente</span>
-          <span style="display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap;">
+          <span class="inline-op-chip-actions">
             <button type="button" id="quick-preview-edit-client-btn" class="btn-sm btn-edit-inline-chip" style="padding:2px 8px; font-size:10.5px; ${matched ? 'display:inline-flex;' : 'display:none;'}" onclick="openEditClientFromOpInput('quick-preview-cliente')" title="Editar datos de este cliente">✏️ Editar</button>
+            <button type="button" class="btn-sm btn-create-cli" style="padding:2px 8px; font-size:10.5px; min-height:26px;" onclick="openCreateClientFromQuickPreview()" title="Crear cliente nuevo y vincularlo">+ Crear cliente</button>
             <button type="button" class="btn-sm btn-pay" style="padding:2px 8px; font-size:10.5px;" onclick="fillQuickPreviewConsumidorFinal()">⚡ Mostrador</button>
           </span>
         </label>
@@ -8038,6 +8521,24 @@ function showQuickSinglePreview(op) {
         <input type="number" id="quick-preview-monto" class="quick-preview-amount-big" min="0" step="any" value="${monto}" oninput="updateQuickSingleField('montoManual', this.value)" />
       </div>
 
+      <div class="quick-preview-field quick-preview-field-full" id="quick-preview-picker-wrap" style="${showPicker ? '' : 'display:none;'}">
+        ${buildInlineProductPickerHtml({
+          inputId: 'quick-prod-pick-search',
+          qtyId: 'quick-prod-pick-qty',
+          boxId: 'quick-prod-pick-suggestions',
+          editBtnId: 'quick-edit-prod-btn',
+          selectFnName: 'selectQuickProductChip',
+          addFnExpr: 'addQuickSingleProduct()',
+          mode: 'quick'
+        })}
+        <div id="quick-preview-items-list" class="cart-list" style="margin-top:6px;"></div>
+      </div>
+
+      <div class="quick-preview-field" id="quick-preview-sena-wrap" style="${normTipo === 'PEDIDO' ? '' : 'display:none;'}">
+        <label for="quick-preview-sena">Seña ($)</label>
+        <input type="number" id="quick-preview-sena" min="0" step="any" value="${Number(op.sena) || 0}" oninput="updateQuickSingleField('sena', this.value)" />
+      </div>
+
       <div class="quick-preview-field quick-preview-field-full" id="quick-preview-abono-wrap" style="${showAbonoRow ? '' : 'display:none;'}">
         <label for="quick-preview-abono">
           <span id="quick-preview-abono-label">${normTipo === 'VENTA CONTADO' ? 'Abono a deuda previa ($)' : 'Abono / Entrega simultánea ($)'}</span>
@@ -8046,9 +8547,14 @@ function showQuickSinglePreview(op) {
         <input type="number" id="quick-preview-abono" min="0" step="any" value="${abonoParcial || ''}" placeholder="0" oninput="updateQuickSingleField('abonoParcial', this.value)" />
       </div>
 
-      <div class="quick-preview-field quick-preview-field-full">
-        <label for="quick-preview-detalle">Detalle / Notas</label>
+      <div class="quick-preview-field">
+        <label for="quick-preview-detalle">Detalle</label>
         <input type="text" id="quick-preview-detalle" value="${escapeAttr(detalle)}" placeholder="Productos o concepto..." oninput="updateQuickSingleField('notas', this.value)" />
+      </div>
+
+      <div class="quick-preview-field">
+        <label for="quick-preview-obs">Nota</label>
+        <input type="text" id="quick-preview-obs" value="${escapeAttr(obs)}" placeholder="Opcional" oninput="updateQuickSingleField('obs', this.value)" />
       </div>
     </div>
 
@@ -8056,11 +8562,14 @@ function showQuickSinglePreview(op) {
     <div id="quick-preview-profit-wrap">${getQuickSingleProfitHtml(quickSingleDraft)}</div>
     <div id="quick-preview-dup-hint-wrap">${getQuickClientMatchHintHtml(quickSingleDraft)}</div>
 
+    <button type="button" class="btn-ghost btn-full mov-add-subop-btn" onclick="addAnotherOpFromQuickPreview()">+ Agregar otra operación para este cliente</button>
+
     <div class="quick-preview-actions">
       <button type="button" id="btn-confirm-quick-preview" class="btn-primary" style="padding:9px 14px; font-size:12.5px; flex:1;" onclick="confirmQuickSinglePreview()">✅ Confirmar y Guardar</button>
       <button type="button" class="btn-ghost" style="padding:9px 12px; font-size:12px;" onclick="transferQuickSingleToForm()">📋 Pasar al form</button>
     </div>
   `;
+  renderQuickSingleItemsList();
 }
 
 function updateQuickSingleField(field, value) {
@@ -8080,8 +8589,12 @@ function updateQuickSingleField(field, value) {
     quickSingleDraft.montoManual = Math.max(0, Number(value) || 0);
   } else if (field === 'abonoParcial') {
     quickSingleDraft.abonoParcial = Math.max(0, Number(value) || 0);
+  } else if (field === 'sena') {
+    quickSingleDraft.sena = Math.max(0, Number(value) || 0);
   } else if (field === 'notas') {
     quickSingleDraft.notas = String(value || '');
+  } else if (field === 'obs') {
+    quickSingleDraft.obs = String(value || '');
   }
 
   lastQuickSingleOp = { ...quickSingleDraft };
@@ -8143,6 +8656,12 @@ function updateQuickSingleCardUI() {
 
   const medioWrap = document.getElementById('quick-preview-medio-wrap');
   if (medioWrap) medioWrap.style.display = normTipo === 'PEDIDO' ? 'none' : 'flex';
+
+  const senaWrap = document.getElementById('quick-preview-sena-wrap');
+  if (senaWrap) senaWrap.style.display = normTipo === 'PEDIDO' ? 'flex' : 'none';
+
+  const pickerWrap = document.getElementById('quick-preview-picker-wrap');
+  if (pickerWrap) pickerWrap.style.display = (normTipo !== 'ABONO / PAGO' && normTipo !== 'TAREA' && normTipo !== 'PAGO FACTURA') ? 'flex' : 'none';
 
   const abonoWrap = document.getElementById('quick-preview-abono-wrap');
   const abonoLabel = document.getElementById('quick-preview-abono-label');
@@ -8282,6 +8801,7 @@ async function confirmQuickSinglePreview() {
     const fecha = normalizeOperationDateISO(quickSingleDraft.fecha || todayISO());
     const medio = quickSingleDraft.medio || 'EFECTIVO';
     const detalleInput = (quickSingleDraft.notas || '').trim();
+    const obsInput = (quickSingleDraft.obs || '').trim();
     const resolvedItems = Array.isArray(quickSingleDraft.resolvedItems) ? quickSingleDraft.resolvedItems : [];
 
     const opTs = Date.now();
@@ -8300,7 +8820,7 @@ async function confirmQuickSinglePreview() {
         sena: Number(quickSingleDraft.sena) || 0,
         estado: 'PENDIENTE',
         stockDeducted: false,
-        notas: detalleInput
+        notas: obsInput || detalleInput
       }, resolvedItems, monto, 'PEDIDO'));
 
       dismissQuickSinglePreview();
@@ -8337,7 +8857,9 @@ async function confirmQuickSinglePreview() {
           medio,
           monto: appliedAbono,
           items: [],
-          obs: sobrante > 0 ? `Pago recibido: ${fmtMoney(monto)} · Sobrante: ${fmtMoney(sobrante)}` : ''
+          obs: sobrante > 0
+            ? `${obsInput ? obsInput + ' · ' : ''}Pago recibido: ${fmtMoney(monto)} · Sobrante: ${fmtMoney(sobrante)}`
+            : obsInput
         });
       }
       if (sobrante > 0) {
@@ -8367,7 +8889,7 @@ async function confirmQuickSinglePreview() {
         medio,
         monto,
         items: [...resolvedItems],
-        obs: ''
+        obs: obsInput
       }, resolvedItems, monto, tipo));
 
       if (tipo === 'VENTA CONTADO') {
@@ -8545,19 +9067,116 @@ function getBatchProfitStripHtml(op) {
   return renderOperationProfitSummaryHtml(metrics, 'batch-profit-strip');
 }
 
-function updateBatchCardUI(uid) {
+function renderBatchOpItemsList(uid) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  const listEl = document.getElementById(`batch-card-${uid}-items`);
+  if (!op || !listEl) return;
+  listEl.innerHTML = buildInlineCartItemsHtml(op.resolvedItems, `batch-item-${uid}`, {
+    editCartContext: `batch-cart-${uid}`,
+    onRemove: (i) => `removeBatchOpProduct('${uid}', ${i})`,
+    onQtyDelta: (i, d) => `changeBatchOpProductQty('${uid}', ${i}, ${d})`,
+    onQtySet: (i, valExpr, commit) => `setBatchOpProductQty('${uid}', ${i}, ${valExpr}, ${commit})`,
+    onPriceSet: (i, valExpr, commit) => `setBatchOpProductPrice('${uid}', ${i}, ${valExpr}, ${commit})`
+  });
+}
+
+function syncBatchOpTotalsFromItems(uid) {
   const op = pendingBatchOps.find(x => x._uid === uid);
   if (!op) return;
+  const items = Array.isArray(op.resolvedItems) ? op.resolvedItems : [];
+  if (items.length) {
+    const total = items.reduce((acc, it) => acc + (Math.max(1, Number(it.qty) || 1) * Math.max(0, Number(it.precio) || 0)), 0);
+    op.totalCalculado = Math.round(total);
+    op.detalle = items.map(it => `${Math.max(1, Number(it.qty) || 1)}x ${it.producto}`).join(', ');
+    op.notas = op.detalle;
+    const montoEl = document.getElementById(`batch-card-${uid}-monto`);
+    const detEl = document.getElementById(`batch-card-${uid}-detalle`);
+    if (montoEl) montoEl.value = op.totalCalculado;
+    if (detEl) detEl.value = op.detalle;
+  }
+  updateBatchCardUI(uid);
+}
 
-  const isTask = op.tipo === 'TAREA';
-  const isOrder = op.tipo === 'PEDIDO';
-  const isSale = op.tipo === 'VENTA A CREDITO' || op.tipo === 'VENTA CONTADO';
-  const isAnon = isAnonymousClientName(op.cliente);
-  const showAbonoParcial = isSale && !isAnon;
+function addBatchOpProduct(uid, forcedCodigo = null) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  if (!op) return;
+  const inputId = `batch-prod-${uid}`;
+  const qtyId = `batch-qty-${uid}`;
+  const prod = resolveProductToAddFromPicker(inputId, forcedCodigo);
+  if (!prod) {
+    showToast('Producto no encontrado en stock. Usá "+ Nuevo" para crearlo.');
+    return;
+  }
+  const qtyEl = document.getElementById(qtyId);
+  const qty = Math.max(1, Math.round(Number(qtyEl?.value) || 1));
+  if (!Array.isArray(op.resolvedItems)) op.resolvedItems = [];
+  const existing = op.resolvedItems.find(x => String(x.codigo || '').toUpperCase() === String(prod.codigo || '').toUpperCase());
+  if (existing) existing.qty = Math.max(1, (Number(existing.qty) || 1) + qty);
+  else op.resolvedItems.push({ codigo: prod.codigo, producto: prod.producto, qty, precio: Math.max(0, Number(prod.venta) || 0) });
 
-  const zonaEl = document.getElementById(`batch-card-${uid}-zona`);
+  const searchEl = document.getElementById(inputId);
+  if (searchEl) searchEl.value = '';
+  if (qtyEl) qtyEl.value = 1;
+  updateOpProductEditBtn(inputId, `batch-edit-prod-${uid}`);
+  hideSuggestionBox(`batch-prod-sug-${uid}`);
+  renderBatchOpItemsList(uid);
+  syncBatchOpTotalsFromItems(uid);
+}
+
+function removeBatchOpProduct(uid, idx) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  if (!op || !Array.isArray(op.resolvedItems)) return;
+  op.resolvedItems.splice(idx, 1);
+  renderBatchOpItemsList(uid);
+  if (op.resolvedItems.length) syncBatchOpTotalsFromItems(uid);
+  else updateBatchCardUI(uid);
+}
+
+function changeBatchOpProductQty(uid, idx, delta) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  if (!op?.resolvedItems?.[idx]) return;
+  op.resolvedItems[idx].qty = Math.max(1, Math.round((Number(op.resolvedItems[idx].qty) || 1) + delta));
+  renderBatchOpItemsList(uid);
+  syncBatchOpTotalsFromItems(uid);
+}
+
+function setBatchOpProductQty(uid, idx, rawVal, commit = false) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  if (!op?.resolvedItems?.[idx]) return;
+  const item = op.resolvedItems[idx];
+  const parsed = Math.round(Number(rawVal));
+  if (!commit && (!Number.isFinite(parsed) || parsed < 1)) return;
+  item.qty = Math.max(1, Number.isFinite(parsed) ? parsed : 1);
+  const subEl = document.getElementById(`batch-item-${uid}-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtMoney(item.qty * (Number(item.precio) || 0));
+  syncBatchOpTotalsFromItems(uid);
+  if (commit) renderBatchOpItemsList(uid);
+}
+
+function setBatchOpProductPrice(uid, idx, rawVal, commit = false) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  if (!op?.resolvedItems?.[idx]) return;
+  const item = op.resolvedItems[idx];
+  const parsed = Number(rawVal);
+  if (!commit && (!Number.isFinite(parsed) || parsed < 0)) return;
+  item.precio = Math.max(0, Number.isFinite(parsed) ? parsed : 0);
+  const subEl = document.getElementById(`batch-item-${uid}-sub-${idx}`);
+  if (subEl) subEl.textContent = fmtMoney((Number(item.qty) || 1) * item.precio);
+  syncBatchOpTotalsFromItems(uid);
+  if (commit) renderBatchOpItemsList(uid);
+}
+
+function updateBatchGroupClientUI(groupId) {
+  const groupOps = pendingBatchOps.filter(x => x._groupId === groupId);
+  if (!groupOps.length) return;
+  const cli = groupOps[0].cliente || '';
+  const zona = groupOps[0].zona || '';
+  const isAnon = !cli || isAnonymousClientName(cli);
+  const { matched } = isAnon ? { matched: null } : findLiveClientMatchInfo(cli);
+
+  const zonaEl = document.getElementById(`batch-group-${groupId}-zona`);
   if (zonaEl) {
-    const z = op.zona && op.zona !== 'MOSTRADOR / SIN ZONA' && op.zona !== 'SIN ZONA' ? op.zona : '';
+    const z = zona && zona !== 'MOSTRADOR / SIN ZONA' && zona !== 'SIN ZONA' ? zona : '';
     if (z) {
       zonaEl.textContent = `📍 ${z}`;
       zonaEl.style.display = 'inline-flex';
@@ -8565,6 +9184,110 @@ function updateBatchCardUI(uid) {
       zonaEl.style.display = 'none';
     }
   }
+
+  const editBtn = document.getElementById(`batch-group-${groupId}-edit-btn`);
+  if (editBtn) editBtn.style.display = matched ? 'inline-flex' : 'none';
+
+  const suggestEl = document.getElementById(`batch-group-${groupId}-suggestions`);
+  if (suggestEl) {
+    const cliInput = document.getElementById(`batch-group-${groupId}-cliente`);
+    const q = cliInput ? cliInput.value : cli;
+    const html = renderClientSuggestionsHtml(q, 'selectBatchGroupClient', groupId);
+    suggestEl.innerHTML = html;
+    suggestEl.style.display = html ? 'flex' : 'none';
+  }
+
+  groupOps.forEach(op => updateBatchCardUI(op._uid));
+}
+
+function updateBatchGroupClientValue(groupId, value) {
+  const clean = String(value || '').trim();
+  const nextCli = clean || CONSUMIDOR_FINAL_COMPOSITE;
+  const nextZona = resolveOperationZona({ cliente: nextCli });
+  pendingBatchOps.forEach(op => {
+    if (op._groupId === groupId) {
+      op.cliente = nextCli;
+      op.zona = nextZona;
+    }
+  });
+  updateBatchGroupClientUI(groupId);
+}
+
+function selectBatchGroupClient(groupId, composite) {
+  const nextZona = resolveOperationZona({ cliente: composite });
+  pendingBatchOps.forEach(op => {
+    if (op._groupId === groupId) {
+      op.cliente = composite;
+      op.zona = nextZona;
+    }
+  });
+  const inp = document.getElementById(`batch-group-${groupId}-cliente`);
+  if (inp) inp.value = composite;
+  updateBatchGroupClientUI(groupId);
+  hideSuggestionBox(`batch-group-${groupId}-suggestions`);
+}
+
+function fillBatchGroupConsumidorFinal(groupId) {
+  pendingBatchOps.forEach(op => {
+    if (op._groupId === groupId) {
+      op.cliente = CONSUMIDOR_FINAL_COMPOSITE;
+      op.zona = '';
+      if (op.tipo === 'VENTA A CREDITO') op.tipo = 'VENTA CONTADO';
+    }
+  });
+  const inp = document.getElementById(`batch-group-${groupId}-cliente`);
+  if (inp) inp.value = CONSUMIDOR_FINAL_COMPOSITE;
+  renderBatchReview(pendingBatchOps);
+}
+
+function removeBatchGroup(groupId) {
+  pendingBatchOps = pendingBatchOps.filter(x => x._groupId !== groupId);
+  if (!pendingBatchOps.length) {
+    closeBatchReview();
+    return;
+  }
+  renderBatchReview(pendingBatchOps);
+}
+
+function addSubOpToBatchGroup(groupId) {
+  const groupOps = pendingBatchOps.filter(x => x._groupId === groupId);
+  if (!groupOps.length) return;
+  const base = groupOps[0];
+  const lastIdx = pendingBatchOps.reduce((acc, x, i) => (x._groupId === groupId ? i : acc), -1);
+  const newOp = {
+    _uid: createBatchUid(),
+    _groupId: groupId,
+    tipo: 'ABONO / PAGO',
+    medio: 'EFECTIVO',
+    cliente: base.cliente,
+    zona: base.zona,
+    fecha: base.fecha || todayISO(),
+    fechaProgramada: base.fecha || todayISO(),
+    resolvedItems: [],
+    totalCalculado: 0,
+    montoManual: 0,
+    abonoParcial: 0,
+    sena: 0,
+    detalle: '',
+    obs: '',
+    notas: ''
+  };
+  pendingBatchOps.splice(lastIdx + 1, 0, newOp);
+  renderBatchReview(pendingBatchOps);
+  showToast('➕ Nueva operación agregada para este cliente');
+}
+
+function updateBatchCardUI(uid) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  if (!op) return;
+
+  const isTask = op.tipo === 'TAREA';
+  const isOrder = op.tipo === 'PEDIDO';
+  const isAbono = op.tipo === 'ABONO / PAGO';
+  const isSale = op.tipo === 'VENTA A CREDITO' || op.tipo === 'VENTA CONTADO';
+  const isAnon = isAnonymousClientName(op.cliente);
+  const showAbonoParcial = isSale && !isAnon;
+  const showPicker = !isTask && !isAbono;
 
   const medioEl = document.getElementById(`batch-card-${uid}-medio`);
   if (medioEl) medioEl.style.display = (!isTask && !isOrder) ? 'inline-block' : 'none';
@@ -8574,6 +9297,9 @@ function updateBatchCardUI(uid) {
 
   const montoEl = document.getElementById(`batch-card-${uid}-monto`);
   if (montoEl) montoEl.style.display = !isTask ? 'inline-block' : 'none';
+
+  const pickerWrap = document.getElementById(`batch-card-${uid}-picker-wrap`);
+  if (pickerWrap) pickerWrap.style.display = showPicker ? 'block' : 'none';
 
   const abonoWrap = document.getElementById(`batch-card-${uid}-abono-wrap`);
   if (abonoWrap) abonoWrap.style.display = showAbonoParcial ? 'flex' : 'none';
@@ -8592,15 +9318,6 @@ function updateBatchCardUI(uid) {
 
   const dmyEl = document.getElementById(`batch-card-${uid}-fecha-dmy`);
   if (dmyEl) dmyEl.textContent = formatDateDMY(op.fecha);
-
-  const suggestEl = document.getElementById(`batch-card-${uid}-suggestions`);
-  if (suggestEl) {
-    const cliInput = document.getElementById(`batch-card-${uid}-cliente`);
-    const q = cliInput ? cliInput.value : op.cliente;
-    const html = renderClientSuggestionsHtml(q, 'selectBatchItemClient', uid);
-    suggestEl.innerHTML = html;
-    suggestEl.style.display = html ? 'flex' : 'none';
-  }
 
   const balEl = document.getElementById(`batch-card-${uid}-balance`);
   if (balEl) {
@@ -8628,9 +9345,8 @@ function updateBatchItemField(uid, field, value) {
   } else if (field === 'sena') {
     op.sena = Math.max(0, Number(value) || 0);
   } else if (field === 'cliente') {
-    const clean = String(value || '').trim();
-    op.cliente = clean || CONSUMIDOR_FINAL_COMPOSITE;
-    op.zona = resolveOperationZona({ cliente: op.cliente });
+    updateBatchGroupClientValue(op._groupId, value);
+    return;
   } else if (field === 'fecha') {
     op.fecha = normalizeOperationDateISO(value);
     op.fechaProgramada = op.fecha;
@@ -8638,9 +9354,14 @@ function updateBatchItemField(uid, field, value) {
     op.totalCalculado = Math.max(0, Number(value) || 0);
   } else if (field === 'abonoParcial') {
     op.abonoParcial = Math.max(0, Number(value) || 0);
+  } else if (field === 'detalle') {
+    op.detalle = String(value || '');
+    op.notas = op.detalle;
+  } else if (field === 'obs') {
+    op.obs = String(value || '');
   } else if (field === 'notas') {
     op.notas = String(value || '');
-    op.resolvedItems = [];
+    op.detalle = op.notas;
   }
 
   updateBatchCardUI(uid);
@@ -8649,12 +9370,7 @@ function updateBatchItemField(uid, field, value) {
 function selectBatchItemClient(uid, composite) {
   const op = pendingBatchOps.find(x => x._uid === uid);
   if (!op) return;
-  op.cliente = composite;
-  op.zona = resolveOperationZona({ cliente: composite });
-  const cliInput = document.getElementById(`batch-card-${uid}-cliente`);
-  if (cliInput) cliInput.value = composite;
-  updateBatchCardUI(uid);
-  hideSuggestionBox(`batch-card-${uid}-suggestions`);
+  selectBatchGroupClient(op._groupId, composite);
 }
 
 function fillBatchItemPendingDebt(uid) {
@@ -8671,16 +9387,18 @@ function fillBatchItemPendingDebt(uid) {
 
 function renderBatchReview(ops) {
   dismissQuickSinglePreview();
+
+  const clientKeyToGroupId = new Map();
   pendingBatchOps = ops.map(op => {
     let total = Number(op.montoManual ?? op.totalCalculado) || 0;
     const normTipo = normalizeOpType(op.tipo);
-    const resolvedItems = Array.isArray(op.resolvedItems) ? [...op.resolvedItems] : [];
+    const resolvedItems = Array.isArray(op.resolvedItems) ? op.resolvedItems.map(it => ({ ...it })) : [];
     if (!resolvedItems.length && op.items && op.items.length) {
       op.items.forEach(it => {
         const prod = db.inv.find(p => p.codigo === it.codigo) || findBestInventoryMatch(it.codigo || it.producto || it.name || '');
         if (prod) {
           const qty = Number(it.qty) || 1;
-          const precio = Number(prod.venta) || 0;
+          const precio = Number(it.precio ?? prod.venta) || 0;
           resolvedItems.push({ codigo: prod.codigo, producto: prod.producto, qty, precio });
         }
       });
@@ -8689,7 +9407,7 @@ function renderBatchReview(ops) {
       }
     }
     if (!resolvedItems.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'TAREA' && normTipo !== 'PAGO FACTURA') {
-      const rawDetailText = (op.notas || op.detalle || '').trim();
+      const rawDetailText = (op.detalle || op.notas || '').trim();
       if (rawDetailText) {
         const aliasMatched = matchInventoryItemsFromLine(rawDetailText);
         aliasMatched.forEach(it => resolvedItems.push(it));
@@ -8705,84 +9423,177 @@ function renderBatchReview(ops) {
     const zona = op.zona ? normalizeZoneName(op.zona) : resolveOperationZona({ ...op, cliente: finalCli });
     const resolvedFecha = normalizeOperationDateISO(op.fecha || op.fechaProgramada || todayISO());
 
+    let groupId = op._groupId || '';
+    if (!groupId) {
+      const normKey = isAnonymousClientName(finalCli)
+        ? '__ANON__'
+        : normalizeComparisonText(finalCli);
+      if (clientKeyToGroupId.has(normKey)) {
+        groupId = clientKeyToGroupId.get(normKey);
+      } else {
+        groupId = 'GRP-' + (batchGroupSeq++);
+        clientKeyToGroupId.set(normKey, groupId);
+      }
+    } else {
+      const normKey = isAnonymousClientName(finalCli) ? '__ANON__' : normalizeComparisonText(finalCli);
+      clientKeyToGroupId.set(normKey, groupId);
+    }
+
+    const detText = op.detalle !== undefined && op.detalle !== ''
+      ? String(op.detalle)
+      : (resolvedItems.length ? resolvedItems.map(i => `${i.qty}x ${i.producto}`).join(', ') : (op.notas || ''));
+    const obsText = op.obs !== undefined
+      ? String(op.obs)
+      : (op.notas && op.notas !== detText ? String(op.notas) : '');
+
     return {
       ...op,
       _uid: op._uid || createBatchUid(),
+      _groupId: groupId,
       tipo: normTipo,
       cliente: finalCli,
       zona,
+      medio: op.medio || (normTipo === 'VENTA A CREDITO' ? 'CUENTA CORRIENTE' : (normTipo === 'PEDIDO' ? 'ENCARGO' : 'EFECTIVO')),
       sena: Number(op.sena) || 0,
       abonoParcial: Math.max(0, Number(op.abonoParcial) || 0),
       fecha: resolvedFecha,
       fechaProgramada: normalizeOperationDateISO(op.fechaProgramada || resolvedFecha),
       subtipoTarea: op.subtipoTarea || 'AVISO PAGO',
       resolvedItems,
+      detalle: detText,
+      obs: obsText,
+      notas: detText || obsText,
       totalCalculado: total
     };
+  });
+
+  // Agrupar operaciones manteniendo el orden de aparición
+  const groupsMap = new Map();
+  const orderedGroups = [];
+  pendingBatchOps.forEach(op => {
+    if (!groupsMap.has(op._groupId)) {
+      const grp = { groupId: op._groupId, cliente: op.cliente, zona: op.zona, ops: [] };
+      groupsMap.set(op._groupId, grp);
+      orderedGroups.push(grp);
+    }
+    groupsMap.get(op._groupId).ops.push(op);
   });
 
   const box = document.getElementById('batch-review-container');
   box.style.display = 'block';
   box.innerHTML = `
-    <div style="background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.45); border-radius:14px; padding:12px;">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-        <strong id="batch-review-title" style="color:#6ee7b7; font-size:13px;">📋 Modo Lote: ${pendingBatchOps.length} operaciones independientes</strong>
+    <div class="batch-review-shell">
+      <div class="batch-review-header">
+        <strong id="batch-review-title" style="color:#6ee7b7; font-size:13px;">📋 Modo Lote: ${pendingBatchOps.length} operación(es) · ${orderedGroups.length} cliente(s)</strong>
         <button type="button" class="btn-icon" onclick="closeBatchReview()" title="Cancelar lote">✕</button>
       </div>
-      <div id="batch-cards-list" style="display:flex; flex-direction:column; gap:8px; max-height:460px; overflow-y:auto; padding-right:2px;">
-        ${pendingBatchOps.map(op => {
-          const uid = op._uid;
-          const isTask = op.tipo === 'TAREA';
-          const isOrder = op.tipo === 'PEDIDO';
-          const isSale = op.tipo === 'VENTA A CREDITO' || op.tipo === 'VENTA CONTADO';
-          const isAnon = isAnonymousClientName(op.cliente);
-          const showAbonoParcial = isSale && !isAnon;
-          const itemsDesc = op.resolvedItems.length
-            ? op.resolvedItems.map(i => `${i.qty}x ${i.producto}`).join(', ')
-            : (op.notas || 'Movimiento directo');
-          const { matched } = isAnon ? { matched: null } : findLiveClientMatchInfo(op.cliente);
-          const deuda = matched ? getClientBalance(matched) : 0;
-          const balHtml = getBatchBalanceStripHtml(op);
-          const suggestHtml = renderClientSuggestionsHtml(op.cliente, 'selectBatchItemClient', uid);
+      <div id="batch-cards-list" class="batch-cards-scroll">
+        ${orderedGroups.map(grp => {
+          const gid = grp.groupId;
+          const isAnon = isAnonymousClientName(grp.cliente);
+          const { matched } = isAnon ? { matched: null } : findLiveClientMatchInfo(grp.cliente);
+          const suggestHtml = renderClientSuggestionsHtml(grp.cliente, 'selectBatchGroupClient', gid);
 
           return `
-            <div class="batch-card autocomplete-wrap" data-batch-uid="${uid}">
-              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
-                <select onchange="updateBatchItemField('${uid}', 'tipo', this.value)" style="padding:5px 8px; font-size:11.5px; font-weight:700; width:auto;">
-                  <option value="VENTA A CREDITO" ${op.tipo === 'VENTA A CREDITO' ? 'selected' : ''}>📝 VENTA A CRÉDITO</option>
-                  <option value="VENTA CONTADO" ${op.tipo === 'VENTA CONTADO' ? 'selected' : ''}>✅ VENTA DE CONTADO</option>
-                  <option value="ABONO / PAGO" ${op.tipo === 'ABONO / PAGO' ? 'selected' : ''}>💵 ABONO / PAGO</option>
-                  <option value="PEDIDO" ${op.tipo === 'PEDIDO' ? 'selected' : ''}>📦 PEDIDO</option>
-                  <option value="TAREA" ${op.tipo === 'TAREA' ? 'selected' : ''}>📌 TAREA</option>
-                </select>
-                <select id="batch-card-${uid}-medio" onchange="updateBatchItemField('${uid}', 'medio', this.value)" style="padding:5px 8px; font-size:11px; width:auto; ${!isTask && !isOrder ? '' : 'display:none;'}">
-                  <option value="EFECTIVO" ${op.medio === 'EFECTIVO' ? 'selected' : ''}>Efectivo</option>
-                  <option value="TRANSFERENCIA" ${op.medio === 'TRANSFERENCIA' ? 'selected' : ''}>Transferencia</option>
-                  <option value="CUENTA CORRIENTE" ${op.medio === 'CUENTA CORRIENTE' ? 'selected' : ''}>Cta. Cte.</option>
-                </select>
-                <span id="batch-card-${uid}-sena-wrap" style="font-size:11px; color:#fcd34d; align-items:center; gap:4px; ${isOrder ? 'display:inline-flex;' : 'display:none;'}">Seña: $<input type="number" value="${op.sena || 0}" oninput="updateBatchItemField('${uid}', 'sena', this.value)" style="width:70px; padding:3px 6px; font-size:11px; display:inline-block;" /></span>
-                <span id="batch-card-${uid}-zona" class="kpi-badge badge-purple" style="${op.zona && op.zona !== 'MOSTRADOR / SIN ZONA' && op.zona !== 'SIN ZONA' ? '' : 'display:none;'}">📍 ${escapeAttr(op.zona || '')}</span>
-                <button type="button" class="btn-icon btn-icon-del" onclick="removeBatchItemByUid('${uid}')" style="font-size:14px; margin-left:auto;" title="Quitar">🗑</button>
-              </div>
-              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-                <input type="text" id="batch-card-${uid}-cliente" autocomplete="off" value="${escapeAttr(op.cliente)}" oninput="updateBatchItemField('${uid}', 'cliente', this.value)" onchange="updateBatchItemField('${uid}', 'cliente', this.value)" onkeydown="handleClientAutocompleteKeydown(event, 'batch-card-${uid}-cliente', 'batch-card-${uid}-suggestions', 'batch:${uid}')" placeholder="Cliente (Mostrador / Varios)" style="padding:6px 9px; font-size:12.5px; font-weight:700; flex:1; min-width:160px;" />
-                <div class="date-input-with-dmy">
-                  <input type="date" value="${escapeAttr(op.fecha)}" title="Fecha de la operación" onchange="updateBatchItemField('${uid}', 'fecha', this.value)" />
-                  <span id="batch-card-${uid}-fecha-dmy" class="date-dmy-chip">${escapeAttr(formatDateDMY(op.fecha))}</span>
+            <div class="batch-card batch-client-group" data-group-id="${escapeAttr(gid)}">
+              <div class="batch-client-head autocomplete-wrap">
+                <div class="batch-client-head-top">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span class="kpi-badge badge-blue">👤 Cliente</span>
+                    <span id="batch-group-${gid}-zona" class="kpi-badge badge-purple" style="${grp.zona && grp.zona !== 'MOSTRADOR / SIN ZONA' && grp.zona !== 'SIN ZONA' ? '' : 'display:none;'}">📍 ${escapeAttr(grp.zona || '')}</span>
+                    ${!matched && !isAnon ? `<span class="kpi-badge badge-amber">Nuevo / Sin vincular</span>` : ''}
+                  </div>
+                  <div class="inline-op-chip-actions">
+                    <button type="button" id="batch-group-${gid}-edit-btn" class="btn-sm btn-edit-inline-chip" style="padding:2px 8px; font-size:10.5px; ${matched ? 'display:inline-flex;' : 'display:none;'}" onclick="openEditClientFromBatchGroup('${gid}')" title="Editar datos de este cliente">✏️ Editar</button>
+                    <button type="button" class="btn-sm btn-create-cli" style="padding:2px 8px; font-size:10.5px; min-height:26px;" onclick="openCreateClientFromBatchGroup('${gid}')" title="Crear este cliente y vincularlo">+ Crear cliente</button>
+                    <button type="button" class="btn-sm btn-pay" style="padding:2px 8px; font-size:10.5px;" onclick="fillBatchGroupConsumidorFinal('${gid}')" title="Usar Consumidor Final">⚡ Mostrador</button>
+                    <button type="button" class="btn-icon btn-icon-del" onclick="removeBatchGroup('${gid}')" title="Eliminar este cliente del lote">🗑</button>
+                  </div>
                 </div>
-                <input type="number" id="batch-card-${uid}-monto" min="0" value="${op.totalCalculado}" oninput="updateBatchItemField('${uid}', 'totalCalculado', this.value)" style="width:105px; padding:6px 8px; text-align:right; font-weight:700; ${!isTask ? '' : 'display:none;'}" />
+                <input type="text" id="batch-group-${gid}-cliente" autocomplete="off" value="${escapeAttr(grp.cliente)}" oninput="updateBatchGroupClientValue('${gid}', this.value)" onchange="updateBatchGroupClientValue('${gid}', this.value)" onkeydown="handleClientAutocompleteKeydown(event, 'batch-group-${gid}-cliente', 'batch-group-${gid}-suggestions', 'batchgroup:${gid}')" placeholder="Buscar barbería, barbero o escribir nuevo..." style="padding:7px 10px; font-size:13px; font-weight:700;" />
+                <div id="batch-group-${gid}-suggestions" class="cli-suggest-list" style="${suggestHtml ? 'display:flex;' : 'display:none;'}">${suggestHtml}</div>
               </div>
-              <div id="batch-card-${uid}-suggestions" class="cli-suggest-list" style="${suggestHtml ? 'display:flex;' : 'display:none;'}">${suggestHtml}</div>
-              <div id="batch-card-${uid}-abono-wrap" style="align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; ${showAbonoParcial ? 'display:flex;' : 'display:none;'}">
-                <label style="font-size:11.5px; color:#94a3b8; font-weight:600; display:flex; align-items:center; gap:6px;">
-                  <span>Abono / entrega ($):</span>
-                  <button type="button" id="batch-card-${uid}-fill-debt" class="btn-sm btn-pay" style="padding:2px 7px; font-size:10.5px; ${showAbonoParcial && deuda > 0 ? 'display:inline-block;' : 'display:none;'}" onclick="fillBatchItemPendingDebt('${uid}')">⚡ ${fmtMoney(deuda)}</button>
-                </label>
-                <input type="number" id="batch-card-${uid}-abono" min="0" value="${op.abonoParcial || 0}" oninput="updateBatchItemField('${uid}', 'abonoParcial', this.value)" style="width:120px; padding:5px 8px; text-align:right; font-size:12px;" />
+
+              <div class="batch-subops-stack">
+                ${grp.ops.map((op, subIdx) => {
+                  const uid = op._uid;
+                  const isTask = op.tipo === 'TAREA';
+                  const isOrder = op.tipo === 'PEDIDO';
+                  const isAbono = op.tipo === 'ABONO / PAGO';
+                  const isSale = op.tipo === 'VENTA A CREDITO' || op.tipo === 'VENTA CONTADO';
+                  const showAbonoParcial = isSale && !isAnon;
+                  const showPicker = !isTask && !isAbono;
+                  const { matched: opMatched } = isAnon ? { matched: null } : findLiveClientMatchInfo(op.cliente);
+                  const deuda = opMatched ? getClientBalance(opMatched) : 0;
+                  const balHtml = getBatchBalanceStripHtml(op);
+                  const pHtml = getBatchProfitStripHtml(op);
+
+                  return `
+                    <div class="batch-subop-card" data-batch-uid="${uid}">
+                      <div class="batch-subop-head">
+                        <span class="batch-subop-num">#${subIdx + 1}</span>
+                        <select onchange="updateBatchItemField('${uid}', 'tipo', this.value)" class="batch-subop-type-select">
+                          <option value="VENTA A CREDITO" ${op.tipo === 'VENTA A CREDITO' ? 'selected' : ''}>📝 VENTA A CRÉDITO</option>
+                          <option value="VENTA CONTADO" ${op.tipo === 'VENTA CONTADO' ? 'selected' : ''}>✅ VENTA DE CONTADO</option>
+                          <option value="ABONO / PAGO" ${op.tipo === 'ABONO / PAGO' ? 'selected' : ''}>💵 ABONO / PAGO</option>
+                          <option value="PEDIDO" ${op.tipo === 'PEDIDO' ? 'selected' : ''}>📦 PEDIDO</option>
+                          <option value="TAREA" ${op.tipo === 'TAREA' ? 'selected' : ''}>📌 TAREA</option>
+                        </select>
+                        <select id="batch-card-${uid}-medio" onchange="updateBatchItemField('${uid}', 'medio', this.value)" style="padding:5px 8px; font-size:11px; width:auto; ${!isTask && !isOrder ? '' : 'display:none;'}">
+                          <option value="EFECTIVO" ${op.medio === 'EFECTIVO' ? 'selected' : ''}>Efectivo</option>
+                          <option value="TRANSFERENCIA" ${op.medio === 'TRANSFERENCIA' ? 'selected' : ''}>Transferencia</option>
+                          <option value="CUENTA CORRIENTE" ${op.medio === 'CUENTA CORRIENTE' ? 'selected' : ''}>Cta. Cte.</option>
+                        </select>
+                        <button type="button" class="btn-icon btn-icon-del" onclick="removeBatchItemByUid('${uid}')" style="margin-left:auto;" title="Eliminar esta sub-operación">✕</button>
+                      </div>
+
+                      <div class="batch-subop-row">
+                        <div class="date-input-with-dmy">
+                          <input type="date" value="${escapeAttr(op.fecha)}" title="Fecha de la operación" onchange="updateBatchItemField('${uid}', 'fecha', this.value)" />
+                          <span id="batch-card-${uid}-fecha-dmy" class="date-dmy-chip">${escapeAttr(formatDateDMY(op.fecha))}</span>
+                        </div>
+                        <span id="batch-card-${uid}-sena-wrap" style="font-size:11px; color:#fcd34d; align-items:center; gap:4px; ${isOrder ? 'display:inline-flex;' : 'display:none;'}">Seña: $<input type="number" value="${op.sena || 0}" oninput="updateBatchItemField('${uid}', 'sena', this.value)" style="width:74px; padding:4px 6px; font-size:11.5px;" /></span>
+                        <label style="display:${!isTask ? 'inline-flex' : 'none'}; align-items:center; gap:4px; margin-left:auto; font-size:11.5px; color:#93c5fd; font-weight:700;">
+                          <span>$</span>
+                          <input type="number" id="batch-card-${uid}-monto" min="0" step="any" value="${op.totalCalculado}" oninput="updateBatchItemField('${uid}', 'totalCalculado', this.value)" style="width:110px; padding:6px 8px; text-align:right; font-weight:700;" />
+                        </label>
+                      </div>
+
+                      <div id="batch-card-${uid}-picker-wrap" style="${showPicker ? 'display:block;' : 'display:none;'}">
+                        ${buildInlineProductPickerHtml({
+                          inputId: `batch-prod-${uid}`,
+                          qtyId: `batch-qty-${uid}`,
+                          boxId: `batch-prod-sug-${uid}`,
+                          editBtnId: `batch-edit-prod-${uid}`,
+                          selectFnName: 'selectBatchProductChip',
+                          prefixArg: uid,
+                          addFnExpr: `addBatchOpProduct('${uid}')`,
+                          mode: `batch:${uid}`
+                        })}
+                        <div id="batch-card-${uid}-items" class="cart-list" style="margin-top:6px;"></div>
+                      </div>
+
+                      <div id="batch-card-${uid}-abono-wrap" style="align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; ${showAbonoParcial ? 'display:flex;' : 'display:none;'}">
+                        <label style="font-size:11.5px; color:#94a3b8; font-weight:600; display:flex; align-items:center; gap:6px;">
+                          <span>Abono / entrega ($):</span>
+                          <button type="button" id="batch-card-${uid}-fill-debt" class="btn-sm btn-pay" style="padding:2px 7px; font-size:10.5px; ${showAbonoParcial && deuda > 0 ? 'display:inline-block;' : 'display:none;'}" onclick="fillBatchItemPendingDebt('${uid}')">⚡ ${fmtMoney(deuda)}</button>
+                        </label>
+                        <input type="number" id="batch-card-${uid}-abono" min="0" step="any" value="${op.abonoParcial || 0}" oninput="updateBatchItemField('${uid}', 'abonoParcial', this.value)" style="width:120px; padding:5px 8px; text-align:right; font-size:12px;" />
+                      </div>
+
+                      <div class="batch-subop-text-grid">
+                        <input type="text" id="batch-card-${uid}-detalle" value="${escapeAttr(op.detalle || '')}" placeholder="Detalle / productos..." oninput="updateBatchItemField('${uid}', 'detalle', this.value)" style="padding:5px 8px; font-size:11.5px;" />
+                        <input type="text" id="batch-card-${uid}-obs" value="${escapeAttr(op.obs || '')}" placeholder="Nota (opcional)" oninput="updateBatchItemField('${uid}', 'obs', this.value)" style="padding:5px 8px; font-size:11.5px;" />
+                      </div>
+
+                      <div id="batch-card-${uid}-balance" class="batch-balance-strip" style="${balHtml ? 'display:block;' : 'display:none;'}">${balHtml}</div>
+                      <div id="batch-card-${uid}-profit" style="${pHtml ? 'display:block;' : 'display:none;'}">${pHtml}</div>
+                    </div>
+                  `;
+                }).join('')}
               </div>
-              <input type="text" value="${escapeAttr(itemsDesc)}" oninput="updateBatchItemField('${uid}', 'notas', this.value)" style="padding:5px 8px; font-size:11.5px;" />
-              <div id="batch-card-${uid}-balance" class="batch-balance-strip" style="${balHtml ? 'display:block;' : 'display:none;'}">${balHtml}</div>
-              ${(() => { const pHtml = getBatchProfitStripHtml(op); return `<div id="batch-card-${uid}-profit" style="${pHtml ? 'display:block;' : 'display:none;'}">${pHtml}</div>`; })()}
+
+              <button type="button" class="btn-ghost btn-full mov-add-subop-btn" style="margin-top:4px;" onclick="addSubOpToBatchGroup('${gid}')">+ Agregar otra operación para este cliente</button>
             </div>
           `;
         }).join('')}
@@ -8790,7 +9601,8 @@ function renderBatchReview(ops) {
       <button type="button" id="btn-save-batch" class="btn-primary btn-full" style="margin-top:12px;" onclick="saveAllBatchOperations()">✅ Confirmar y Guardar Todas (${pendingBatchOps.length})</button>
     </div>
   `;
-  showToast(`📋 Modo Lote: ${pendingBatchOps.length} operaciones listas`);
+  pendingBatchOps.forEach(op => renderBatchOpItemsList(op._uid));
+  showToast(`📋 Modo Lote: ${pendingBatchOps.length} operación(es) lista(s)`);
 }
 
 function removeBatchItemByUid(uid) {
@@ -8801,12 +9613,7 @@ function removeBatchItemByUid(uid) {
     closeBatchReview();
     return;
   }
-  const cardEl = document.querySelector(`.batch-card[data-batch-uid="${uid}"]`);
-  if (cardEl && cardEl.remove) cardEl.remove();
-  const titleEl = document.getElementById('batch-review-title');
-  if (titleEl) titleEl.textContent = `📋 Modo Lote: ${pendingBatchOps.length} operaciones independientes`;
-  const saveBtn = document.getElementById('btn-save-batch');
-  if (saveBtn) saveBtn.textContent = `✅ Confirmar y Guardar Todas (${pendingBatchOps.length})`;
+  renderBatchReview(pendingBatchOps);
 }
 
 function removeBatchItem(idx) {
@@ -8936,7 +9743,11 @@ async function saveAllBatchOperations() {
     }
 
     ensureClientExists(barberia, barbero, op.zona);
+    rebuildMemoryIndexes(db);
     const resolvedZona = normalizeZoneName(op.zona || resolveOperationZona({ barberia, barbero, cliente: rawCli }));
+    const itemsArr = Array.isArray(op.resolvedItems) ? [...op.resolvedItems] : [];
+    const opDet = String(op.detalle || '').trim();
+    const opObs = String(op.obs || '').trim();
 
     if (normOpTipo === 'TAREA') {
       db.tasks.unshift({
@@ -8944,8 +9755,8 @@ async function saveAllBatchOperations() {
         fecha: normalizeOperationDateISO(op.fechaProgramada || opFecha),
         categoria: normalizeTaskCategory('', op.subtipoTarea || 'GENERAL'),
         tags: normalizeTaskTags([], op.subtipoTarea),
-        titulo: op.notas || 'Tarea programada',
-        desc: '',
+        titulo: opDet || op.notas || 'Tarea programada',
+        desc: opObs,
         images: [],
         done: false,
         createdAt: opTs,
@@ -8953,7 +9764,7 @@ async function saveAllBatchOperations() {
       });
     } else if (normOpTipo === 'PEDIDO') {
       const matched = findClientByComposite(barbero ? `${barberia} | ${barbero}` : rawCli);
-      const batchOrderDetail = op.resolvedItems.length ? '' : (op.notas || 'Pedido por lote');
+      const batchOrderDetail = itemsArr.length ? '' : (opDet || op.notas || 'Pedido por lote');
       db.orders.unshift(attachProfitFieldsToRecord({
         id: 'ORD-' + opTs,
         fecha: opFecha,
@@ -8961,25 +9772,25 @@ async function saveAllBatchOperations() {
         cliente: barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : (isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase()),
         zona: resolvedZona,
         ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
-        marca: normalizeOrderBrand(op.marca || 'AUTO', { items: op.resolvedItems, detalleManual: batchOrderDetail, notas: op.notas || '' }),
-        items: op.resolvedItems,
+        marca: normalizeOrderBrand(op.marca || 'AUTO', { items: itemsArr, detalleManual: batchOrderDetail, notas: opObs || op.notas || '' }),
+        items: itemsArr,
         detalleManual: batchOrderDetail,
         totalEstimado: op.totalCalculado,
         sena: Number(op.sena) || 0,
         estado: 'PENDIENTE',
         stockDeducted: false,
-        notas: op.notas || ''
-      }, op.resolvedItems, op.totalCalculado, 'PEDIDO'));
+        notas: opObs || opDet || op.notas || ''
+      }, itemsArr, op.totalCalculado, 'PEDIDO'));
     } else {
-      if (op.resolvedItems.length && normOpTipo !== 'ABONO / PAGO') {
-        op.resolvedItems.forEach(item => {
+      if (itemsArr.length && normOpTipo !== 'ABONO / PAGO') {
+        itemsArr.forEach(item => {
           applyInventoryStockDelta(item.codigo, -Number(item.qty));
         });
       }
 
-      const detalleText = op.resolvedItems.length
-        ? op.resolvedItems.map(i => `${i.qty}x ${i.producto}`).join(', ')
-        : (op.notas || getOpTypeLabel(normOpTipo));
+      const detalleText = opDet || (itemsArr.length
+        ? itemsArr.map(i => `${i.qty}x ${i.producto}`).join(', ')
+        : (op.notas || getOpTypeLabel(normOpTipo)));
 
       const finalBarberia = isAnonymousClientName(barberia) ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase();
       const finalBarbero = isAnonymousClientName(barberia) ? '' : barbero.toUpperCase();
@@ -9005,7 +9816,7 @@ async function saveAllBatchOperations() {
             medio: op.medio || 'EFECTIVO',
             monto: applied,
             items: [],
-            obs: sobrante > 0 ? `${op.notas ? op.notas + ' · ' : ''}Sobrante: ${fmtMoney(sobrante)}` : (op.notas || '')
+            obs: sobrante > 0 ? `${opObs ? opObs + ' · ' : ''}Sobrante: ${fmtMoney(sobrante)}` : opObs
           });
         }
       } else {
@@ -9020,9 +9831,9 @@ async function saveAllBatchOperations() {
           detalle: detalleText,
           medio: op.medio || 'EFECTIVO',
           monto: op.totalCalculado,
-          items: op.resolvedItems,
-          obs: op.notas || ''
-        }, op.resolvedItems, op.totalCalculado, normOpTipo));
+          items: itemsArr,
+          obs: opObs
+        }, itemsArr, op.totalCalculado, normOpTipo));
 
         const abonoParcialVal = Math.max(0, Number(op.abonoParcial) || 0);
         if ((normOpTipo === 'VENTA A CREDITO' || normOpTipo === 'VENTA CONTADO') && abonoParcialVal > 0 && !isAnonymousClientName(finalBarberia)) {
@@ -9042,11 +9853,13 @@ async function saveAllBatchOperations() {
               detalle: normOpTipo === 'VENTA CONTADO' ? 'Abono a deuda previa' : 'Entrega a cuenta',
               medio: op.medio === 'CUENTA CORRIENTE' ? 'EFECTIVO' : (op.medio || 'EFECTIVO'),
               monto: appliedAbono,
+              items: [],
               obs: sobrante > 0 ? `Sobrante: ${fmtMoney(sobrante)}` : ''
             });
           }
         }
       }
+      rebuildMemoryIndexes(db);
     }
   });
 
@@ -9059,7 +9872,7 @@ async function saveAllBatchOperations() {
     showMovLastFeedback(`✅ ¡${count} operaciones guardadas correctamente!`);
   }
   const dropHint = document.getElementById('drop-hint-text');
-  if (dropHint) dropHint.innerHTML = '1 cliente = carga instantánea · Varios = lista editable';
+  if (dropHint) dropHint.innerHTML = '1 cliente = carga instantánea · Varios = lista editable (formato: CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA)';
 
   await persistData();
   showToast(totalSobrante > 0 ? `✅ ${count} ops · Sobrante ${fmtMoney(totalSobrante)}` : `✅ ¡${count} operaciones guardadas!`);
@@ -9237,6 +10050,407 @@ async function parseSmartCommand() {
   }
 }
 
+/* --- MULTI-OPERACIÓN EN NUEVA OPERACIÓN (#mov-form) --- */
+function updateMovSubmitBtnLabel() {
+  const btn = document.getElementById('mov-submit-btn');
+  if (!btn) return;
+  const totalOps = 1 + (Array.isArray(movExtraOps) ? movExtraOps.length : 0);
+  btn.textContent = totalOps > 1
+    ? `Guardar Todas (${totalOps} operaciones)`
+    : 'Guardar Operación';
+}
+
+function addMovExtraOp() {
+  const primaryFecha = document.getElementById('mov-fecha')?.value || todayISO();
+  const primaryTipo = normalizeOpType(document.getElementById('mov-tipo')?.value || 'VENTA A CREDITO');
+  const nextTipo = primaryTipo === 'ABONO / PAGO' ? 'PEDIDO' : 'ABONO / PAGO';
+  const uid = 'EOP-' + (extraOpUidSeq++);
+  movExtraOps.push({
+    _uid: uid,
+    tipo: nextTipo,
+    fecha: primaryFecha,
+    medio: nextTipo === 'VENTA A CREDITO' ? 'CUENTA CORRIENTE' : (nextTipo === 'PEDIDO' ? 'ENCARGO' : 'EFECTIVO'),
+    sena: 0,
+    abonoParcial: 0,
+    totalCalculado: 0,
+    detalle: '',
+    obs: '',
+    resolvedItems: []
+  });
+  renderMovExtraOpsList();
+  updateMovSubmitBtnLabel();
+  showToast('➕ Otra operación agregada para este cliente');
+}
+
+function removeMovExtraOp(uid) {
+  const idx = movExtraOps.findIndex(x => x._uid === uid);
+  if (idx === -1) return;
+  movExtraOps.splice(idx, 1);
+  renderMovExtraOpsList();
+  updateMovSubmitBtnLabel();
+}
+
+function getMovExtraOpProfitHtml(op) {
+  if (!op || op.tipo === 'ABONO / PAGO') return '';
+  const items = Array.isArray(op.resolvedItems) ? op.resolvedItems : [];
+  const total = Math.max(0, Number(op.totalCalculado) || 0);
+  if (!items.length && total <= 0) return '';
+  const metrics = computeOperationProfitMetrics(items, total, op.tipo);
+  return renderOperationProfitSummaryHtml(metrics, { compact: true });
+}
+
+function updateMovExtraOpField(uid, field, value) {
+  const op = movExtraOps.find(x => x._uid === uid);
+  if (!op) return;
+  if (field === 'tipo') {
+    op.tipo = normalizeOpType(value);
+    if (op.tipo === 'VENTA A CREDITO') op.medio = 'CUENTA CORRIENTE';
+    else if (op.tipo === 'PEDIDO') op.medio = 'ENCARGO';
+    else if (op.medio === 'CUENTA CORRIENTE' || op.medio === 'ENCARGO') op.medio = 'EFECTIVO';
+    if (op.tipo === 'ABONO / PAGO') {
+      op.resolvedItems = [];
+      op.sena = 0;
+      op.abonoParcial = 0;
+    }
+    renderMovExtraOpsList();
+    return;
+  }
+  if (field === 'totalCalculado' || field === 'sena' || field === 'abonoParcial') {
+    op[field] = Math.max(0, Number(value) || 0);
+  } else if (field === 'fecha') {
+    op.fecha = normalizeOperationDateISO(value || todayISO());
+    const dmyEl = document.getElementById(`extra-op-${uid}-fecha-dmy`);
+    if (dmyEl) dmyEl.textContent = formatDateDMY(op.fecha);
+  } else {
+    op[field] = value;
+  }
+  const profitEl = document.getElementById(`extra-op-${uid}-profit`);
+  if (profitEl) {
+    const pHtml = getMovExtraOpProfitHtml(op);
+    profitEl.style.display = pHtml ? 'block' : 'none';
+    profitEl.innerHTML = pHtml;
+  }
+}
+
+function syncMovExtraOpTotalsFromItems(uid) {
+  const op = movExtraOps.find(x => x._uid === uid);
+  if (!op) return;
+  const items = Array.isArray(op.resolvedItems) ? op.resolvedItems : [];
+  if (items.length) {
+    op.totalCalculado = items.reduce((acc, it) => acc + ((Math.max(1, Number(it.qty) || 1)) * (Math.max(0, Number(it.precio) || 0))), 0);
+    op.detalle = items.map(i => `${i.qty}x ${i.producto}`).join(', ');
+  } else {
+    op.totalCalculado = 0;
+  }
+  const montoEl = document.getElementById(`extra-op-${uid}-monto`);
+  if (montoEl) montoEl.value = op.totalCalculado;
+  const detEl = document.getElementById(`extra-op-${uid}-detalle`);
+  if (detEl && items.length) detEl.value = op.detalle;
+  const profitEl = document.getElementById(`extra-op-${uid}-profit`);
+  if (profitEl) {
+    const pHtml = getMovExtraOpProfitHtml(op);
+    profitEl.style.display = pHtml ? 'block' : 'none';
+    profitEl.innerHTML = pHtml;
+  }
+}
+
+function renderMovExtraOpItemsList(uid) {
+  const op = movExtraOps.find(x => x._uid === uid);
+  const box = document.getElementById(`extra-op-${uid}-items`);
+  if (!box || !op) return;
+  const escJs = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const jsUid = escJs(uid);
+  box.innerHTML = buildInlineCartItemsHtml(op.resolvedItems || [], `extra-${uid}`, {
+    editCartContext: `extra-prod-${uid}`,
+    onRemove: (idx) => `removeMovExtraOpProduct('${jsUid}', ${idx})`,
+    onQtyDelta: (idx, delta) => `changeMovExtraOpProductQty('${jsUid}', ${idx}, ${delta})`,
+    onQtySet: (idx, valExpr, commit) => `setMovExtraOpProductQty('${jsUid}', ${idx}, ${valExpr}, ${commit})`,
+    onPriceSet: (idx, valExpr, commit) => `setMovExtraOpProductPrice('${jsUid}', ${idx}, ${valExpr}, ${commit})`
+  });
+}
+
+function addMovExtraOpProduct(uid, forcedCodigo = null) {
+  const op = movExtraOps.find(x => x._uid === uid);
+  if (!op) return;
+  const prod = resolveProductToAddFromPicker(`extra-prod-${uid}`, forcedCodigo);
+  if (!prod) {
+    showToast('Seleccioná un producto válido del stock');
+    return;
+  }
+  const qtyInput = document.getElementById(`extra-qty-${uid}`);
+  const qty = Math.max(1, parseInt(qtyInput?.value, 10) || 1);
+  if (!Array.isArray(op.resolvedItems)) op.resolvedItems = [];
+  const existing = op.resolvedItems.find(it => String(it.codigo || '').toUpperCase() === String(prod.codigo || '').toUpperCase());
+  if (existing) {
+    existing.qty = Math.max(1, Number(existing.qty) || 1) + qty;
+  } else {
+    op.resolvedItems.push({
+      codigo: prod.codigo,
+      producto: prod.producto,
+      qty,
+      precio: Math.max(0, Number(prod.venta) || 0)
+    });
+  }
+  const searchEl = document.getElementById(`extra-prod-${uid}`);
+  if (searchEl) searchEl.value = '';
+  if (qtyInput) qtyInput.value = 1;
+  hideSuggestionBox(`extra-prod-sug-${uid}`);
+  updateOpProductEditBtn(`extra-prod-${uid}`, `extra-edit-prod-${uid}`);
+  renderMovExtraOpItemsList(uid);
+  syncMovExtraOpTotalsFromItems(uid);
+}
+
+function removeMovExtraOpProduct(uid, idx) {
+  const op = movExtraOps.find(x => x._uid === uid);
+  if (!op || !Array.isArray(op.resolvedItems)) return;
+  op.resolvedItems.splice(idx, 1);
+  renderMovExtraOpItemsList(uid);
+  syncMovExtraOpTotalsFromItems(uid);
+}
+
+function changeMovExtraOpProductQty(uid, idx, delta) {
+  const op = movExtraOps.find(x => x._uid === uid);
+  if (!op || !op.resolvedItems || !op.resolvedItems[idx]) return;
+  const nextQty = Math.max(1, (Number(op.resolvedItems[idx].qty) || 1) + Number(delta || 0));
+  op.resolvedItems[idx].qty = nextQty;
+  renderMovExtraOpItemsList(uid);
+  syncMovExtraOpTotalsFromItems(uid);
+}
+
+function setMovExtraOpProductQty(uid, idx, rawVal, commit = false) {
+  const op = movExtraOps.find(x => x._uid === uid);
+  if (!op || !op.resolvedItems || !op.resolvedItems[idx]) return;
+  const parsed = parseInt(rawVal, 10);
+  if (Number.isFinite(parsed) && parsed >= 1) {
+    op.resolvedItems[idx].qty = parsed;
+    const subEl = document.getElementById(`extra-${uid}-sub-${idx}`);
+    if (subEl) subEl.textContent = fmtMoney(parsed * (Number(op.resolvedItems[idx].precio) || 0));
+    syncMovExtraOpTotalsFromItems(uid);
+  } else if (commit) {
+    op.resolvedItems[idx].qty = 1;
+    renderMovExtraOpItemsList(uid);
+    syncMovExtraOpTotalsFromItems(uid);
+  }
+}
+
+function setMovExtraOpProductPrice(uid, idx, rawVal, commit = false) {
+  const op = movExtraOps.find(x => x._uid === uid);
+  if (!op || !op.resolvedItems || !op.resolvedItems[idx]) return;
+  const parsed = Number(rawVal);
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    op.resolvedItems[idx].precio = parsed;
+    const subEl = document.getElementById(`extra-${uid}-sub-${idx}`);
+    if (subEl) subEl.textContent = fmtMoney((Number(op.resolvedItems[idx].qty) || 1) * parsed);
+    syncMovExtraOpTotalsFromItems(uid);
+  } else if (commit) {
+    op.resolvedItems[idx].precio = 0;
+    renderMovExtraOpItemsList(uid);
+    syncMovExtraOpTotalsFromItems(uid);
+  }
+}
+
+function renderMovExtraOpsList() {
+  const wrap = document.getElementById('mov-extra-ops-list');
+  if (!wrap) return;
+  if (!Array.isArray(movExtraOps) || !movExtraOps.length) {
+    wrap.innerHTML = '';
+    updateMovSubmitBtnLabel();
+    return;
+  }
+
+  const rawCli = document.getElementById('mov-cliente-search')?.value.trim() || '';
+  const isAnon = !rawCli || isAnonymousClientName(rawCli);
+
+  wrap.innerHTML = movExtraOps.map((op, i) => {
+    const uid = op._uid;
+    const isOrder = op.tipo === 'PEDIDO';
+    const isAbono = op.tipo === 'ABONO / PAGO';
+    const isSale = op.tipo === 'VENTA A CREDITO' || op.tipo === 'VENTA CONTADO';
+    const showPicker = !isAbono;
+    const showAbonoParcial = isSale && !isAnon;
+    const pHtml = getMovExtraOpProfitHtml(op);
+
+    return `
+      <div class="mov-extra-op-card" data-extra-uid="${escapeAttr(uid)}">
+        <div class="batch-subop-head">
+          <span class="batch-subop-num">+${i + 2}</span>
+          <select onchange="updateMovExtraOpField('${uid}', 'tipo', this.value)" class="batch-subop-type-select">
+            <option value="VENTA A CREDITO" ${op.tipo === 'VENTA A CREDITO' ? 'selected' : ''}>📝 VENTA A CRÉDITO</option>
+            <option value="VENTA CONTADO" ${op.tipo === 'VENTA CONTADO' ? 'selected' : ''}>✅ VENTA DE CONTADO</option>
+            <option value="ABONO / PAGO" ${op.tipo === 'ABONO / PAGO' ? 'selected' : ''}>💵 ABONO / PAGO</option>
+            <option value="PEDIDO" ${op.tipo === 'PEDIDO' ? 'selected' : ''}>📦 PEDIDO</option>
+          </select>
+          <select onchange="updateMovExtraOpField('${uid}', 'medio', this.value)" style="padding:5px 8px; font-size:11px; width:auto; ${!isOrder ? '' : 'display:none;'}">
+            <option value="EFECTIVO" ${op.medio === 'EFECTIVO' ? 'selected' : ''}>Efectivo</option>
+            <option value="TRANSFERENCIA" ${op.medio === 'TRANSFERENCIA' ? 'selected' : ''}>Transferencia</option>
+            <option value="CUENTA CORRIENTE" ${op.medio === 'CUENTA CORRIENTE' ? 'selected' : ''}>Cta. Cte.</option>
+          </select>
+          <button type="button" class="btn-icon btn-icon-del" onclick="removeMovExtraOp('${uid}')" style="margin-left:auto;" title="Quitar esta operación adicional">✕</button>
+        </div>
+
+        <div class="batch-subop-row">
+          <div class="date-input-with-dmy">
+            <input type="date" value="${escapeAttr(op.fecha)}" onchange="updateMovExtraOpField('${uid}', 'fecha', this.value)" />
+            <span id="extra-op-${uid}-fecha-dmy" class="date-dmy-chip">${escapeAttr(formatDateDMY(op.fecha))}</span>
+          </div>
+          <span style="font-size:11px; color:#fcd34d; align-items:center; gap:4px; ${isOrder ? 'display:inline-flex;' : 'display:none;'}">
+            Seña: $<input type="number" min="0" step="any" value="${op.sena || 0}" oninput="updateMovExtraOpField('${uid}', 'sena', this.value)" style="width:74px; padding:4px 6px; font-size:11.5px;" />
+          </span>
+          <label style="display:inline-flex; align-items:center; gap:4px; margin-left:auto; font-size:11.5px; color:#93c5fd; font-weight:700;">
+            <span>$</span>
+            <input type="number" id="extra-op-${uid}-monto" min="0" step="any" value="${op.totalCalculado || 0}" oninput="updateMovExtraOpField('${uid}', 'totalCalculado', this.value)" style="width:110px; padding:6px 8px; text-align:right; font-weight:700;" />
+          </label>
+        </div>
+
+        <div style="${showPicker ? 'display:block;' : 'display:none;'}">
+          ${buildInlineProductPickerHtml({
+            inputId: `extra-prod-${uid}`,
+            qtyId: `extra-qty-${uid}`,
+            boxId: `extra-prod-sug-${uid}`,
+            editBtnId: `extra-edit-prod-${uid}`,
+            selectFnName: 'selectExtraOpProductChip',
+            prefixArg: uid,
+            addFnExpr: `addMovExtraOpProduct('${uid}')`,
+            mode: `extra:${uid}`
+          })}
+          <div id="extra-op-${uid}-items" class="cart-list" style="margin-top:6px;"></div>
+        </div>
+
+        <div style="align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; ${showAbonoParcial ? 'display:flex;' : 'display:none;'}">
+          <label style="font-size:11.5px; color:#94a3b8; font-weight:600;">Abono / entrega ($):</label>
+          <input type="number" min="0" step="any" value="${op.abonoParcial || 0}" oninput="updateMovExtraOpField('${uid}', 'abonoParcial', this.value)" style="width:120px; padding:5px 8px; text-align:right; font-size:12px;" />
+        </div>
+
+        <div class="batch-subop-text-grid">
+          <input type="text" id="extra-op-${uid}-detalle" value="${escapeAttr(op.detalle || '')}" placeholder="Detalle / productos..." oninput="updateMovExtraOpField('${uid}', 'detalle', this.value)" style="padding:5px 8px; font-size:11.5px;" />
+          <input type="text" id="extra-op-${uid}-obs" value="${escapeAttr(op.obs || '')}" placeholder="Nota (opcional)" oninput="updateMovExtraOpField('${uid}', 'obs', this.value)" style="padding:5px 8px; font-size:11.5px;" />
+        </div>
+        <div id="extra-op-${uid}-profit" style="${pHtml ? 'display:block;' : 'display:none;'}">${pHtml}</div>
+      </div>
+    `;
+  }).join('');
+
+  movExtraOps.forEach(op => renderMovExtraOpItemsList(op._uid));
+  updateMovSubmitBtnLabel();
+}
+
+function saveMovExtraOperationsSequentially({ extraOps, baseTs, storedBarberia, storedBarbero, resolvedZona, isAnonContado }) {
+  let savedCount = 0;
+  let totalSobrante = 0;
+
+  extraOps.forEach((op, idx) => {
+    const opTs = baseTs + (idx + 1) * 10;
+    const normOpTipo = normalizeOpType(op.tipo);
+    const opFecha = normalizeOperationDateISO(op.fecha || todayISO());
+    const itemsArr = Array.isArray(op.resolvedItems) ? [...op.resolvedItems] : [];
+    const opDet = String(op.detalle || '').trim();
+    const opObs = String(op.obs || '').trim();
+    const opMonto = Math.max(0, Number(op.totalCalculado) || 0);
+    const opMedio = op.medio || (normOpTipo === 'VENTA A CREDITO' ? 'CUENTA CORRIENTE' : (normOpTipo === 'PEDIDO' ? 'ENCARGO' : 'EFECTIVO'));
+
+    if (normOpTipo === 'PEDIDO') {
+      const matched = !isAnonContado
+        ? findClientByComposite(storedBarbero ? `${storedBarberia} | ${storedBarbero}` : storedBarberia)
+        : null;
+      const orderDetail = itemsArr.length ? '' : (opDet || opObs || 'Pedido adicional');
+      db.orders.unshift(attachProfitFieldsToRecord({
+        id: 'ORD-' + opTs,
+        fecha: opFecha,
+        createdAt: opTs,
+        cliente: storedBarbero ? `${storedBarberia} | ${storedBarbero}` : storedBarberia,
+        zona: resolvedZona,
+        ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
+        marca: normalizeOrderBrand('AUTO', { items: itemsArr, detalleManual: orderDetail, notas: opObs }),
+        items: itemsArr,
+        detalleManual: orderDetail,
+        totalEstimado: opMonto,
+        sena: Math.max(0, Number(op.sena) || 0),
+        estado: 'PENDIENTE',
+        stockDeducted: false,
+        notas: opObs || opDet
+      }, itemsArr, opMonto, 'PEDIDO'));
+      savedCount++;
+      return;
+    }
+
+    const matchedCli = !isAnonContado
+      ? findClientByComposite(storedBarbero ? `${storedBarberia} | ${storedBarbero}` : storedBarberia)
+      : null;
+    const prevDebt = matchedCli ? getClientBalance(matchedCli) : 0;
+
+    if (normOpTipo === 'ABONO / PAGO') {
+      const applied = Math.min(opMonto, prevDebt);
+      const sobrante = Math.max(0, opMonto - prevDebt);
+      totalSobrante += sobrante;
+      if (applied > 0) {
+        db.movs.push({
+          id: 'MOV-' + opTs,
+          fecha: opFecha,
+          createdAt: opTs,
+          barberia: storedBarberia,
+          barbero: storedBarbero,
+          zona: resolvedZona,
+          tipo: 'ABONO / PAGO',
+          detalle: opDet || 'Abono de saldo pendiente',
+          medio: opMedio === 'CUENTA CORRIENTE' ? 'EFECTIVO' : opMedio,
+          monto: applied,
+          items: [],
+          obs: sobrante > 0 ? `${opObs ? opObs + ' · ' : ''}Pago recibido: ${fmtMoney(opMonto)} · Sobrante: ${fmtMoney(sobrante)}` : opObs
+        });
+      }
+      savedCount++;
+    } else {
+      if (itemsArr.length) {
+        itemsArr.forEach(item => {
+          applyInventoryStockDelta(item.codigo, -Number(item.qty));
+        });
+      }
+      db.movs.push(attachProfitFieldsToRecord({
+        id: 'MOV-' + opTs,
+        fecha: opFecha,
+        createdAt: opTs,
+        barberia: storedBarberia,
+        barbero: storedBarbero,
+        zona: resolvedZona,
+        tipo: normOpTipo,
+        detalle: opDet || (itemsArr.length ? itemsArr.map(i => `${i.qty}x ${i.producto}`).join(', ') : getOpTypeLabel(normOpTipo)),
+        medio: opMedio,
+        monto: opMonto,
+        items: itemsArr,
+        obs: opObs
+      }, itemsArr, opMonto, normOpTipo));
+
+      const abonoParcialVal = Math.max(0, Number(op.abonoParcial) || 0);
+      if ((normOpTipo === 'VENTA A CREDITO' || normOpTipo === 'VENTA CONTADO') && abonoParcialVal > 0 && !isAnonContado) {
+        const baseAvailable = normOpTipo === 'VENTA A CREDITO' ? (prevDebt + opMonto) : prevDebt;
+        const appliedAbono = Math.min(abonoParcialVal, baseAvailable);
+        const sobrante = Math.max(0, abonoParcialVal - baseAvailable);
+        totalSobrante += sobrante;
+        if (appliedAbono > 0) {
+          db.movs.push({
+            id: 'MOV-' + (opTs + 1),
+            fecha: opFecha,
+            createdAt: opTs + 1,
+            barberia: storedBarberia,
+            barbero: storedBarbero,
+            zona: resolvedZona,
+            tipo: 'ABONO / PAGO',
+            detalle: normOpTipo === 'VENTA CONTADO' ? 'Abono a deuda previa' : 'Entrega a cuenta',
+            medio: opMedio === 'CUENTA CORRIENTE' ? 'EFECTIVO' : opMedio,
+            monto: appliedAbono,
+            items: [],
+            obs: sobrante > 0 ? `Sobrante: ${fmtMoney(sobrante)}` : ''
+          });
+        }
+      }
+      savedCount++;
+    }
+    rebuildMemoryIndexes(db);
+  });
+
+  return { savedCount, totalSobrante };
+}
+
 async function saveMovement(e) {
   e.preventDefault();
   const submitBtn = e.target.querySelector('button[type="submit"]');
@@ -9254,6 +10468,10 @@ async function saveMovement(e) {
     const obsInput = document.getElementById('mov-obs').value.trim();
     const montoCheck = Math.max(0, Number(document.getElementById('mov-monto').value) || 0);
     const movTs = Date.now();
+    const extraOpsSnapshot = Array.isArray(movExtraOps) ? movExtraOps.map(op => ({
+      ...op,
+      resolvedItems: Array.isArray(op.resolvedItems) ? op.resolvedItems.map(it => ({ ...it })) : []
+    })) : [];
 
     if (tipo === 'PAGO FACTURA') {
       const invoiceId = document.getElementById('mov-invoice-select')?.value || '';
@@ -9314,9 +10532,15 @@ async function saveMovement(e) {
     }
 
     const rawCli = document.getElementById('mov-cliente-search').value.trim();
+    const hasExtraNamedRequired = extraOpsSnapshot.some(op => {
+      const t = normalizeOpType(op.tipo);
+      return t === 'VENTA A CREDITO' || t === 'ABONO / PAGO' || t === 'PEDIDO';
+    });
 
-    if (tipo === 'VENTA A CREDITO' && (!rawCli || isAnonymousClientName(rawCli))) {
-      const msg = 'Las ventas a crédito requieren seleccionar o crear un cliente';
+    if ((tipo === 'VENTA A CREDITO' || hasExtraNamedRequired) && (!rawCli || isAnonymousClientName(rawCli))) {
+      const msg = hasExtraNamedRequired && tipo === 'VENTA CONTADO'
+        ? 'Si agregás crédito, abono o pedido adicional, seleccioná o creá un cliente'
+        : 'Las ventas a crédito requieren seleccionar o crear un cliente';
       showMovClientAlert(msg);
       showToast(msg);
       document.getElementById('mov-cliente-search').focus();
@@ -9351,30 +10575,60 @@ async function saveMovement(e) {
       }
     }
 
+    const compositeCheck = barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : barberia.toUpperCase();
+    const matchedForCheck = !isAnonContado ? findClientByComposite(compositeCheck) : null;
+    let cumulativeExtraDebt = 0;
+
     if (tipo === 'VENTA A CREDITO') {
-      const compositeCheck = barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : barberia.toUpperCase();
-      const matchedForCheck = findClientByComposite(compositeCheck);
       const creditCheck = checkCreditLimitForOperation({
         client: matchedForCheck,
         rawCliente: compositeCheck,
         tipo,
-        montoVenta: montoCheck
+        montoVenta: montoCheck,
+        extraDeuda: cumulativeExtraDebt
       });
       if (creditCheck.blocked) {
         showMovClientAlert(creditCheck.message);
         showCreditLimitBlockModal(creditCheck, 'mov-form');
         return;
       }
+      cumulativeExtraDebt += montoCheck;
+    }
+
+    for (let i = 0; i < extraOpsSnapshot.length; i++) {
+      const eop = extraOpsSnapshot[i];
+      if (normalizeOpType(eop.tipo) === 'VENTA A CREDITO') {
+        const eMonto = Math.max(0, Number(eop.totalCalculado) || 0);
+        const creditCheckExtra = checkCreditLimitForOperation({
+          client: matchedForCheck,
+          rawCliente: compositeCheck,
+          tipo: 'VENTA A CREDITO',
+          montoVenta: eMonto,
+          extraDeuda: cumulativeExtraDebt
+        });
+        if (creditCheckExtra.blocked) {
+          showMovClientAlert(creditCheckExtra.message);
+          showCreditLimitBlockModal(creditCheckExtra, 'mov-form');
+          return;
+        }
+        cumulativeExtraDebt += eMonto;
+      }
     }
 
     if (!isAnonContado) {
       ensureClientExists(barberia, barbero);
+      rebuildMemoryIndexes(db);
     }
 
     const resolvedZona = resolveOperationZona({ barberia, barbero, cliente: rawCli });
+    const storedBarberia = isAnonContado ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase();
+    const storedBarbero = isAnonContado ? '' : barbero.toUpperCase();
 
     const monto = montoCheck;
     const abonoParcial = Math.max(0, Number(document.getElementById('mov-abono-parcial').value) || 0);
+
+    let feedbackMsg = '✅ Operación guardada correctamente.';
+    let toastMsg = '✅ Operación guardada';
 
     if (tipo === 'PEDIDO') {
       const matched = findClientByComposite(rawCli);
@@ -9388,7 +10642,7 @@ async function saveMovement(e) {
         id: 'ORD-' + movTs,
         fecha,
         createdAt: movTs,
-        cliente: barbero ? `${barberia.toUpperCase()} | ${barbero.toUpperCase()}` : barberia.toUpperCase(),
+        cliente: storedBarbero ? `${storedBarberia} | ${storedBarbero}` : storedBarberia,
         zona: resolvedZona,
         ruta: matched ? (matched.ruta || 'A DEFINIR') : 'A DEFINIR',
         marca: resolvedMarca,
@@ -9401,144 +10655,155 @@ async function saveMovement(e) {
         notas: obsInput
       }, currentCart, monto, 'PEDIDO'));
 
-      resetMovementForm();
-      showMovLastFeedback(`📦 Pedido guardado (${getOrderBrandMeta(resolvedMarca).label}).`);
-      await persistData();
-      showToast(`📦 Pedido guardado (${getOrderBrandMeta(resolvedMarca).label})`);
-      return;
-    }
+      feedbackMsg = `📦 Pedido guardado (${getOrderBrandMeta(resolvedMarca).label}).`;
+      toastMsg = `📦 Pedido guardado (${getOrderBrandMeta(resolvedMarca).label})`;
+    } else {
+      const matchedClient = !isAnonContado
+        ? findClientByComposite(storedBarbero ? `${storedBarberia} | ${storedBarbero}` : storedBarberia)
+        : null;
+      const deudaPrevia = matchedClient ? getClientBalance(matchedClient) : 0;
 
-    const storedBarberia = isAnonContado ? CONSUMIDOR_FINAL_BARBERIA : barberia.toUpperCase();
-    const storedBarbero = isAnonContado ? '' : barbero.toUpperCase();
-    const matchedClient = !isAnonContado
-      ? findClientByComposite(storedBarbero ? `${storedBarberia} | ${storedBarbero}` : storedBarberia)
-      : null;
-    const deudaPrevia = matchedClient ? getClientBalance(matchedClient) : 0;
+      if (tipo === 'ABONO / PAGO') {
+        const appliedAbono = Math.min(monto, deudaPrevia);
+        const sobrante = Math.max(0, monto - deudaPrevia);
 
-    let feedbackMsg = '✅ Operación guardada correctamente.';
-    let toastMsg = '✅ Operación guardada';
+        if (appliedAbono > 0) {
+          db.movs.push({
+            id: 'MOV-' + movTs,
+            fecha,
+            createdAt: movTs,
+            barberia: storedBarberia,
+            barbero: storedBarbero,
+            zona: resolvedZona,
+            tipo: 'ABONO / PAGO',
+            detalle: detalleInput || 'Abono de saldo pendiente',
+            medio,
+            monto: appliedAbono,
+            items: [],
+            obs: sobrante > 0
+              ? `${obsInput ? obsInput + ' · ' : ''}Pago recibido: ${fmtMoney(monto)} · Sobrante: ${fmtMoney(sobrante)}`
+              : obsInput
+          });
+        }
 
-    if (tipo === 'ABONO / PAGO') {
-      const appliedAbono = Math.min(monto, deudaPrevia);
-      const sobrante = Math.max(0, monto - deudaPrevia);
+        if (sobrante > 0) {
+          feedbackMsg = `✅ Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}.`;
+          toastMsg = `Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}`;
+        } else {
+          const nuevoSaldo = Math.max(0, deudaPrevia - appliedAbono);
+          feedbackMsg = `✅ Abono registrado (${fmtMoney(appliedAbono)}). Nuevo saldo: ${fmtMoney(nuevoSaldo)}.`;
+          toastMsg = `✅ Abono guardado · Saldo: ${fmtMoney(nuevoSaldo)}`;
+        }
+      } else {
+        if (currentCart.length) {
+          currentCart.forEach(item => {
+            applyInventoryStockDelta(item.codigo, -Number(item.qty));
+          });
+        }
 
-      if (appliedAbono > 0) {
-        db.movs.push({
+        db.movs.push(attachProfitFieldsToRecord({
           id: 'MOV-' + movTs,
           fecha,
           createdAt: movTs,
           barberia: storedBarberia,
           barbero: storedBarbero,
           zona: resolvedZona,
-          tipo: 'ABONO / PAGO',
-          detalle: detalleInput || 'Abono de saldo pendiente',
+          tipo,
+          detalle: detalleInput || getOpTypeLabel(tipo),
           medio,
-          monto: appliedAbono,
-          items: [],
-          obs: sobrante > 0
-            ? `${obsInput ? obsInput + ' · ' : ''}Pago recibido: ${fmtMoney(monto)} · Sobrante: ${fmtMoney(sobrante)}`
-            : obsInput
-        });
-      }
+          monto,
+          items: [...currentCart],
+          obs: obsInput
+        }, currentCart, monto, tipo));
 
-      if (sobrante > 0) {
-        feedbackMsg = `✅ Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}.`;
-        toastMsg = `Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}`;
-      } else {
-        const nuevoSaldo = Math.max(0, deudaPrevia - appliedAbono);
-        feedbackMsg = `✅ Abono registrado (${fmtMoney(appliedAbono)}). Nuevo saldo: ${fmtMoney(nuevoSaldo)}.`;
-        toastMsg = `✅ Abono guardado · Saldo: ${fmtMoney(nuevoSaldo)}`;
-      }
-    } else {
-      if (currentCart.length) {
-        currentCart.forEach(item => {
-          applyInventoryStockDelta(item.codigo, -Number(item.qty));
-        });
-      }
+        if (tipo === 'VENTA CONTADO') {
+          if (abonoParcial > 0 && !isAnonContado) {
+            const appliedAbono = Math.min(abonoParcial, deudaPrevia);
+            const sobrante = Math.max(0, abonoParcial - deudaPrevia);
 
-      db.movs.push(attachProfitFieldsToRecord({
-        id: 'MOV-' + movTs,
-        fecha,
-        createdAt: movTs,
-        barberia: storedBarberia,
-        barbero: storedBarbero,
-        zona: resolvedZona,
-        tipo,
-        detalle: detalleInput || getOpTypeLabel(tipo),
-        medio,
-        monto,
-        items: [...currentCart],
-        obs: obsInput
-      }, currentCart, monto, tipo));
+            if (appliedAbono > 0) {
+              db.movs.push({
+                id: 'MOV-' + (movTs + 1),
+                fecha,
+                createdAt: movTs + 1,
+                barberia: storedBarberia,
+                barbero: storedBarbero,
+                zona: resolvedZona,
+                tipo: 'ABONO / PAGO',
+                detalle: 'Abono a deuda previa (junto con compra de contado)',
+                medio: medio === 'CUENTA CORRIENTE' ? 'EFECTIVO' : medio,
+                monto: appliedAbono,
+                items: [],
+                obs: sobrante > 0 ? `Sobrante: ${fmtMoney(sobrante)}` : ''
+              });
+            }
 
-      if (tipo === 'VENTA CONTADO') {
-        if (abonoParcial > 0 && !isAnonContado) {
-          const appliedAbono = Math.min(abonoParcial, deudaPrevia);
-          const sobrante = Math.max(0, abonoParcial - deudaPrevia);
-
-          if (appliedAbono > 0) {
-            db.movs.push({
-              id: 'MOV-' + (movTs + 1),
-              fecha,
-              createdAt: movTs + 1,
-              barberia: storedBarberia,
-              barbero: storedBarbero,
-              zona: resolvedZona,
-              tipo: 'ABONO / PAGO',
-              detalle: 'Abono a deuda previa (junto con compra de contado)',
-              medio: medio === 'CUENTA CORRIENTE' ? 'EFECTIVO' : medio,
-              monto: appliedAbono,
-              items: [],
-              obs: sobrante > 0 ? `Sobrante: ${fmtMoney(sobrante)}` : ''
-            });
-          }
-
-          const nuevoSaldo = Math.max(0, deudaPrevia - appliedAbono);
-          if (sobrante > 0) {
-            feedbackMsg = `✅ Compra de contado (${fmtMoney(monto)}) registrada. Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}.`;
-            toastMsg = `Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}`;
+            const nuevoSaldo = Math.max(0, deudaPrevia - appliedAbono);
+            if (sobrante > 0) {
+              feedbackMsg = `✅ Compra de contado (${fmtMoney(monto)}) registrada. Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}.`;
+              toastMsg = `Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}`;
+            } else {
+              feedbackMsg = `✅ Compra de contado (${fmtMoney(monto)}) + abono (${fmtMoney(appliedAbono)}) registrados. Nuevo saldo: ${fmtMoney(nuevoSaldo)}.`;
+              toastMsg = `✅ Venta + abono guardados · Saldo: ${fmtMoney(nuevoSaldo)}`;
+            }
           } else {
-            feedbackMsg = `✅ Compra de contado (${fmtMoney(monto)}) + abono (${fmtMoney(appliedAbono)}) registrados. Nuevo saldo: ${fmtMoney(nuevoSaldo)}.`;
-            toastMsg = `✅ Venta + abono guardados · Saldo: ${fmtMoney(nuevoSaldo)}`;
+            feedbackMsg = `✅ Venta de contado (${fmtMoney(monto)}) registrada.`;
           }
-        } else {
-          feedbackMsg = `✅ Venta de contado (${fmtMoney(monto)}) registrada.`;
-        }
-      } else if (tipo === 'VENTA A CREDITO') {
-        const saldoTrasVenta = deudaPrevia + monto;
-        if (abonoParcial > 0) {
-          const appliedAbono = Math.min(abonoParcial, saldoTrasVenta);
-          const sobrante = Math.max(0, abonoParcial - saldoTrasVenta);
+        } else if (tipo === 'VENTA A CREDITO') {
+          const saldoTrasVenta = deudaPrevia + monto;
+          if (abonoParcial > 0) {
+            const appliedAbono = Math.min(abonoParcial, saldoTrasVenta);
+            const sobrante = Math.max(0, abonoParcial - saldoTrasVenta);
 
-          if (appliedAbono > 0) {
-            db.movs.push({
-              id: 'MOV-' + (movTs + 1),
-              fecha,
-              createdAt: movTs + 1,
-              barberia: storedBarberia,
-              barbero: storedBarbero,
-              zona: resolvedZona,
-              tipo: 'ABONO / PAGO',
-              detalle: 'Entrega a cuenta',
-              medio: medio === 'CUENTA CORRIENTE' ? 'EFECTIVO' : medio,
-              monto: appliedAbono,
-              items: [],
-              obs: sobrante > 0 ? `Sobrante: ${fmtMoney(sobrante)}` : ''
-            });
-          }
+            if (appliedAbono > 0) {
+              db.movs.push({
+                id: 'MOV-' + (movTs + 1),
+                fecha,
+                createdAt: movTs + 1,
+                barberia: storedBarberia,
+                barbero: storedBarbero,
+                zona: resolvedZona,
+                tipo: 'ABONO / PAGO',
+                detalle: 'Entrega a cuenta',
+                medio: medio === 'CUENTA CORRIENTE' ? 'EFECTIVO' : medio,
+                monto: appliedAbono,
+                items: [],
+                obs: sobrante > 0 ? `Sobrante: ${fmtMoney(sobrante)}` : ''
+              });
+            }
 
-          const nuevoSaldo = Math.max(0, saldoTrasVenta - appliedAbono);
-          if (sobrante > 0) {
-            feedbackMsg = `✅ Venta a crédito (${fmtMoney(monto)}) + abono registrados. Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}.`;
-            toastMsg = `Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}`;
+            const nuevoSaldo = Math.max(0, saldoTrasVenta - appliedAbono);
+            if (sobrante > 0) {
+              feedbackMsg = `✅ Venta a crédito (${fmtMoney(monto)}) + abono registrados. Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}.`;
+              toastMsg = `Deuda saldada en $0. Sobrante de ${fmtMoney(sobrante)}`;
+            } else {
+              feedbackMsg = `✅ Venta a crédito (${fmtMoney(monto)}) - abono (${fmtMoney(appliedAbono)}). Nuevo saldo pendiente: ${fmtMoney(nuevoSaldo)}.`;
+              toastMsg = `✅ Crédito + abono guardados · Saldo: ${fmtMoney(nuevoSaldo)}`;
+            }
           } else {
-            feedbackMsg = `✅ Venta a crédito (${fmtMoney(monto)}) - abono (${fmtMoney(appliedAbono)}). Nuevo saldo pendiente: ${fmtMoney(nuevoSaldo)}.`;
-            toastMsg = `✅ Crédito + abono guardados · Saldo: ${fmtMoney(nuevoSaldo)}`;
+            feedbackMsg = `✅ Venta a crédito (${fmtMoney(monto)}) registrada. Nuevo saldo pendiente: ${fmtMoney(saldoTrasVenta)}.`;
           }
-        } else {
-          feedbackMsg = `✅ Venta a crédito (${fmtMoney(monto)}) registrada. Nuevo saldo pendiente: ${fmtMoney(saldoTrasVenta)}.`;
         }
       }
+    }
+
+    if (extraOpsSnapshot.length > 0) {
+      rebuildMemoryIndexes(db);
+      const { savedCount, totalSobrante } = saveMovExtraOperationsSequentially({
+        extraOps: extraOpsSnapshot,
+        baseTs: movTs,
+        storedBarberia,
+        storedBarbero,
+        resolvedZona,
+        isAnonContado
+      });
+      const totalSaved = 1 + savedCount;
+      feedbackMsg = totalSobrante > 0
+        ? `✅ ¡${totalSaved} operaciones guardadas para este cliente! Sobrante total: ${fmtMoney(totalSobrante)}.`
+        : `✅ ¡${totalSaved} operaciones guardadas para este cliente!`;
+      toastMsg = totalSobrante > 0
+        ? `✅ ${totalSaved} ops · Sobrante ${fmtMoney(totalSobrante)}`
+        : `✅ ${totalSaved} operaciones guardadas`;
     }
 
     resetMovementForm();
@@ -9549,6 +10814,7 @@ async function saveMovement(e) {
     if (submitBtn) {
       submitBtn.disabled = false;
       submitBtn.textContent = origText;
+      updateMovSubmitBtnLabel();
     }
   }
 }
@@ -11335,9 +12601,18 @@ function saveClient(e) {
     } else if (editCtx.targetInputId === 'quick-preview-cliente' && quickSingleDraft) {
       quickSingleDraft.cliente = compositeVal;
       quickSingleDraft.zona = normalizeZoneName(payload.zona || '');
+      lastQuickSingleOp = { ...quickSingleDraft };
       updateQuickSingleCardUI();
+    } else if (editCtx.batchGroupId) {
+      pendingBatchOps.forEach(op => {
+        if (op._groupId === editCtx.batchGroupId) {
+          op.cliente = compositeVal;
+          op.zona = normalizeZoneName(payload.zona || '');
+        }
+      });
+      renderBatchReview(pendingBatchOps);
     }
-    showToast('✅ Datos del cliente actualizados en la operación');
+    showToast(editCtx.isCreate ? '✅ Cliente creado y vinculado' : '✅ Datos del cliente actualizados en la operación');
   } else if (fromSale) {
     const cliInput = document.getElementById('mov-cliente-search');
     if (cliInput) {
@@ -15484,8 +16759,59 @@ function propagateProductChangesToCartsAndCombos(oldCode, newCode, newName, newP
       }
     });
   });
+  let quickChanged = false;
+  if (quickSingleDraft && Array.isArray(quickSingleDraft.resolvedItems)) {
+    quickSingleDraft.resolvedItems.forEach(it => {
+      if (String(it.codigo || '').toUpperCase() === prevUpper) {
+        it.codigo = nextUpper;
+        it.producto = newName;
+        if (Number.isFinite(Number(newPrice))) it.precio = Number(newPrice);
+        quickChanged = true;
+      }
+    });
+  }
+  const changedBatchUids = new Set();
+  if (Array.isArray(pendingBatchOps)) {
+    pendingBatchOps.forEach(op => {
+      if (!Array.isArray(op.resolvedItems)) return;
+      op.resolvedItems.forEach(it => {
+        if (String(it.codigo || '').toUpperCase() === prevUpper) {
+          it.codigo = nextUpper;
+          it.producto = newName;
+          if (Number.isFinite(Number(newPrice))) it.precio = Number(newPrice);
+          changedBatchUids.add(op._uid);
+        }
+      });
+    });
+  }
+  const changedExtraUids = new Set();
+  if (Array.isArray(movExtraOps)) {
+    movExtraOps.forEach(op => {
+      if (!Array.isArray(op.resolvedItems)) return;
+      op.resolvedItems.forEach(it => {
+        if (String(it.codigo || '').toUpperCase() === prevUpper) {
+          it.codigo = nextUpper;
+          it.producto = newName;
+          if (Number.isFinite(Number(newPrice))) it.precio = Number(newPrice);
+          changedExtraUids.add(op._uid);
+        }
+      });
+    });
+  }
   if (typeof renderCart === 'function' && currentCart.length) renderCart();
   if (typeof renderEditOpCart === 'function' && editOpCart.length) renderEditOpCart(true);
+  if (quickChanged && typeof renderQuickSingleItemsList === 'function') {
+    renderQuickSingleItemsList();
+    syncQuickSingleTotalsFromItems();
+  }
+  changedBatchUids.forEach(uid => {
+    renderBatchOpItemsList(uid);
+    syncBatchOpTotalsFromItems(uid);
+  });
+  changedExtraUids.forEach(uid => {
+    renderMovExtraOpItemsList(uid);
+    syncMovExtraOpTotalsFromItems(uid);
+  });
 }
 
 async function saveProduct(e) {
@@ -15639,6 +16965,12 @@ async function saveProduct(e) {
       addCartItem(savedFinalCode);
     } else if (opCtx.autoAddCreated && opCtx.sourceContext === 'edit-op-prod-search') {
       addEditOpCartItem(savedFinalCode);
+    } else if (opCtx.autoAddCreated && opCtx.sourceContext === 'quick-prod-pick-search') {
+      addQuickSingleProduct(savedFinalCode);
+    } else if (opCtx.autoAddCreated && typeof opCtx.sourceContext === 'string' && opCtx.sourceContext.startsWith('batch-prod-')) {
+      addBatchOpProduct(opCtx.sourceContext.slice(11), savedFinalCode);
+    } else if (opCtx.autoAddCreated && typeof opCtx.sourceContext === 'string' && opCtx.sourceContext.startsWith('extra-prod-')) {
+      addMovExtraOpProduct(opCtx.sourceContext.slice(11), savedFinalCode);
     } else {
       if (currentCart.length && typeof renderCart === 'function') renderCart();
       if (editOpCart.length && typeof renderEditOpCart === 'function') renderEditOpCart(false);
@@ -15649,6 +16981,7 @@ async function saveProduct(e) {
     }
     updateOpProductEditBtn('prod-pick-search', 'mov-edit-prod-btn');
     updateOpProductEditBtn('edit-op-prod-search', 'edit-op-edit-prod-btn');
+    updateOpProductEditBtn('quick-prod-pick-search', 'quick-edit-prod-btn');
   } else {
     if (currentCart.length && typeof renderCart === 'function') renderCart();
     if (editOpCart.length && typeof renderEditOpCart === 'function') renderEditOpCart(false);

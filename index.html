@@ -392,7 +392,8 @@
           <div class="voice-box" id="audio-dropzone">
             <div class="voice-head">
               <span>⚡ Carga Rápida / Lote</span>
-              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                <button type="button" class="btn-guide-chip" onclick="openIaGuideModal()" title="Ver reglas de uso y copiar prompt para imágenes">ℹ️ Guía / Prompt IA</button>
                 <label class="btn-audio-upload" title="Subir audio de WhatsApp">
                   📎 Audio
                   <input type="file" id="wa-audio-file" accept="audio/*,.ogg,.opus,.m4a,.mp3,.wav" onchange="handleAudioFileSelect(event)" hidden />
@@ -402,10 +403,10 @@
             </div>
 
             <div class="drop-hint" id="drop-hint-text">
-              1 cliente = carga instantánea · Varios = lista editable
+              1 cliente = carga instantánea · Varios = lista editable (formato: CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA)
             </div>
 
-            <textarea id="voice-input" rows="3" placeholder="Rápido: Lucas (Liniers): 2 capas $10000 contado&#10;Lote:&#10;- Franco (Celina): 1 VGR $45000 crédito&#10;- Marcos: Abono $20000 transferencia"></textarea>
+            <textarea id="voice-input" rows="3" placeholder="1 línea = 1 operación:&#10;Barbería Diego | VENTA CONTADO | 2x Capa negra | 10000 | EFECTIVO | Entrega hoy&#10;Barbería Diego | ABONO / PAGO | | 20000 | TRANSFERENCIA | Saldo anterior"></textarea>
             <button type="button" class="btn-primary btn-full" style="margin-top:8px;" onclick="parseSmartCommand()">✨ Interpretar</button>
 
             <!-- VISTA PREVIA MODO RÁPIDO (1 SOLO CLIENTE) -->
@@ -535,7 +536,11 @@
               </div>
             </div>
 
-            <button type="submit" class="btn-primary btn-full">Guardar Operación</button>
+            <div id="mov-extra-ops-list" class="mov-extra-ops-list"></div>
+
+            <button type="button" class="btn-ghost btn-full mov-add-subop-btn" onclick="addMovExtraOp()">+ Agregar otra operación para este cliente</button>
+
+            <button type="submit" id="mov-submit-btn" class="btn-primary btn-full">Guardar Operación</button>
           </form>
         </div>
 
@@ -2358,6 +2363,26 @@
         <div class="field-hint-box" style="display:block; font-size:12px;">
           💡 Al abrir el archivo <strong>.ics</strong>, el calendario nativo de tu iPhone, Android o Windows guarda la alarma para sonar incluso con la app cerrada y sin internet.
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 16: GUÍA RÁPIDA Y PROMPT PARA IMÁGENES (CARGA RÁPIDA / LOTE) -->
+  <div id="ia-guide-prompt-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('ia-guide-prompt-modal')">
+    <div class="modal-card glass-card" style="max-width:520px;" role="dialog" aria-modal="true" aria-labelledby="ia-guide-modal-title">
+      <div class="panel-head">
+        <h3 id="ia-guide-modal-title">ℹ️ Guía Rápida y Prompt IA</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('ia-guide-prompt-modal')" aria-label="Cerrar guía">✕</button>
+      </div>
+      <div class="styled-form" style="gap:14px;">
+        <div class="ia-guide-rules-box">
+          <div class="ia-guide-rule-item"><strong>1. 1 línea = 1 operación:</strong> si un cliente hizo dos cosas (ej: pagó y pidió), van en dos renglones separados.</div>
+          <div class="ia-guide-rule-item"><strong>2. Sin saltos de línea</strong> dentro de una misma venta larga.</div>
+          <div class="ia-guide-rule-item"><strong>3. Formato recomendado:</strong><br /><code>CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA</code></div>
+          <div class="ia-guide-rule-item"><strong>4. Revisión:</strong> si algún nombre o producto no coincide, se puede editar o crear ahí mismo antes de guardar.</div>
+        </div>
+
+        <button type="button" id="btn-copy-ia-image-prompt" class="btn-primary btn-full" onclick="copyIaImagePrompt()">📋 Copiar Prompt para Imágenes</button>
       </div>
     </div>
   </div>
