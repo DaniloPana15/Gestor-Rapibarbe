@@ -2369,7 +2369,7 @@
 
   <!-- MODAL 16: GUÍA RÁPIDA Y PROMPT PARA IMÁGENES (CARGA RÁPIDA / LOTE) -->
   <div id="ia-guide-prompt-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('ia-guide-prompt-modal')">
-    <div class="modal-card glass-card" style="max-width:520px;" role="dialog" aria-modal="true" aria-labelledby="ia-guide-modal-title">
+    <div class="modal-card glass-card" style="max-width:580px;" role="dialog" aria-modal="true" aria-labelledby="ia-guide-modal-title">
       <div class="panel-head">
         <h3 id="ia-guide-modal-title">ℹ️ Guía Rápida y Prompt IA</h3>
         <button type="button" class="btn-icon" onclick="closeModal('ia-guide-prompt-modal')" aria-label="Cerrar guía">✕</button>
@@ -2379,10 +2379,46 @@
           <div class="ia-guide-rule-item"><strong>1. 1 línea = 1 operación:</strong> si un cliente hizo dos cosas (ej: pagó y pidió), van en dos renglones separados.</div>
           <div class="ia-guide-rule-item"><strong>2. Sin saltos de línea</strong> dentro de una misma venta larga.</div>
           <div class="ia-guide-rule-item"><strong>3. Formato recomendado:</strong><br /><code>CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA</code></div>
-          <div class="ia-guide-rule-item"><strong>4. Revisión:</strong> si algún nombre o producto no coincide, se puede editar o crear ahí mismo antes de guardar.</div>
+          <div class="ia-guide-rule-item"><strong>4. Orden de fotos:</strong> si enviás una serie numerada (ej: <code>1</code>, <code>1(1)</code>, <code>1(2)</code>...), el número solo siempre va primero y le siguen los paréntesis en orden.</div>
+          <div class="ia-guide-rule-item"><strong>5. Revisión:</strong> si algún nombre o producto no coincide, se puede editar o crear ahí mismo antes de guardar.</div>
         </div>
 
-        <button type="button" id="btn-copy-ia-image-prompt" class="btn-primary btn-full" onclick="copyIaImagePrompt()">📋 Copiar Prompt para Imágenes</button>
+        <div class="ia-guide-status-row">
+          <span id="ia-prompt-status-badge" class="kpi-badge badge-blue">Prompt original activo</span>
+        </div>
+
+        <div class="ia-guide-actions-row">
+          <button type="button" id="btn-copy-ia-image-prompt" class="btn-primary" onclick="copyIaImagePrompt()">📋 Copiar Prompt para Imágenes</button>
+          <button type="button" id="btn-edit-ia-image-prompt" class="btn-ghost" onclick="toggleIaPromptPinPanel()">🔒 Editar Prompt</button>
+        </div>
+
+        <!-- PANEL DE VERIFICACIÓN DE PIN (SOLO ADMIN) -->
+        <div id="ia-prompt-pin-panel" class="ia-prompt-subpanel" style="display:none;">
+          <div class="ia-prompt-subpanel-head">
+            <strong>🔐 Ingresá tu PIN de administrador</strong>
+            <span class="ia-prompt-subpanel-hint">Usá la misma clave con la que desbloqueás la app.</span>
+          </div>
+          <div class="ia-prompt-pin-row">
+            <input type="password" id="ia-prompt-pin-input" inputmode="numeric" autocomplete="off" placeholder="PIN de acceso" onkeydown="if(event.key==='Enter'){ event.preventDefault(); verifyIaPromptPin(); }" />
+            <button type="button" class="btn-primary btn-sm" onclick="verifyIaPromptPin()">Desbloquear</button>
+            <button type="button" class="btn-ghost btn-sm" onclick="cancelIaPromptPin()">Cancelar</button>
+          </div>
+          <div id="ia-prompt-pin-error" class="ia-prompt-pin-error" style="display:none;">Clave incorrecta. No se abrió la edición del prompt.</div>
+        </div>
+
+        <!-- PANEL EDITOR DEL PROMPT -->
+        <div id="ia-prompt-editor-panel" class="ia-prompt-subpanel" style="display:none;">
+          <div class="ia-prompt-subpanel-head">
+            <strong>✏️ Editar Prompt para Imágenes</strong>
+            <span class="ia-prompt-subpanel-hint">Se guarda en este dispositivo y es el texto que copiará el botón principal.</span>
+          </div>
+          <textarea id="ia-prompt-editor-textarea" class="ia-prompt-textarea" rows="11" spellcheck="false" placeholder="Escribí acá las instrucciones para la IA..."></textarea>
+          <div class="ia-prompt-editor-actions">
+            <button type="button" class="btn-primary" onclick="saveIaImagePrompt()">💾 Guardar Prompt</button>
+            <button type="button" class="btn-danger-outline" onclick="restoreDefaultIaImagePrompt()">↩️ Restaurar original</button>
+            <button type="button" class="btn-ghost" onclick="cancelIaPromptEdit()">Cancelar</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

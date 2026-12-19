@@ -8164,6 +8164,112 @@ input:focus, select:focus, textarea:focus {
   word-break: break-word;
 }
 
+.ia-guide-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.ia-guide-actions-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+}
+
+.ia-prompt-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px;
+  border-radius: 13px;
+  background: rgba(10, 16, 32, 0.9);
+  border: 1px solid rgba(59, 130, 246, 0.36);
+}
+
+.ia-prompt-subpanel-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  color: #f8fafc;
+}
+
+.ia-prompt-subpanel-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.ia-prompt-pin-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ia-prompt-pin-row input {
+  flex: 1 1 130px;
+  min-width: 110px;
+  letter-spacing: 0.14em;
+  font-weight: 700;
+}
+
+.ia-prompt-pin-error {
+  font-size: 12px;
+  font-weight: 700;
+  color: #fca5a5;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+}
+
+.ia-prompt-textarea {
+  width: 100%;
+  min-height: 195px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  background: rgba(5, 9, 20, 0.88);
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.48;
+  box-sizing: border-box;
+}
+
+.ia-prompt-textarea:focus {
+  outline: none;
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+}
+
+.ia-prompt-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.ia-prompt-editor-actions > .btn-primary {
+  flex: 1 1 140px;
+}
+
+@media (max-width: 600px) {
+  .ia-guide-actions-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ia-prompt-pin-row > button {
+    flex: 1 1 110px;
+  }
+  .ia-prompt-editor-actions > button {
+    flex: 1 1 100%;
+  }
+}
+
 .batch-review-shell {
   background: rgba(16, 185, 129, 0.08);
   border: 1px solid rgba(16, 185, 129, 0.38);

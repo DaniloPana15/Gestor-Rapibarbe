@@ -8047,30 +8047,176 @@ function syncQuickPreviewDate(val) {
   if (dmyEl) dmyEl.textContent = formatDateDMY(iso);
 }
 
+const IA_IMAGE_PROMPT_STORAGE_KEY = 'rapibarbe_ia_image_prompt_v1';
+
+const DEFAULT_IA_IMAGE_PROMPT = [
+  'Analizá estas imágenes/capturas de ventas, cobros y pedidos de barbería y devolveme SOLO la lista limpia para pegar en mi sistema.',
+  'REGLAS ESTRICTAS:',
+  '1. 1 línea = 1 operación independiente. Si un mismo cliente hizo dos cosas (por ejemplo: pagó una deuda y pidió productos, o compró al contado y a crédito), ponelo en DOS renglones separados.',
+  '2. NO hagas saltos de línea dentro de una misma operación ni agregues títulos, resúmenes, totales ni texto extra.',
+  '3. Usá exactamente este formato separado por barras verticales "|":',
+  'CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA',
+  '4. Valores permitidos en TIPO: VENTA A CREDITO, VENTA CONTADO, ABONO / PAGO, PEDIDO.',
+  '5. Valores permitidos en PAGO: EFECTIVO, TRANSFERENCIA, CUENTA CORRIENTE, ENCARGO.',
+  '6. En MONTO poné solo el número (sin texto extra). En PRODUCTOS usá cantidad + nombre (ej: 2x Capa negra, 1x VGR V-001) o dejá vacío si es ABONO / PAGO.',
+  '7. Si una venta no tiene nombre de cliente, escribí: Consumidor Final.',
+  '8. ORDEN NUMÉRICO OBLIGATORIO DE IMÁGENES: Si la serie de imágenes enviadas tiene nombres con un número en orden (por ejemplo, todas llamadas con el mismo número base como 1, 1(1), 1(2), 1(3)... o 2, 2(1), 2(2)...), procesalas y ordená el resultado exactamente en ese orden.',
+  '9. El archivo que tiene el número solo sin paréntesis (ej: 1) siempre es el PRIMERO de la secuencia; luego le sigue 1(1) (segundo), 1(2) (tercero), 1(3) (cuarto), y así sucesivamente. Nunca mezcles ni alteres el orden cronológico/secuencial de esa serie.',
+  'Ejemplo de salida:',
+  'Barbería Diego | ABONO / PAGO | | 20000 | TRANSFERENCIA | Saldo anterior',
+  'Barbería Diego | PEDIDO | 2x Capa negra | 10000 | ENCARGO | Llevar el jueves'
+].join('\n');
+
+function getCustomIaImagePrompt() {
+  try {
+    const stored = localStorage.getItem(IA_IMAGE_PROMPT_STORAGE_KEY);
+    if (stored && stored.trim()) return stored;
+  } catch (e) {
+    console.warn('No se pudo leer el prompt personalizado de localStorage:', e);
+  }
+  if (typeof config === 'object' && config && typeof config.iaImagePrompt === 'string' && config.iaImagePrompt.trim()) {
+    return config.iaImagePrompt;
+  }
+  return '';
+}
+
+function getActiveIaImagePrompt() {
+  return getCustomIaImagePrompt() || DEFAULT_IA_IMAGE_PROMPT;
+}
+
+function updateIaPromptStatusUi() {
+  const badge = document.getElementById('ia-prompt-status-badge');
+  if (!badge) return;
+  const hasCustom = Boolean(getCustomIaImagePrompt());
+  badge.className = hasCustom ? 'kpi-badge badge-amber' : 'kpi-badge badge-blue';
+  badge.textContent = hasCustom ? '✏️ Prompt personalizado activo' : 'Prompt original activo';
+}
+
 function openIaGuideModal() {
   const modal = document.getElementById('ia-guide-prompt-modal');
   if (!modal) return;
   const btn = document.getElementById('btn-copy-ia-image-prompt');
   if (btn) btn.textContent = '📋 Copiar Prompt para Imágenes';
+  const pinPanel = document.getElementById('ia-prompt-pin-panel');
+  const editorPanel = document.getElementById('ia-prompt-editor-panel');
+  const pinInput = document.getElementById('ia-prompt-pin-input');
+  const pinErr = document.getElementById('ia-prompt-pin-error');
+  if (pinPanel) pinPanel.style.display = 'none';
+  if (editorPanel) editorPanel.style.display = 'none';
+  if (pinInput) pinInput.value = '';
+  if (pinErr) pinErr.style.display = 'none';
+  updateIaPromptStatusUi();
   modal.style.display = 'flex';
 }
 
+function toggleIaPromptPinPanel() {
+  const pinPanel = document.getElementById('ia-prompt-pin-panel');
+  const editorPanel = document.getElementById('ia-prompt-editor-panel');
+  const pinInput = document.getElementById('ia-prompt-pin-input');
+  const pinErr = document.getElementById('ia-prompt-pin-error');
+  if (!pinPanel) return;
+
+  if (editorPanel && editorPanel.style.display !== 'none') {
+    editorPanel.style.display = 'none';
+    return;
+  }
+
+  const willShow = pinPanel.style.display === 'none';
+  pinPanel.style.display = willShow ? 'flex' : 'none';
+  if (pinErr) pinErr.style.display = 'none';
+  if (pinInput) {
+    pinInput.value = '';
+    if (willShow) setTimeout(() => pinInput.focus(), 40);
+  }
+}
+
+function cancelIaPromptPin() {
+  const pinPanel = document.getElementById('ia-prompt-pin-panel');
+  const pinInput = document.getElementById('ia-prompt-pin-input');
+  const pinErr = document.getElementById('ia-prompt-pin-error');
+  if (pinPanel) pinPanel.style.display = 'none';
+  if (pinInput) pinInput.value = '';
+  if (pinErr) pinErr.style.display = 'none';
+}
+
+function verifyIaPromptPin() {
+  const pinInput = document.getElementById('ia-prompt-pin-input');
+  const pinErr = document.getElementById('ia-prompt-pin-error');
+  const pinPanel = document.getElementById('ia-prompt-pin-panel');
+  const editorPanel = document.getElementById('ia-prompt-editor-panel');
+  const textarea = document.getElementById('ia-prompt-editor-textarea');
+  const entered = String(pinInput?.value || '').trim();
+  const expected = String((typeof config === 'object' && config && config.pin) ? config.pin : '1234').trim();
+
+  if (entered !== expected) {
+    if (pinErr) {
+      pinErr.textContent = 'Clave incorrecta. No se abrió la edición del prompt.';
+      pinErr.style.display = 'block';
+    }
+    if (pinInput) {
+      pinInput.value = '';
+      pinInput.focus();
+    }
+    showToast('🔒 Clave incorrecta');
+    return;
+  }
+
+  if (pinErr) pinErr.style.display = 'none';
+  if (pinPanel) pinPanel.style.display = 'none';
+  if (pinInput) pinInput.value = '';
+  if (textarea) textarea.value = getActiveIaImagePrompt();
+  if (editorPanel) {
+    editorPanel.style.display = 'flex';
+    if (textarea) setTimeout(() => textarea.focus(), 40);
+  }
+}
+
+function saveIaImagePrompt() {
+  const textarea = document.getElementById('ia-prompt-editor-textarea');
+  const editorPanel = document.getElementById('ia-prompt-editor-panel');
+  const nextPrompt = String(textarea?.value || '').trim();
+  if (!nextPrompt) {
+    showToast('El prompt no puede estar vacío');
+    if (textarea) textarea.focus();
+    return;
+  }
+  try {
+    localStorage.setItem(IA_IMAGE_PROMPT_STORAGE_KEY, nextPrompt);
+  } catch (e) {
+    console.warn('No se pudo guardar el prompt en localStorage:', e);
+  }
+  if (typeof config === 'object' && config) {
+    config.iaImagePrompt = nextPrompt;
+    if (typeof saveConfigLocal === 'function') saveConfigLocal();
+  }
+  if (editorPanel) editorPanel.style.display = 'none';
+  updateIaPromptStatusUi();
+  showToast('✅ Prompt personalizado guardado');
+}
+
+function restoreDefaultIaImagePrompt() {
+  const textarea = document.getElementById('ia-prompt-editor-textarea');
+  try {
+    localStorage.removeItem(IA_IMAGE_PROMPT_STORAGE_KEY);
+  } catch (e) {
+    console.warn('No se pudo limpiar el prompt de localStorage:', e);
+  }
+  if (typeof config === 'object' && config) {
+    delete config.iaImagePrompt;
+    if (typeof saveConfigLocal === 'function') saveConfigLocal();
+  }
+  if (textarea) textarea.value = DEFAULT_IA_IMAGE_PROMPT;
+  updateIaPromptStatusUi();
+  showToast('↩️ Prompt original restaurado');
+}
+
+function cancelIaPromptEdit() {
+  const editorPanel = document.getElementById('ia-prompt-editor-panel');
+  if (editorPanel) editorPanel.style.display = 'none';
+}
+
 function copyIaImagePrompt() {
-  const promptText = [
-    'Analizá estas imágenes/capturas de ventas, cobros y pedidos de barbería y devolveme SOLO la lista limpia para pegar en mi sistema.',
-    'REGLAS ESTRICTAS:',
-    '1. 1 línea = 1 operación independiente. Si un mismo cliente hizo dos cosas (por ejemplo: pagó una deuda y pidió productos, o compró al contado y a crédito), ponelo en DOS renglones separados.',
-    '2. NO hagas saltos de línea dentro de una misma operación ni agregues títulos, resúmenes, totales ni texto extra.',
-    '3. Usá exactamente este formato separado por barras verticales "|":',
-    'CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA',
-    '4. Valores permitidos en TIPO: VENTA A CREDITO, VENTA CONTADO, ABONO / PAGO, PEDIDO.',
-    '5. Valores permitidos en PAGO: EFECTIVO, TRANSFERENCIA, CUENTA CORRIENTE, ENCARGO.',
-    '6. En MONTO poné solo el número (sin texto extra). En PRODUCTOS usá cantidad + nombre (ej: 2x Capa negra, 1x VGR V-001) o dejá vacío si es ABONO / PAGO.',
-    '7. Si una venta no tiene nombre de cliente, escribí: Consumidor Final.',
-    'Ejemplo de salida:',
-    'Barbería Diego | ABONO / PAGO | | 20000 | TRANSFERENCIA | Saldo anterior',
-    'Barbería Diego | PEDIDO | 2x Capa negra | 10000 | ENCARGO | Llevar el jueves'
-  ].join('\n');
+  const promptText = getActiveIaImagePrompt();
 
   const btn = document.getElementById('btn-copy-ia-image-prompt');
   const markCopied = () => {
