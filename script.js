@@ -10136,7 +10136,8 @@ function validateBatchOperations(ops = pendingBatchOps) {
         creditCheck,
         primaryFocusKind: primaryFocusKind || 'product',
         hasProductIssue,
-        hasUnlinkedProductText
+        hasUnlinkedProductText,
+        onlyUnlinkedProductWarning: Boolean(hasUnlinkedProductText && reasons.length === 1)
       });
     } else {
       validOps.push(op);
@@ -10171,6 +10172,48 @@ function toggleBatchUnlinkedProduct(uid, allow) {
     : 'Se volvió a exigir vincular el producto del stock en esta fila');
 }
 
+function allowAllUnlinkedProductBatchOps() {
+  const report = validateBatchOperations(pendingBatchOps);
+  const targets = report.issues.filter(iss => iss.onlyUnlinkedProductWarning);
+  if (!targets.length) {
+    showToast('No hay filas pendientes que solo tengan falta de vínculo con stock');
+    return;
+  }
+
+  let changedCount = 0;
+  targets.forEach(iss => {
+    const op = pendingBatchOps.find(x => x._uid === iss.uid);
+    if (op && !op.allowUnlinkedProduct) {
+      op.allowUnlinkedProduct = true;
+      changedCount++;
+      syncBatchUnlinkedChipUI(iss.uid);
+    }
+  });
+
+  const nextReport = validateBatchOperations(pendingBatchOps);
+  if (nextReport.issues.length) {
+    applyBatchValidationUI(nextReport);
+    showToast(`✓ ${changedCount} fila(s) marcadas sin vincular. Quedaron ${nextReport.issues.length} con otros datos por revisar.`);
+  } else {
+    lastBatchValidationReport = null;
+    clearBatchValidationHighlights();
+    showToast(`✓ ${changedCount} fila(s) marcadas sin vincular. ¡Ya podés confirmar y guardar todo el lote!`);
+  }
+}
+
+async function saveBatchAllowingUnlinkedProducts() {
+  const report = validateBatchOperations(pendingBatchOps);
+  const targets = report.issues.filter(iss => iss.onlyUnlinkedProductWarning);
+  targets.forEach(iss => {
+    const op = pendingBatchOps.find(x => x._uid === iss.uid);
+    if (op) {
+      op.allowUnlinkedProduct = true;
+      syncBatchUnlinkedChipUI(iss.uid);
+    }
+  });
+  await saveAllBatchOperations();
+}
+
 function refreshBatchValidationIfActive() {
   if (!lastBatchValidationReport) return;
   const report = validateBatchOperations(pendingBatchOps);
@@ -10187,6 +10230,7 @@ function clearBatchValidationHighlights() {
   if (banner) {
     banner.style.display = 'none';
     banner.innerHTML = '';
+    banner.classList.remove('is-soft-warning');
   }
   const listEl = document.getElementById('batch-cards-list');
   if (listEl && typeof listEl.querySelectorAll === 'function') {
@@ -10250,6 +10294,9 @@ function applyBatchValidationUI(report) {
     const errCount = report.issues.length;
     const validCount = report.validOps.length;
     const firstIssue = report.issues[0];
+    const onlyUnlinkedIssues = report.issues.filter(i => i.onlyUnlinkedProductWarning);
+    const onlyUnlinkedCount = onlyUnlinkedIssues.length;
+    const allIssuesAreUnlinkedOnly = onlyUnlinkedCount > 0 && onlyUnlinkedCount === errCount;
     const itemsHtml = report.issues.map(iss => {
       const inlineBtns = [];
       if (iss.hasProductIssue) {
@@ -10272,16 +10319,22 @@ function applyBatchValidationUI(report) {
       `;
     }).join('');
 
+    banner.classList.toggle('is-soft-warning', allIssuesAreUnlinkedOnly);
     banner.style.display = 'flex';
     banner.innerHTML = `
       <div class="batch-val-head">
-        <strong>⚠️ ${errCount} operación(es) con problemas — revisá antes de guardar</strong>
-        <span class="batch-val-count-meta">${validCount} lista(s) · ${errCount} incompleta(s)</span>
+        <strong>${allIssuesAreUnlinkedOnly
+          ? `ℹ️ ${errCount} operación(es) tienen texto manual sin vincular al stock — podés vincularlas o guardarlas así`
+          : `⚠️ ${errCount} operación(es) con problemas — revisá antes de guardar`}</strong>
+        <span class="batch-val-count-meta">${validCount} lista(s) · ${errCount} ${allIssuesAreUnlinkedOnly ? 'sin vincular' : 'incompleta(s)'}</span>
       </div>
       <ul class="batch-val-list">${itemsHtml}</ul>
       <div class="batch-val-actions">
+        ${onlyUnlinkedCount > 0 ? `<button type="button" class="btn-sm batch-btn-allow-all" onclick="allowAllUnlinkedProductBatchOps()">✓ Marcar todas sin vincular (${onlyUnlinkedCount})</button>` : ''}
+        ${allIssuesAreUnlinkedOnly
+          ? `<button type="button" class="btn-primary btn-sm" onclick="saveBatchAllowingUnlinkedProducts()">💾 Guardar igual con texto manual (${pendingBatchOps.length})</button>`
+          : (validCount > 0 ? `<button type="button" class="btn-primary btn-sm" onclick="saveValidBatchOperationsOnly()">💾 Guardar solo las válidas (${validCount}) y dejar pendientes (${errCount})</button>` : '')}
         <button type="button" class="btn-ghost btn-sm" onclick="scrollToBatchOpByUid('${escapeAttr(firstIssue.uid)}', '${escapeAttr(firstIssue.primaryFocusKind)}')">🎯 Ir a la primera incompleta</button>
-        ${validCount > 0 ? `<button type="button" class="btn-primary btn-sm" onclick="saveValidBatchOperationsOnly()">💾 Guardar solo las válidas (${validCount}) y dejar pendientes (${errCount})</button>` : ''}
       </div>
     `;
   }
@@ -10375,6 +10428,8 @@ function persistBatchOpsList(opsToSave) {
     const opDet = String(op.detalle || '').trim();
     const opObs = String(op.obs || '').trim();
 
+    const safeTotal = Math.max(0, Number(op.totalCalculado) || 0);
+
     if (normOpTipo === 'TAREA') {
       db.tasks.unshift({
         id: 'TSK-' + opTs,
@@ -10401,12 +10456,12 @@ function persistBatchOpsList(opsToSave) {
         marca: normalizeOrderBrand(op.marca || 'AUTO', { items: itemsArr, detalleManual: batchOrderDetail, notas: opObs || op.notas || '' }),
         items: itemsArr,
         detalleManual: batchOrderDetail,
-        totalEstimado: op.totalCalculado,
-        sena: Number(op.sena) || 0,
+        totalEstimado: safeTotal,
+        sena: Math.max(0, Number(op.sena) || 0),
         estado: 'PENDIENTE',
         stockDeducted: false,
         notas: opObs || opDet || op.notas || ''
-      }, itemsArr, op.totalCalculado, 'PEDIDO'));
+      }, itemsArr, safeTotal, 'PEDIDO'));
     } else {
       if (itemsArr.length && normOpTipo !== 'ABONO / PAGO') {
         itemsArr.forEach(item => {
@@ -10426,8 +10481,8 @@ function persistBatchOpsList(opsToSave) {
       const prevDebt = matchedBatchCli ? getClientBalance(matchedBatchCli) : 0;
 
       if (normOpTipo === 'ABONO / PAGO') {
-        const applied = Math.min(op.totalCalculado, prevDebt);
-        const sobrante = Math.max(0, op.totalCalculado - prevDebt);
+        const applied = Math.min(safeTotal, prevDebt);
+        const sobrante = Math.max(0, safeTotal - prevDebt);
         totalSobrante += sobrante;
         if (applied > 0) {
           db.movs.push({
@@ -10456,14 +10511,14 @@ function persistBatchOpsList(opsToSave) {
           tipo: normOpTipo,
           detalle: detalleText,
           medio: op.medio || 'EFECTIVO',
-          monto: op.totalCalculado,
+          monto: safeTotal,
           items: itemsArr,
           obs: opObs
-        }, itemsArr, op.totalCalculado, normOpTipo));
+        }, itemsArr, safeTotal, normOpTipo));
 
         const abonoParcialVal = Math.max(0, Number(op.abonoParcial) || 0);
         if ((normOpTipo === 'VENTA A CREDITO' || normOpTipo === 'VENTA CONTADO') && abonoParcialVal > 0 && !isAnonymousClientName(finalBarberia)) {
-          const baseAvailable = normOpTipo === 'VENTA A CREDITO' ? (prevDebt + op.totalCalculado) : prevDebt;
+          const baseAvailable = normOpTipo === 'VENTA A CREDITO' ? (prevDebt + safeTotal) : prevDebt;
           const appliedAbono = Math.min(abonoParcialVal, baseAvailable);
           const sobrante = Math.max(0, abonoParcialVal - baseAvailable);
           totalSobrante += sobrante;
@@ -10538,7 +10593,10 @@ async function saveAllBatchOperations() {
       return;
     }
     const first = report.issues[0];
-    showToast(`⚠️ ${report.issues.length} operación(es) con problemas (primera: Fila #${first.rowNum} · ${first.reasons[0]})`);
+    const allUnlinkedOnly = report.issues.every(i => i.onlyUnlinkedProductWarning);
+    showToast(allUnlinkedOnly
+      ? `ℹ️ ${report.issues.length} fila(s) con texto manual sin vincular. Podés tocar "Marcar todas sin vincular" o "Guardar igual con texto manual".`
+      : `⚠️ ${report.issues.length} operación(es) con problemas (primera: Fila #${first.rowNum} · ${first.reasons[0]})`);
     const banner = document.getElementById('batch-validation-banner');
     if (banner && typeof banner.scrollIntoView === 'function') {
       banner.scrollIntoView({ behavior: 'smooth', block: 'nearest' });

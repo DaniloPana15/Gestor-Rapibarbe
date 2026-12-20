@@ -4665,6 +4665,32 @@ input:focus, select:focus, textarea:focus {
   color: #fee2e2;
 }
 
+.batch-validation-banner.is-soft-warning {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.52);
+  color: #fef3c7;
+}
+
+.batch-validation-banner.is-soft-warning .batch-val-count-meta {
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
+.batch-btn-allow-all {
+  background: rgba(16, 185, 129, 0.2);
+  border: 1px solid rgba(52, 211, 153, 0.65);
+  color: #a7f3d0;
+  font-weight: 700;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.batch-btn-allow-all:hover {
+  background: rgba(16, 185, 129, 0.32);
+  border-color: rgba(110, 231, 183, 0.95);
+}
+
 .batch-val-head {
   display: flex;
   align-items: center;
