@@ -9424,12 +9424,18 @@ function addBatchOpProduct(uid, forcedCodigo = null) {
   else op.resolvedItems.push({ codigo: prod.codigo, producto: prod.producto, qty, precio: Math.max(0, Number(prod.venta) || 0) });
 
   const searchEl = document.getElementById(inputId);
-  if (searchEl) searchEl.value = '';
+  if (searchEl) {
+    searchEl.value = '';
+    searchEl.classList.remove('is-batch-field-highlight');
+  }
+  op.allowUnlinkedProduct = false;
   if (qtyEl) qtyEl.value = 1;
   updateOpProductEditBtn(inputId, `batch-edit-prod-${uid}`);
   hideSuggestionBox(`batch-prod-sug-${uid}`);
   renderBatchOpItemsList(uid);
   syncBatchOpTotalsFromItems(uid);
+  syncBatchUnlinkedChipUI(uid);
+  refreshBatchValidationIfActive();
 }
 
 function removeBatchOpProduct(uid, idx) {
@@ -9520,6 +9526,7 @@ function updateBatchGroupClientValue(groupId, value) {
     }
   });
   updateBatchGroupClientUI(groupId);
+  refreshBatchValidationIfActive();
 }
 
 function selectBatchGroupClient(groupId, composite) {
@@ -9534,6 +9541,7 @@ function selectBatchGroupClient(groupId, composite) {
   if (inp) inp.value = composite;
   updateBatchGroupClientUI(groupId);
   hideSuggestionBox(`batch-group-${groupId}-suggestions`);
+  refreshBatchValidationIfActive();
 }
 
 function fillBatchGroupConsumidorFinal(groupId) {
@@ -9674,6 +9682,9 @@ function updateBatchItemField(uid, field, value) {
   }
 
   updateBatchCardUI(uid);
+  if (field === 'tipo' || field === 'totalCalculado' || field === 'detalle' || field === 'obs') {
+    refreshBatchValidationIfActive();
+  }
 }
 
 function selectBatchItemClient(uid, composite) {
@@ -9772,8 +9783,14 @@ function renderBatchReview(ops) {
       detalle: detText,
       obs: obsText,
       notas: detText || obsText,
+      allowUnlinkedProduct: Boolean(op.allowUnlinkedProduct),
       totalCalculado: total
     };
+  });
+
+  const globalRowNumByUid = new Map();
+  pendingBatchOps.forEach((op, idx) => {
+    globalRowNumByUid.set(op._uid, idx + 1);
   });
 
   // Agrupar operaciones manteniendo el orden de aparición
@@ -9827,6 +9844,7 @@ function renderBatchReview(ops) {
               <div class="batch-subops-stack">
                 ${grp.ops.map((op, subIdx) => {
                   const uid = op._uid;
+                  const globalRowNum = globalRowNumByUid.get(uid) || (subIdx + 1);
                   const isTask = op.tipo === 'TAREA';
                   const isOrder = op.tipo === 'PEDIDO';
                   const isAbono = op.tipo === 'ABONO / PAGO';
@@ -9837,11 +9855,12 @@ function renderBatchReview(ops) {
                   const deuda = opMatched ? getClientBalance(opMatched) : 0;
                   const balHtml = getBatchBalanceStripHtml(op);
                   const pHtml = getBatchProfitStripHtml(op);
+                  const showUnlinkedChip = Boolean(op.allowUnlinkedProduct && !(op.resolvedItems || []).length && showPicker);
 
                   return `
                     <div class="batch-subop-card" data-batch-uid="${uid}">
                       <div class="batch-subop-head">
-                        <span class="batch-subop-num">#${subIdx + 1}</span>
+                        <span class="batch-subop-num" title="Operación #${subIdx + 1} de este cliente · Fila global #${globalRowNum} del lote">Op. #${subIdx + 1} · Fila global #${globalRowNum}</span>
                         <select onchange="updateBatchItemField('${uid}', 'tipo', this.value)" class="batch-subop-type-select">
                           <option value="VENTA A CREDITO" ${op.tipo === 'VENTA A CREDITO' ? 'selected' : ''}>📝 VENTA A CRÉDITO</option>
                           <option value="VENTA CONTADO" ${op.tipo === 'VENTA CONTADO' ? 'selected' : ''}>✅ VENTA DE CONTADO</option>
@@ -9896,6 +9915,10 @@ function renderBatchReview(ops) {
                         <input type="text" id="batch-card-${uid}-obs" value="${escapeAttr(op.obs || '')}" placeholder="Nota (opcional)" oninput="updateBatchItemField('${uid}', 'obs', this.value)" style="padding:5px 8px; font-size:11.5px;" />
                       </div>
 
+                      <div id="batch-card-${uid}-unlinked-chip" class="batch-unlinked-chip" style="${showUnlinkedChip ? 'display:flex;' : 'display:none;'}">
+                        <span>✓ Se guardará con texto manual (sin vincular al stock)</span>
+                        <button type="button" class="btn-link-inline" onclick="toggleBatchUnlinkedProduct('${uid}', false)">Deshacer</button>
+                      </div>
                       <div id="batch-card-${uid}-balance" class="batch-balance-strip" style="${balHtml ? 'display:block;' : 'display:none;'}">${balHtml}</div>
                       <div id="batch-card-${uid}-profit" style="${pHtml ? 'display:block;' : 'display:none;'}">${pHtml}</div>
                       <div id="batch-card-${uid}-error" class="batch-subop-error-strip" style="display:none;"></div>
@@ -9989,7 +10012,8 @@ function validateBatchOperations(ops = pendingBatchOps) {
     const rowNum = idx + 1;
     const normOpTipo = normalizeOpType(op.tipo);
     const rawCli = String(op.cliente || '').trim();
-    const isAnon = !rawCli || isAnonymousClientName(rawCli);
+    const isAnonText = Boolean(rawCli) && isAnonymousClientName(rawCli);
+    const isAnon = !rawCli || isAnonText;
     const itemsArr = Array.isArray(op.resolvedItems) ? op.resolvedItems : [];
     const opDet = String(op.detalle || '').trim();
     const opObs = String(op.obs || '').trim();
@@ -9997,14 +10021,26 @@ function validateBatchOperations(ops = pendingBatchOps) {
     const reasons = [];
     let severity = 'warning';
     let creditCheck = null;
+    let primaryFocusKind = '';
+    let hasProductIssue = false;
+    let hasUnlinkedProductText = false;
 
     // 1. Validar cliente
     let matchedCli = null;
     let compKey = rawCli;
     if (normOpTipo === 'VENTA A CREDITO' || normOpTipo === 'ABONO / PAGO' || normOpTipo === 'PEDIDO') {
       if (isAnon) {
-        reasons.push('falta elegir cliente');
+        if (isAnonText) {
+          reasons.push(
+            normOpTipo === 'ABONO / PAGO'
+              ? 'Elegí un cliente real (no se puede registrar un abono a Consumidor Final)'
+              : 'Elegí un cliente real (no se puede fiar ni hacer pedido a Consumidor Final)'
+          );
+        } else {
+          reasons.push('falta elegir cliente');
+        }
         severity = 'error';
+        if (!primaryFocusKind) primaryFocusKind = 'client';
       } else {
         let b1 = rawCli, b2 = '';
         if (rawCli.includes('|')) {
@@ -10022,6 +10058,7 @@ function validateBatchOperations(ops = pendingBatchOps) {
         matchedCli = findClientByComposite(compKey);
         if (!matchedCli) {
           reasons.push('falta vincular cliente (o crealo con + Crear cliente)');
+          if (!primaryFocusKind) primaryFocusKind = 'client';
         }
       }
     } else if (normOpTipo === 'VENTA CONTADO' && !isAnon) {
@@ -10029,6 +10066,7 @@ function validateBatchOperations(ops = pendingBatchOps) {
       matchedCli = liveBatchInfo.matched || findClientByComposite(rawCli);
       if (!matchedCli) {
         reasons.push('falta vincular cliente (o marcá Mostrador)');
+        if (!primaryFocusKind) primaryFocusKind = 'client';
       }
     }
 
@@ -10038,14 +10076,20 @@ function validateBatchOperations(ops = pendingBatchOps) {
         if (!opDet) {
           reasons.push('falta vincular producto');
           severity = 'error';
-        } else {
+          hasProductIssue = true;
+          if (!primaryFocusKind) primaryFocusKind = 'product';
+        } else if (!op.allowUnlinkedProduct) {
           reasons.push('falta vincular producto del stock');
+          hasProductIssue = true;
+          hasUnlinkedProductText = true;
+          if (!primaryFocusKind) primaryFocusKind = 'product';
         }
       }
     } else if (normOpTipo === 'TAREA') {
       if (!opDet && !opObs && !String(op.notas || '').trim()) {
         reasons.push('falta detalle de la tarea');
         severity = 'error';
+        if (!primaryFocusKind) primaryFocusKind = 'detalle';
       }
     }
 
@@ -10053,6 +10097,7 @@ function validateBatchOperations(ops = pendingBatchOps) {
     if (normOpTipo !== 'TAREA' && opMonto <= 0) {
       reasons.push('falta monto');
       severity = 'error';
+      if (!primaryFocusKind) primaryFocusKind = 'monto';
     }
 
     // 4. Validar tope de crédito acumulado (solo si el cliente está vinculado y tiene monto)
@@ -10071,6 +10116,7 @@ function validateBatchOperations(ops = pendingBatchOps) {
         creditBlocks.push(check);
         reasons.push(`supera tope Nivel ${check.tier.label} por ${fmtMoney(check.exceso)}`);
         severity = 'error';
+        if (!primaryFocusKind) primaryFocusKind = 'credit';
       } else {
         runningExtraDebt.set(clientMapKey, extraDebt + opMonto);
       }
@@ -10087,7 +10133,10 @@ function validateBatchOperations(ops = pendingBatchOps) {
         tipoLabel: getOpTypeLabel(normOpTipo),
         reasons,
         severity,
-        creditCheck
+        creditCheck,
+        primaryFocusKind: primaryFocusKind || 'product',
+        hasProductIssue,
+        hasUnlinkedProductText
       });
     } else {
       validOps.push(op);
@@ -10095,6 +10144,42 @@ function validateBatchOperations(ops = pendingBatchOps) {
   });
 
   return { validOps, issues, invalidUidSet, invalidGroupSet, creditBlocks };
+}
+
+function syncBatchUnlinkedChipUI(uid) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  const chip = document.getElementById(`batch-card-${uid}-unlinked-chip`);
+  if (!chip || !op) return;
+  const show = Boolean(op.allowUnlinkedProduct && !(op.resolvedItems || []).length && op.tipo !== 'TAREA' && op.tipo !== 'ABONO / PAGO');
+  chip.style.display = show ? 'flex' : 'none';
+}
+
+function toggleBatchUnlinkedProduct(uid, allow) {
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  if (!op) return;
+  op.allowUnlinkedProduct = Boolean(allow);
+  syncBatchUnlinkedChipUI(uid);
+  const report = validateBatchOperations(pendingBatchOps);
+  if (report.issues.length) {
+    applyBatchValidationUI(report);
+  } else {
+    lastBatchValidationReport = null;
+    clearBatchValidationHighlights();
+  }
+  showToast(allow
+    ? '✓ Esta fila se guardará con su texto manual (sin vincular al stock)'
+    : 'Se volvió a exigir vincular el producto del stock en esta fila');
+}
+
+function refreshBatchValidationIfActive() {
+  if (!lastBatchValidationReport) return;
+  const report = validateBatchOperations(pendingBatchOps);
+  if (report.issues.length) {
+    applyBatchValidationUI(report);
+  } else {
+    lastBatchValidationReport = null;
+    clearBatchValidationHighlights();
+  }
 }
 
 function clearBatchValidationHighlights() {
@@ -10113,7 +10198,10 @@ function clearBatchValidationHighlights() {
     });
     listEl.querySelectorAll('.batch-subop-error-strip').forEach(el => {
       el.style.display = 'none';
-      el.textContent = '';
+      el.innerHTML = '';
+    });
+    listEl.querySelectorAll('.is-batch-field-highlight').forEach(el => {
+      el.classList.remove('is-batch-field-highlight');
     });
   }
 }
@@ -10127,9 +10215,23 @@ function applyBatchValidationUI(report) {
   report.issues.forEach(issue => {
     const errStrip = document.getElementById(`batch-card-${issue.uid}-error`);
     if (errStrip) {
-      errStrip.textContent = `⚠️ Fila #${issue.rowNum}: ${issue.reasons.join(' · ')}`;
+      const stripBtns = [];
+      if (issue.hasProductIssue) {
+        stripBtns.push(`<button type="button" class="batch-mini-action-btn" onclick="scrollToBatchOpByUid('${escapeAttr(issue.uid)}', 'product')">🔎 Buscar producto</button>`);
+      }
+      if (issue.hasUnlinkedProductText) {
+        stripBtns.push(`<button type="button" class="batch-mini-action-btn is-allow" onclick="toggleBatchUnlinkedProduct('${escapeAttr(issue.uid)}', true)">✓ Guardar sin vincular</button>`);
+      }
       errStrip.className = `batch-subop-error-strip ${issue.severity === 'error' ? 'is-error' : 'is-warning'}`;
-      errStrip.style.display = 'block';
+      errStrip.innerHTML = `
+        <span class="batch-strip-msg">⚠️ Fila global #${issue.rowNum}: ${escapeAttr(issue.reasons.join(' · '))}</span>
+        ${stripBtns.length ? `<span class="batch-strip-actions">${stripBtns.join('')}</span>` : ''}
+      `;
+      errStrip.style.display = 'flex';
+    }
+    if (issue.hasProductIssue) {
+      const prodInp = document.getElementById(`batch-prod-${issue.uid}`);
+      if (prodInp) prodInp.classList.add('is-batch-field-highlight');
     }
     if (listEl && typeof listEl.querySelector === 'function') {
       const cardEl = listEl.querySelector(`[data-batch-uid="${issue.uid}"]`);
@@ -10148,13 +10250,27 @@ function applyBatchValidationUI(report) {
     const errCount = report.issues.length;
     const validCount = report.validOps.length;
     const firstIssue = report.issues[0];
-    const itemsHtml = report.issues.map(iss => `
-      <li class="batch-val-item ${iss.severity === 'error' ? 'is-error' : 'is-warning'}" onclick="scrollToBatchOpByUid('${escapeAttr(iss.uid)}')">
-        <strong>Fila #${iss.rowNum}</strong> · <span>${escapeAttr(iss.clienteLabel)}</span>
-        <span class="batch-val-type">(${escapeAttr(iss.tipoLabel)})</span>:
-        <span class="batch-val-reason">${escapeAttr(iss.reasons.join(', '))}</span>
-      </li>
-    `).join('');
+    const itemsHtml = report.issues.map(iss => {
+      const inlineBtns = [];
+      if (iss.hasProductIssue) {
+        inlineBtns.push(`<button type="button" class="batch-mini-action-btn" onclick="event.stopPropagation(); scrollToBatchOpByUid('${escapeAttr(iss.uid)}', 'product')">🔎 Producto</button>`);
+      }
+      if (iss.hasUnlinkedProductText) {
+        inlineBtns.push(`<button type="button" class="batch-mini-action-btn is-allow" onclick="event.stopPropagation(); toggleBatchUnlinkedProduct('${escapeAttr(iss.uid)}', true)">✓ Sin vincular</button>`);
+      }
+      return `
+        <li class="batch-val-item ${iss.severity === 'error' ? 'is-error' : 'is-warning'}" onclick="scrollToBatchOpByUid('${escapeAttr(iss.uid)}', '${escapeAttr(iss.primaryFocusKind)}')">
+          <div class="batch-val-item-row">
+            <span>
+              <strong>Fila #${iss.rowNum}</strong> · <span>${escapeAttr(iss.clienteLabel)}</span>
+              <span class="batch-val-type">(${escapeAttr(iss.tipoLabel)})</span>:
+              <span class="batch-val-reason">${escapeAttr(iss.reasons.join(', '))}</span>
+            </span>
+            ${inlineBtns.length ? `<span class="batch-val-item-btns">${inlineBtns.join('')}</span>` : ''}
+          </div>
+        </li>
+      `;
+    }).join('');
 
     banner.style.display = 'flex';
     banner.innerHTML = `
@@ -10164,14 +10280,14 @@ function applyBatchValidationUI(report) {
       </div>
       <ul class="batch-val-list">${itemsHtml}</ul>
       <div class="batch-val-actions">
-        <button type="button" class="btn-ghost btn-sm" onclick="scrollToBatchOpByUid('${escapeAttr(firstIssue.uid)}')">🎯 Ir a la primera incompleta</button>
+        <button type="button" class="btn-ghost btn-sm" onclick="scrollToBatchOpByUid('${escapeAttr(firstIssue.uid)}', '${escapeAttr(firstIssue.primaryFocusKind)}')">🎯 Ir a la primera incompleta</button>
         ${validCount > 0 ? `<button type="button" class="btn-primary btn-sm" onclick="saveValidBatchOperationsOnly()">💾 Guardar solo las válidas (${validCount}) y dejar pendientes (${errCount})</button>` : ''}
       </div>
     `;
   }
 }
 
-function scrollToBatchOpByUid(uid) {
+function scrollToBatchOpByUid(uid, focusKind = '') {
   const listEl = document.getElementById('batch-cards-list');
   const cardEl = listEl && typeof listEl.querySelector === 'function'
     ? listEl.querySelector(`[data-batch-uid="${uid}"]`)
@@ -10187,19 +10303,42 @@ function scrollToBatchOpByUid(uid) {
   }
   const op = pendingBatchOps.find(x => x._uid === uid);
   if (op) {
-    const focusTarget =
-      document.getElementById(`batch-prod-${uid}`) ||
-      document.getElementById(`batch-group-${op._groupId}-cliente`) ||
-      document.getElementById(`batch-card-${uid}-monto`);
-    if (focusTarget && typeof focusTarget.focus === 'function') {
-      setTimeout(() => focusTarget.focus(), 180);
+    let focusTarget = null;
+    if (focusKind === 'product') {
+      focusTarget = document.getElementById(`batch-prod-${uid}`);
+    } else if (focusKind === 'client') {
+      focusTarget = document.getElementById(`batch-group-${op._groupId}-cliente`);
+    } else if (focusKind === 'monto') {
+      focusTarget = document.getElementById(`batch-card-${uid}-monto`);
+    } else if (focusKind === 'detalle') {
+      focusTarget = document.getElementById(`batch-card-${uid}-detalle`);
+    }
+    if (!focusTarget) {
+      focusTarget =
+        document.getElementById(`batch-prod-${uid}`) ||
+        document.getElementById(`batch-group-${op._groupId}-cliente`) ||
+        document.getElementById(`batch-card-${uid}-monto`);
+    }
+    if (focusTarget) {
+      focusTarget.classList.remove('is-batch-field-highlight');
+      void focusTarget.offsetWidth;
+      focusTarget.classList.add('is-batch-field-highlight');
+      if (typeof focusTarget.scrollIntoView === 'function') {
+        focusTarget.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      if (typeof focusTarget.focus === 'function') {
+        setTimeout(() => {
+          focusTarget.focus();
+          if (typeof focusTarget.select === 'function') focusTarget.select();
+        }, 180);
+      }
     }
   }
 }
 
 function scrollToFirstIncompleteBatchOp() {
-  const firstUid = lastBatchValidationReport?.issues?.[0]?.uid;
-  if (firstUid) scrollToBatchOpByUid(firstUid);
+  const firstIssue = lastBatchValidationReport?.issues?.[0];
+  if (firstIssue?.uid) scrollToBatchOpByUid(firstIssue.uid, firstIssue.primaryFocusKind || '');
 }
 
 function persistBatchOpsList(opsToSave) {
