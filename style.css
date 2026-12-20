@@ -4594,6 +4594,193 @@ input:focus, select:focus, textarea:focus {
   margin-top: 14px;
 }
 
+/* --- EDITOR RÁPIDO DE NIVEL DE CRÉDITO EN AVISO DE BLOQUEO --- */
+.credit-block-tier-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(59, 130, 246, 0.42);
+}
+
+.credit-block-tier-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  color: #e2e8f0;
+}
+
+.credit-block-tier-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.credit-block-tier-row select {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-weight: 700;
+}
+
+.credit-block-tier-row button {
+  flex: 0 1 auto;
+  white-space: nowrap;
+}
+
+.credit-block-tier-preview {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 7px 10px;
+  border-radius: 8px;
+  line-height: 1.35;
+}
+
+.credit-block-tier-preview.is-ok {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  color: #6ee7b7;
+}
+
+.credit-block-tier-preview.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+/* --- RESUMEN Y RESALTADO DE FILAS INCOMPLETAS EN LOTE --- */
+.batch-validation-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fee2e2;
+}
+
+.batch-val-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.8px;
+}
+
+.batch-val-count-meta {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  color: #fecaca;
+}
+
+.batch-val-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.batch-val-item {
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 6px;
+  transition: background 0.15s ease;
+}
+
+.batch-val-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.batch-val-item.is-warning {
+  color: #fde68a;
+}
+
+.batch-val-type {
+  opacity: 0.82;
+  font-size: 11.2px;
+}
+
+.batch-val-reason {
+  font-weight: 700;
+}
+
+.batch-val-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.batch-client-group.is-incomplete-client-group {
+  border-color: rgba(245, 158, 11, 0.65);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25);
+}
+
+.batch-subop-card.is-incomplete-error {
+  border-color: rgba(239, 68, 68, 0.85) !important;
+  background: rgba(127, 29, 29, 0.18) !important;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.25);
+}
+
+.batch-subop-card.is-incomplete-warning {
+  border-color: rgba(245, 158, 11, 0.85) !important;
+  background: rgba(120, 53, 15, 0.18) !important;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.22);
+}
+
+.batch-subop-error-strip {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 6px 9px;
+  border-radius: 8px;
+  line-height: 1.35;
+}
+
+.batch-subop-error-strip.is-error {
+  background: rgba(239, 68, 68, 0.2);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fecaca;
+}
+
+.batch-subop-error-strip.is-warning {
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+}
+
+@keyframes batchPulseHighlight {
+  0% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.75); }
+  50% { box-shadow: 0 0 0 8px rgba(248, 113, 113, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0); }
+}
+
+.batch-subop-card.is-incomplete-pulse {
+  animation: batchPulseHighlight 0.85s ease 2;
+}
+
+@media (max-width: 600px) {
+  .credit-block-tier-row > select,
+  .credit-block-tier-row > button,
+  .batch-val-actions > button {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+}
+
 /* =====================================================================
    FEATURE 2: COMBOS DINÁMICOS EN INVENTARIO
    ===================================================================== */

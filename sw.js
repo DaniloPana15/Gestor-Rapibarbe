@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'rapibarbe-pro-v7';
+const CACHE_VERSION = 'rapibarbe-pro-v8';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',

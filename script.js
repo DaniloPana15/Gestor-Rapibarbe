@@ -3427,6 +3427,7 @@ function checkCreditLimitForOperation({ client = null, rawCliente = '', tipo = '
     const message = `⛔ VENTA A CRÉDITO BLOQUEADA para ${clientLabel} (Nivel ${tier.label}). Deuda actual: ${fmtMoney(deudaActual)} · Tope del nivel: ${fmtMoney(tier.limit)} · Nuevo total: ${fmtMoney(nuevoTotal)} (se excede por ${fmtMoney(exceso)}). Solo puede comprar en modalidad "VENTA CONTADO" o abonar primero.`;
     return {
       blocked: true,
+      clientId: matched ? matched.id : '',
       clientLabel,
       tier,
       deudaActual,
@@ -3440,6 +3441,7 @@ function checkCreditLimitForOperation({ client = null, rawCliente = '', tipo = '
 
   return {
     blocked: false,
+    clientId: matched ? matched.id : '',
     clientLabel,
     tier,
     deudaActual,
@@ -3450,16 +3452,149 @@ function checkCreditLimitForOperation({ client = null, rawCliente = '', tipo = '
   };
 }
 
+let lastBlockedCreditCheck = null;
+
+function previewBlockedClientTierChange(tierKey) {
+  const previewEl = document.getElementById('credit-block-tier-preview');
+  const upgradeBtn = document.getElementById('credit-block-upgrade-btn');
+  if (!previewEl || !lastBlockedCreditCheck) return;
+  const meta = getClientTierMeta(tierKey);
+  const nuevoTotal = Math.max(0, Number(lastBlockedCreditCheck.nuevoTotal) || 0);
+  const currentKey = normalizeClientTier(lastBlockedCreditCheck.tier?.key || 'COBRE');
+  const willFit = nuevoTotal <= meta.limit;
+  const diff = Math.abs(nuevoTotal - meta.limit);
+
+  if (willFit) {
+    previewEl.className = 'credit-block-tier-preview is-ok';
+    previewEl.textContent = `✅ Con Nivel ${meta.label} (${fmtMoney(meta.limit)}) ya alcanza para guardar (quedan ${fmtMoney(diff)} disponibles).`;
+    if (upgradeBtn) upgradeBtn.textContent = '⬆️ Actualizar nivel y reintentar';
+  } else {
+    previewEl.className = 'credit-block-tier-preview is-warn';
+    previewEl.textContent = `⚠️ Con Nivel ${meta.label} (${fmtMoney(meta.limit)}) todavía se excede por ${fmtMoney(diff)}.`;
+    if (upgradeBtn) upgradeBtn.textContent = currentKey === meta.key ? 'Seleccioná un nivel mayor' : '⬆️ Actualizar nivel';
+  }
+}
+
+async function updateBlockedClientTierAndRetry() {
+  if (!lastBlockedCreditCheck) return;
+  const sel = document.getElementById('credit-block-tier-select');
+  const upgradeBtn = document.getElementById('credit-block-upgrade-btn');
+  const nextTierKey = normalizeClientTier(sel?.value || 'COBRE');
+  const nextTierMeta = getClientTierMeta(nextTierKey);
+
+  let client = null;
+  if (lastBlockedCreditCheck.clientId) {
+    client = (db.clients || []).find(c => c.id === lastBlockedCreditCheck.clientId) || null;
+  }
+  if (!client && lastBlockedCreditCheck.clientLabel) {
+    client = findClientByComposite(lastBlockedCreditCheck.clientLabel);
+  }
+  if (!client) {
+    showToast('No se encontró el cliente en la base local para actualizar su nivel');
+    return;
+  }
+
+  if (upgradeBtn) {
+    upgradeBtn.disabled = true;
+    upgradeBtn.textContent = '⏳ Actualizando...';
+  }
+
+  try {
+    client.categoria = nextTierKey;
+    client.updatedAt = Date.now();
+    rebuildMemoryIndexes(db);
+    await persistData();
+    if (typeof renderClients === 'function') renderClients();
+    if (typeof updateMovClientBalanceNotice === 'function') updateMovClientBalanceNotice();
+
+    const nuevoTotal = Math.max(0, Number(lastBlockedCreditCheck.nuevoTotal) || 0);
+    const updatedCheck = {
+      ...lastBlockedCreditCheck,
+      clientId: client.id,
+      tier: nextTierMeta,
+      tope: nextTierMeta.limit,
+      exceso: Math.max(0, nuevoTotal - nextTierMeta.limit),
+      blocked: nuevoTotal > nextTierMeta.limit
+    };
+    lastBlockedCreditCheck = updatedCheck;
+
+    if (nuevoTotal <= nextTierMeta.limit) {
+      const ctx = lastBlockedCreditContext;
+      closeModal('credit-block-modal');
+      showToast(`✅ Nivel de ${client.barberia} actualizado a ${nextTierMeta.label} (${fmtMoney(nextTierMeta.limit)})`);
+
+      if (ctx === 'batch') {
+        await saveAllBatchOperations();
+      } else if (ctx === 'quick-preview') {
+        await confirmQuickSinglePreview();
+      } else if (ctx === 'mov-form') {
+        hideMovClientAlert();
+        const movForm = document.getElementById('mov-form');
+        if (movForm && typeof movForm.requestSubmit === 'function') {
+          movForm.requestSubmit();
+        } else {
+          showToast('✅ Ya alcanza el tope. Tocá "Guardar Operación" para confirmar.');
+        }
+      } else if (ctx === 'edit-op') {
+        const editForm = document.getElementById('edit-op-form');
+        if (editForm && typeof editForm.requestSubmit === 'function') {
+          editForm.requestSubmit();
+        } else {
+          showToast('✅ Ya alcanza el tope. Guardá los cambios nuevamente.');
+        }
+      } else if (ctx === 'client-modal') {
+        const catEl = document.getElementById('cli-categoria');
+        if (catEl) catEl.value = nextTierKey;
+        showToast('✅ Nivel actualizado. Ya podés guardar la ficha del cliente.');
+      } else if (ctx === 'deuda-base' || ctx === 'client-inline-debt') {
+        showToast('✅ Nivel actualizado. Reintentá guardar el saldo.');
+      }
+    } else {
+      showCreditLimitBlockModal(updatedCheck, lastBlockedCreditContext);
+      showToast(`Nivel actualizado a ${nextTierMeta.label}, pero aún se excede por ${fmtMoney(updatedCheck.exceso)}`);
+    }
+  } finally {
+    if (upgradeBtn) {
+      upgradeBtn.disabled = false;
+      previewBlockedClientTierChange(nextTierKey);
+    }
+  }
+}
+
 function showCreditLimitBlockModal(check, sourceContext = '') {
   lastBlockedCreditContext = sourceContext || '';
+  lastBlockedCreditCheck = { ...check };
   const body = document.getElementById('credit-block-body');
   const modal = document.getElementById('credit-block-modal');
   const switchBtn = document.getElementById('credit-block-switch-contado-btn');
+  const tierEditor = document.getElementById('credit-block-tier-editor');
+  const tierSelect = document.getElementById('credit-block-tier-select');
 
   if (switchBtn) {
     switchBtn.style.display = (sourceContext === 'mov-form' || sourceContext === 'quick-preview' || sourceContext === 'edit-op')
       ? 'inline-flex'
       : 'none';
+  }
+
+  let matchedClient = null;
+  if (check.clientId) {
+    matchedClient = (db.clients || []).find(c => c.id === check.clientId) || null;
+  }
+  if (!matchedClient && check.clientLabel && !isAnonymousClientName(check.clientLabel)) {
+    matchedClient = findClientByComposite(check.clientLabel);
+    if (matchedClient) lastBlockedCreditCheck.clientId = matchedClient.id;
+  }
+
+  if (tierEditor) {
+    if (matchedClient) {
+      tierEditor.style.display = 'flex';
+      if (tierSelect) {
+        tierSelect.value = normalizeClientTier(matchedClient.categoria || check.tier?.key || 'COBRE');
+      }
+      previewBlockedClientTierChange(tierSelect ? tierSelect.value : (check.tier?.key || 'COBRE'));
+    } else {
+      tierEditor.style.display = 'none';
+    }
   }
 
   if (body) {
@@ -3488,7 +3623,7 @@ function showCreditLimitBlockModal(check, sourceContext = '') {
       </div>
       <div class="credit-block-guidance">
         No se puede guardar esta operación como <strong>VENTA A CRÉDITO</strong> porque superaría su límite de crédito (${fmtMoney(check.nuevoTotal)} / ${fmtMoney(check.tope)}).
-        <br />Solo puede comprar en modalidad <strong>VENTA CONTADO</strong> o registrar un <strong>ABONO / PAGO</strong> primero.
+        <br />Podés subir el nivel de crédito aquí mismo, cambiar a <strong>VENTA CONTADO</strong> o registrar un <strong>ABONO / PAGO</strong> primero.
       </div>
     `;
   }
@@ -9661,6 +9796,7 @@ function renderBatchReview(ops) {
         <strong id="batch-review-title" style="color:#6ee7b7; font-size:13px;">📋 Modo Lote: ${pendingBatchOps.length} operación(es) · ${orderedGroups.length} cliente(s)</strong>
         <button type="button" class="btn-icon" onclick="closeBatchReview()" title="Cancelar lote">✕</button>
       </div>
+      <div id="batch-validation-banner" class="batch-validation-banner" style="display:none;"></div>
       <div id="batch-cards-list" class="batch-cards-scroll">
         ${orderedGroups.map(grp => {
           const gid = grp.groupId;
@@ -9762,6 +9898,7 @@ function renderBatchReview(ops) {
 
                       <div id="batch-card-${uid}-balance" class="batch-balance-strip" style="${balHtml ? 'display:block;' : 'display:none;'}">${balHtml}</div>
                       <div id="batch-card-${uid}-profit" style="${pHtml ? 'display:block;' : 'display:none;'}">${pHtml}</div>
+                      <div id="batch-card-${uid}-error" class="batch-subop-error-strip" style="display:none;"></div>
                     </div>
                   `;
                 }).join('')}
@@ -9838,63 +9975,239 @@ function ensureClientExists(barberiaStr, barberoStr, zonaStr = '') {
   return created;
 }
 
-async function saveAllBatchOperations() {
-  if (!pendingBatchOps.length) return;
+let lastBatchValidationReport = null;
 
+function validateBatchOperations(ops = pendingBatchOps) {
   const runningExtraDebt = new Map();
-  for (let i = 0; i < pendingBatchOps.length; i++) {
-    const op = pendingBatchOps[i];
-    const normOpTipo = normalizeOpType(op.tipo);
-    const rawCli = (op.cliente || '').trim();
-    if (normOpTipo === 'VENTA A CREDITO' && (!rawCli || isAnonymousClientName(rawCli))) {
-      showToast('Las ventas a crédito requieren seleccionar o crear un cliente');
-      return;
-    }
+  const issues = [];
+  const validOps = [];
+  const invalidUidSet = new Set();
+  const invalidGroupSet = new Set();
+  const creditBlocks = [];
 
-    if (normOpTipo === 'VENTA A CREDITO') {
-      let b1 = rawCli, b2 = '';
-      if (rawCli.includes('|')) {
-        const parts = rawCli.split('|');
-        b1 = parts[0].trim();
-        b2 = parts[1].trim();
+  (Array.isArray(ops) ? ops : []).forEach((op, idx) => {
+    const rowNum = idx + 1;
+    const normOpTipo = normalizeOpType(op.tipo);
+    const rawCli = String(op.cliente || '').trim();
+    const isAnon = !rawCli || isAnonymousClientName(rawCli);
+    const itemsArr = Array.isArray(op.resolvedItems) ? op.resolvedItems : [];
+    const opDet = String(op.detalle || '').trim();
+    const opObs = String(op.obs || '').trim();
+    const opMonto = Math.max(0, Number(op.totalCalculado) || 0);
+    const reasons = [];
+    let severity = 'warning';
+    let creditCheck = null;
+
+    // 1. Validar cliente
+    let matchedCli = null;
+    let compKey = rawCli;
+    if (normOpTipo === 'VENTA A CREDITO' || normOpTipo === 'ABONO / PAGO' || normOpTipo === 'PEDIDO') {
+      if (isAnon) {
+        reasons.push('falta elegir cliente');
+        severity = 'error';
       } else {
-        const liveBatchInfo = findLiveClientMatchInfo(rawCli);
-        if (liveBatchInfo.matched && liveBatchInfo.matchCount === 1) {
-          b1 = liveBatchInfo.matched.barberia;
-          b2 = liveBatchInfo.matched.barbero;
+        let b1 = rawCli, b2 = '';
+        if (rawCli.includes('|')) {
+          const parts = rawCli.split('|');
+          b1 = parts[0].trim();
+          b2 = parts[1].trim();
+        } else {
+          const liveBatchInfo = findLiveClientMatchInfo(rawCli);
+          if (liveBatchInfo.matched && liveBatchInfo.matchCount === 1) {
+            b1 = liveBatchInfo.matched.barberia;
+            b2 = liveBatchInfo.matched.barbero;
+          }
+        }
+        compKey = b2 ? `${b1.toUpperCase()} | ${b2.toUpperCase()}` : b1.toUpperCase();
+        matchedCli = findClientByComposite(compKey);
+        if (!matchedCli) {
+          reasons.push('falta vincular cliente (o crealo con + Crear cliente)');
         }
       }
-      const compKey = b2 ? `${b1.toUpperCase()} | ${b2.toUpperCase()}` : b1.toUpperCase();
-      const matchedCli = findClientByComposite(compKey);
+    } else if (normOpTipo === 'VENTA CONTADO' && !isAnon) {
+      const liveBatchInfo = findLiveClientMatchInfo(rawCli);
+      matchedCli = liveBatchInfo.matched || findClientByComposite(rawCli);
+      if (!matchedCli) {
+        reasons.push('falta vincular cliente (o marcá Mostrador)');
+      }
+    }
+
+    // 2. Validar producto
+    if (normOpTipo === 'VENTA A CREDITO' || normOpTipo === 'VENTA CONTADO' || normOpTipo === 'PEDIDO') {
+      if (!itemsArr.length) {
+        if (!opDet) {
+          reasons.push('falta vincular producto');
+          severity = 'error';
+        } else {
+          reasons.push('falta vincular producto del stock');
+        }
+      }
+    } else if (normOpTipo === 'TAREA') {
+      if (!opDet && !opObs && !String(op.notas || '').trim()) {
+        reasons.push('falta detalle de la tarea');
+        severity = 'error';
+      }
+    }
+
+    // 3. Validar monto
+    if (normOpTipo !== 'TAREA' && opMonto <= 0) {
+      reasons.push('falta monto');
+      severity = 'error';
+    }
+
+    // 4. Validar tope de crédito acumulado (solo si el cliente está vinculado y tiene monto)
+    if (normOpTipo === 'VENTA A CREDITO' && !isAnon && opMonto > 0 && matchedCli) {
       const clientMapKey = matchedCli ? matchedCli.id : compKey;
       const extraDebt = runningExtraDebt.get(clientMapKey) || 0;
-      const montoOp = Math.max(0, Number(op.totalCalculado) || 0);
-      const creditCheck = checkCreditLimitForOperation({
+      const check = checkCreditLimitForOperation({
         client: matchedCli,
         rawCliente: compKey,
         tipo: normOpTipo,
-        montoVenta: montoOp,
+        montoVenta: opMonto,
         extraDeuda: extraDebt
       });
-      if (creditCheck.blocked) {
-        showCreditLimitBlockModal(creditCheck, 'batch');
-        return;
+      if (check.blocked) {
+        creditCheck = check;
+        creditBlocks.push(check);
+        reasons.push(`supera tope Nivel ${check.tier.label} por ${fmtMoney(check.exceso)}`);
+        severity = 'error';
+      } else {
+        runningExtraDebt.set(clientMapKey, extraDebt + opMonto);
       }
-      runningExtraDebt.set(clientMapKey, extraDebt + montoOp);
+    }
+
+    if (reasons.length > 0) {
+      invalidUidSet.add(op._uid);
+      if (op._groupId) invalidGroupSet.add(op._groupId);
+      issues.push({
+        uid: op._uid,
+        groupId: op._groupId || '',
+        rowNum,
+        clienteLabel: rawCli || 'Sin cliente',
+        tipoLabel: getOpTypeLabel(normOpTipo),
+        reasons,
+        severity,
+        creditCheck
+      });
+    } else {
+      validOps.push(op);
+    }
+  });
+
+  return { validOps, issues, invalidUidSet, invalidGroupSet, creditBlocks };
+}
+
+function clearBatchValidationHighlights() {
+  const banner = document.getElementById('batch-validation-banner');
+  if (banner) {
+    banner.style.display = 'none';
+    banner.innerHTML = '';
+  }
+  const listEl = document.getElementById('batch-cards-list');
+  if (listEl && typeof listEl.querySelectorAll === 'function') {
+    listEl.querySelectorAll('.batch-subop-card').forEach(el => {
+      el.classList.remove('is-incomplete-error', 'is-incomplete-warning', 'is-incomplete-pulse');
+    });
+    listEl.querySelectorAll('.batch-client-group').forEach(el => {
+      el.classList.remove('is-incomplete-client-group');
+    });
+    listEl.querySelectorAll('.batch-subop-error-strip').forEach(el => {
+      el.style.display = 'none';
+      el.textContent = '';
+    });
+  }
+}
+
+function applyBatchValidationUI(report) {
+  lastBatchValidationReport = report;
+  clearBatchValidationHighlights();
+  if (!report || !report.issues.length) return;
+
+  const listEl = document.getElementById('batch-cards-list');
+  report.issues.forEach(issue => {
+    const errStrip = document.getElementById(`batch-card-${issue.uid}-error`);
+    if (errStrip) {
+      errStrip.textContent = `⚠️ Fila #${issue.rowNum}: ${issue.reasons.join(' · ')}`;
+      errStrip.className = `batch-subop-error-strip ${issue.severity === 'error' ? 'is-error' : 'is-warning'}`;
+      errStrip.style.display = 'block';
+    }
+    if (listEl && typeof listEl.querySelector === 'function') {
+      const cardEl = listEl.querySelector(`[data-batch-uid="${issue.uid}"]`);
+      if (cardEl) {
+        cardEl.classList.add(issue.severity === 'error' ? 'is-incomplete-error' : 'is-incomplete-warning');
+      }
+      if (issue.groupId) {
+        const grpEl = listEl.querySelector(`[data-group-id="${issue.groupId}"]`);
+        if (grpEl) grpEl.classList.add('is-incomplete-client-group');
+      }
+    }
+  });
+
+  const banner = document.getElementById('batch-validation-banner');
+  if (banner) {
+    const errCount = report.issues.length;
+    const validCount = report.validOps.length;
+    const firstIssue = report.issues[0];
+    const itemsHtml = report.issues.map(iss => `
+      <li class="batch-val-item ${iss.severity === 'error' ? 'is-error' : 'is-warning'}" onclick="scrollToBatchOpByUid('${escapeAttr(iss.uid)}')">
+        <strong>Fila #${iss.rowNum}</strong> · <span>${escapeAttr(iss.clienteLabel)}</span>
+        <span class="batch-val-type">(${escapeAttr(iss.tipoLabel)})</span>:
+        <span class="batch-val-reason">${escapeAttr(iss.reasons.join(', '))}</span>
+      </li>
+    `).join('');
+
+    banner.style.display = 'flex';
+    banner.innerHTML = `
+      <div class="batch-val-head">
+        <strong>⚠️ ${errCount} operación(es) con problemas — revisá antes de guardar</strong>
+        <span class="batch-val-count-meta">${validCount} lista(s) · ${errCount} incompleta(s)</span>
+      </div>
+      <ul class="batch-val-list">${itemsHtml}</ul>
+      <div class="batch-val-actions">
+        <button type="button" class="btn-ghost btn-sm" onclick="scrollToBatchOpByUid('${escapeAttr(firstIssue.uid)}')">🎯 Ir a la primera incompleta</button>
+        ${validCount > 0 ? `<button type="button" class="btn-primary btn-sm" onclick="saveValidBatchOperationsOnly()">💾 Guardar solo las válidas (${validCount}) y dejar pendientes (${errCount})</button>` : ''}
+      </div>
+    `;
+  }
+}
+
+function scrollToBatchOpByUid(uid) {
+  const listEl = document.getElementById('batch-cards-list');
+  const cardEl = listEl && typeof listEl.querySelector === 'function'
+    ? listEl.querySelector(`[data-batch-uid="${uid}"]`)
+    : null;
+  if (cardEl) {
+    if (typeof cardEl.scrollIntoView === 'function') {
+      cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    cardEl.classList.remove('is-incomplete-pulse');
+    void cardEl.offsetWidth;
+    cardEl.classList.add('is-incomplete-pulse');
+    setTimeout(() => cardEl.classList.remove('is-incomplete-pulse'), 1800);
+  }
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  if (op) {
+    const focusTarget =
+      document.getElementById(`batch-prod-${uid}`) ||
+      document.getElementById(`batch-group-${op._groupId}-cliente`) ||
+      document.getElementById(`batch-card-${uid}-monto`);
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      setTimeout(() => focusTarget.focus(), 180);
     }
   }
+}
 
-  const btn = document.getElementById('btn-save-batch');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '⏳ Guardando operaciones...';
-  }
+function scrollToFirstIncompleteBatchOp() {
+  const firstUid = lastBatchValidationReport?.issues?.[0]?.uid;
+  if (firstUid) scrollToBatchOpByUid(firstUid);
+}
 
-  const fallbackFecha = document.getElementById('mov-fecha').value || todayISO();
+function persistBatchOpsList(opsToSave) {
+  const fallbackFecha = document.getElementById('mov-fecha')?.value || todayISO();
   let totalSobrante = 0;
   const batchBaseTs = Date.now();
 
-  pendingBatchOps.forEach((op, index) => {
+  opsToSave.forEach((op, index) => {
     const opTs = batchBaseTs + index * 10;
     const normOpTipo = normalizeOpType(op.tipo);
     const opFecha = normalizeOperationDateISO(op.fecha || op.fechaProgramada || fallbackFecha);
@@ -10037,7 +10350,71 @@ async function saveAllBatchOperations() {
     }
   });
 
-  const count = pendingBatchOps.length;
+  return { count: opsToSave.length, totalSobrante };
+}
+
+async function saveValidBatchOperationsOnly() {
+  if (!pendingBatchOps.length) return;
+  const report = validateBatchOperations(pendingBatchOps);
+  if (!report.validOps.length) {
+    applyBatchValidationUI(report);
+    showToast('No hay operaciones válidas listas para guardar todavía');
+    return;
+  }
+
+  const savedUids = new Set(report.validOps.map(op => op._uid));
+  const { count, totalSobrante } = persistBatchOpsList(report.validOps);
+  const remainingOps = pendingBatchOps.filter(op => !savedUids.has(op._uid));
+
+  await persistData();
+
+  if (remainingOps.length) {
+    renderBatchReview(remainingOps);
+    const nextReport = validateBatchOperations(pendingBatchOps);
+    applyBatchValidationUI(nextReport);
+    const fb = `✅ ${count} válida(s) guardada(s). Quedaron ${remainingOps.length} operación(es) pendiente(s) por revisar.`;
+    showMovLastFeedback(fb);
+    showToast(fb);
+  } else {
+    lastBatchValidationReport = null;
+    closeBatchReview();
+    resetMovementForm();
+    const fb = totalSobrante > 0
+      ? `✅ ¡${count} operaciones guardadas! Deuda(s) saldadas en $0. Sobrante total: ${fmtMoney(totalSobrante)}.`
+      : `✅ ¡${count} operaciones guardadas correctamente!`;
+    showMovLastFeedback(fb);
+    showToast(fb);
+  }
+}
+
+async function saveAllBatchOperations() {
+  if (!pendingBatchOps.length) return;
+
+  const report = validateBatchOperations(pendingBatchOps);
+  if (report.issues.length > 0) {
+    const onlyCreditBlocks = report.issues.every(i => Boolean(i.creditCheck));
+    applyBatchValidationUI(report);
+    if (onlyCreditBlocks && report.creditBlocks.length > 0) {
+      showCreditLimitBlockModal(report.creditBlocks[0], 'batch');
+      return;
+    }
+    const first = report.issues[0];
+    showToast(`⚠️ ${report.issues.length} operación(es) con problemas (primera: Fila #${first.rowNum} · ${first.reasons[0]})`);
+    const banner = document.getElementById('batch-validation-banner');
+    if (banner && typeof banner.scrollIntoView === 'function') {
+      banner.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    return;
+  }
+
+  const btn = document.getElementById('btn-save-batch');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Guardando operaciones...';
+  }
+
+  const { count, totalSobrante } = persistBatchOpsList(pendingBatchOps);
+  lastBatchValidationReport = null;
   closeBatchReview();
   resetMovementForm();
   if (totalSobrante > 0) {
@@ -12186,6 +12563,7 @@ function startInlineClientDebtEdit(triggerEl, clientId) {
     if (targetSaldo > currentSaldo && targetSaldo > tier.limit) {
       renderClients();
       showCreditLimitBlockModal({
+        clientId: c.id,
         clientLabel: `${c.barberia} | ${c.barbero}`,
         tier,
         deudaActual: currentSaldo,
@@ -12591,6 +12969,7 @@ async function saveDeudaBaseModal(e) {
 
   if (targetSaldo > currentSaldo && targetSaldo > tier.limit) {
     showCreditLimitBlockModal({
+      clientId: c.id,
       clientLabel: `${c.barberia} | ${c.barbero}`,
       tier,
       deudaActual: currentSaldo,
@@ -12731,6 +13110,7 @@ function saveClient(e) {
 
   if (candidateSaldo > tier.limit && (!existingCli || candidateSaldo > prevSaldo || payload.deudaBase > (Number(existingCli.deudaBase) || 0))) {
     showCreditLimitBlockModal({
+      clientId: existingCli ? existingCli.id : '',
       clientLabel: `${payload.barberia} | ${payload.barbero}`,
       tier,
       deudaActual: prevSaldo,
