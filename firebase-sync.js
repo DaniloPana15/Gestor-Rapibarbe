@@ -527,6 +527,23 @@ function classifyFirestoreError(error) {
       userMessage: `invalid-argument: Documento con formato inválido (${rawMsg.slice(0, 140)}).`
     };
   }
+  if (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    lower.includes('unavailable') ||
+    lower.includes('the client is offline') ||
+    lower.includes('client is offline') ||
+    lower.includes('could not reach cloud firestore') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('offline')
+  ) {
+    return {
+      kind: 'offline',
+      code: code || 'unavailable',
+      userMessage: 'Sin conexión con Firestore · Guardado local seguro'
+    };
+  }
   return {
     kind: 'network',
     code: code || 'network',
@@ -534,8 +551,10 @@ function classifyFirestoreError(error) {
   };
 }
 
-export function handleFirestoreError(error, operationType, path) {
+export function handleFirestoreError(error, operationType, path, options = {}) {
   const errMsg = error instanceof Error ? error.message : String(error || 'Unknown Firestore error');
+  const classified = classifyFirestoreError(error);
+  const isOffline = classified.kind === 'offline';
   const user = auth ? auth.currentUser : null;
   const errInfo = {
     error: errMsg,
@@ -556,9 +575,12 @@ export function handleFirestoreError(error, operationType, path) {
     path: path || null
   };
 
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  if (isOffline) {
+    console.warn(`Firestore offline (${classified.code}) en ${operationType} ${path || ''}: trabajando en modo local seguro.`);
+  } else {
+    console.error('Firestore Error: ', JSON.stringify(errInfo));
+  }
 
-  const classified = classifyFirestoreError(error);
   if (classified.kind === 'quota' || classified.kind === 'permission' || classified.kind === 'auth') {
     if (retryPushTimer) {
       clearTimeout(retryPushTimer);
@@ -595,6 +617,9 @@ export function handleFirestoreError(error, operationType, path) {
     });
   }
 
+  if (options && options.rethrow === false) {
+    return errInfo;
+  }
   throw new Error(JSON.stringify(errInfo));
 }
 
@@ -657,15 +682,29 @@ export function resetRetryBackoff() {
 }
 
 async function testConnection() {
-  if (!firestoreDb) return false;
+  if (!firestoreDb || !auth || !auth.currentUser) return false;
   const realOnline = await checkRealInternetConnection();
   if (!realOnline) return false;
   try {
     await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    const classified = classifyFirestoreError(error);
+    if (classified.kind === 'offline') {
       console.warn('Firestore sin conexión en este momento; trabajando en modo offline local.');
+      if (typeof window.onFirebaseRuntimeError === 'function') {
+        window.onFirebaseRuntimeError({
+          kind: 'offline',
+          code: classified.code,
+          message: classified.userMessage,
+          upgradeLink: ''
+        });
+      }
+      return false;
+    }
+    if (classified.kind === 'permission') {
+      // El backend respondió (permiso evaluado en servidor)
+      return true;
     }
     return false;
   }
@@ -1163,6 +1202,19 @@ async function ensureWorkspaceDoc(user, rev = 0) {
     return true;
   } catch (error) {
     const classified = classifyFirestoreError(error);
+    if (classified.kind === 'offline') {
+      workspaceReady = false;
+      console.warn('ensureWorkspaceDoc diferido por falta de conexión con Firestore; operando en modo offline local.');
+      if (typeof window.onFirebaseRuntimeError === 'function') {
+        window.onFirebaseRuntimeError({
+          kind: 'offline',
+          code: classified.code,
+          message: classified.userMessage,
+          upgradeLink: ''
+        });
+      }
+      return false;
+    }
     console.error('ensureWorkspaceDoc failed:', classified.code, error);
     if (typeof window.onFirebaseRuntimeError === 'function') {
       window.onFirebaseRuntimeError({
@@ -1975,7 +2027,8 @@ function attachRealtimeListeners(user, options = {}) {
       }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, metaPath);
+      const classified = classifyFirestoreError(error);
+      handleFirestoreError(error, OperationType.GET, metaPath, { rethrow: classified.kind !== 'offline' });
     }
   );
   metaUnsubscriber = metaUnsub;
@@ -2004,7 +2057,8 @@ function attachRealtimeListeners(user, options = {}) {
         }
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, colPath);
+        const classified = classifyFirestoreError(error);
+        handleFirestoreError(error, OperationType.LIST, colPath, { rethrow: classified.kind !== 'offline' });
       }
     );
     collectionUnsubscribers.push(unsub);
@@ -2149,7 +2203,14 @@ export async function pushLocalDbToFirestore(isAuto = true) {
 
   try {
     const revBeforeSend = numNonNeg(localDb._sync && localDb._sync.rev, Date.now()) || Date.now();
-    await ensureWorkspaceDoc(currentUser, revBeforeSend);
+    const wsOk = await ensureWorkspaceDoc(currentUser, revBeforeSend);
+    if (!wsOk) {
+      if (!isAuto && typeof window.showToast === 'function') {
+        window.showToast('☁️ Sin conexión con Firestore. Guardado localmente; se reintentará solo.');
+      }
+      scheduleRetryPush({ kind: 'offline', code: 'unavailable', userMessage: 'Sin conexión con Firestore · Guardado local seguro' });
+      return false;
+    }
 
     // 1. Flush any dirty media documents first and track updated mediaItems map
     const currentMediaItems = sanitizeMediaItemsMap({
@@ -2521,7 +2582,11 @@ export async function pushLocalDbToFirestore(isAuto = true) {
         window.onFirebasePushError(err);
       }
       if (!isAuto && typeof window.showToast === 'function') {
-        window.showToast('⚠️ Error al sincronizar con Firebase. Reintentando automáticamente...');
+        window.showToast(
+          classified.kind === 'offline'
+            ? '☁️ Sin conexión con Firestore. Guardado localmente; se reintentará solo.'
+            : '⚠️ Error al sincronizar con Firebase. Reintentando automáticamente...'
+        );
       }
       scheduleRetryPush(classified);
     }
@@ -2741,8 +2806,10 @@ export async function resumeSyncOnConnectivity(source = 'online') {
 
     if (!workspaceReady) {
       try {
-        await ensureWorkspaceDoc(currentUser, 0);
-        attachRealtimeListeners(currentUser);
+        const wsOk = await ensureWorkspaceDoc(currentUser, 0);
+        if (wsOk) {
+          attachRealtimeListeners(currentUser);
+        }
       } catch (e) {}
     }
 
@@ -2802,8 +2869,10 @@ export async function forceSyncNow() {
   }
   if (!workspaceReady) {
     try {
-      await ensureWorkspaceDoc(currentUser, 0);
-      attachRealtimeListeners(currentUser);
+      const wsOk = await ensureWorkspaceDoc(currentUser, 0);
+      if (wsOk) {
+        attachRealtimeListeners(currentUser);
+      }
     } catch (e) {}
   }
   const uid = currentUser.uid;
@@ -2936,14 +3005,20 @@ export function init() {
     try {
       firestoreDb = initializeFirestore(
         app,
-        { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) },
+        {
+          localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+          experimentalAutoDetectLongPolling: true
+        },
         firebaseConfig.firestoreDatabaseId
       );
     } catch (e) {
       try {
         firestoreDb = initializeFirestore(
           app,
-          { localCache: memoryLocalCache() },
+          {
+            localCache: memoryLocalCache(),
+            experimentalAutoDetectLongPolling: true
+          },
           firebaseConfig.firestoreDatabaseId
         );
       } catch (e2) {
@@ -2956,8 +3031,6 @@ export function init() {
       await setPersistence(auth, browserLocalPersistence);
     } catch (e) {}
 
-    testConnection();
-
     onAuthStateChanged(auth, async (user) => {
       currentUser = user || null;
       if (currentUser && currentUser.emailVerified) {
@@ -2967,8 +3040,13 @@ export function init() {
         try {
           const onlineNow = await checkRealInternetConnection(2200, false);
           if (onlineNow) {
-            await ensureWorkspaceDoc(currentUser, 0);
-            attachRealtimeListeners(currentUser);
+            const wsOk = await ensureWorkspaceDoc(currentUser, 0);
+            if (wsOk) {
+              testConnection();
+              attachRealtimeListeners(currentUser);
+            } else {
+              scheduleRetryPush({ kind: 'offline', code: 'unavailable', userMessage: 'Sin conexión con Firestore · Guardado local seguro' });
+            }
           } else {
             workspaceReady = false;
             if (typeof window.onFirebaseRuntimeError === 'function') {
@@ -3013,8 +3091,11 @@ export function init() {
               saveLastConnectedProfile(currentUser);
               ensurePersistentSyncQueuesLoaded(currentUser.uid);
               try {
-                await ensureWorkspaceDoc(currentUser, 0);
-                attachRealtimeListeners(currentUser);
+                const wsOk = await ensureWorkspaceDoc(currentUser, 0);
+                if (wsOk) {
+                  testConnection();
+                  attachRealtimeListeners(currentUser);
+                }
               } catch (err) {
                 workspaceReady = false;
               }
@@ -3076,7 +3157,8 @@ export async function retryNow() {
     return false;
   }
   if (!workspaceReady) {
-    await ensureWorkspaceDoc(currentUser, 0);
+    const wsOk = await ensureWorkspaceDoc(currentUser, 0);
+    if (!wsOk) return false;
     attachRealtimeListeners(currentUser);
   }
   return await pushLocalDbToFirestore(false);

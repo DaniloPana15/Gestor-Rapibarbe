@@ -14048,40 +14048,103 @@ function showInvStockFeedback(msg) {
   }, 3200);
 }
 
-function getFilteredInventoryItems() {
+function parseInvPriceNumber(val) {
+  if (val === null || val === undefined || val === '') return 0;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return 0;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : 0;
+  }
+  const num = Number(val);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function getEffectiveInvCost(item) {
+  if (!item) return 0;
+  if (isInvCombo(item)) {
+    const direct = parseInvPriceNumber(item.costo);
+    return direct > 0 ? direct : parseInvPriceNumber(computeComboCost(item));
+  }
+  return parseInvPriceNumber(item.costo);
+}
+
+function getEffectiveInvSale(item) {
+  if (!item) return 0;
+  return parseInvPriceNumber(item.venta);
+}
+
+function matchesInventoryStatusFilter(item, filterKey = activeInvFilter) {
+  if (!item) return false;
+  const st = getEffectiveInvStock(item);
+  const c = getEffectiveInvCost(item);
+  const v = getEffectiveInvSale(item);
+  const key = String(filterKey || 'TODOS').trim().toUpperCase();
+  if (key === 'EN_STOCK') return st > 0;
+  if (key === 'BAJO' || key === 'BAJO_STOCK') return st > 0 && st <= 3;
+  if (key === 'SIN_STOCK') return st <= 0;
+  if (key === 'SIN_PRECIO_VENTA') return v <= 0;
+  if (key === 'SIN_PRECIO_COSTO') return c <= 0;
+  if (key === 'SIN_GANANCIA') return c > 0 && v > 0 && (v - c) <= 0;
+  if (key === 'SIN_PRECIO') return c <= 0 || v <= 0;
+  return true;
+}
+
+function updateInventoryFilterChipCounts(baseItems) {
+  const list = Array.isArray(baseItems) ? baseItems : (db.inv || []);
+  const keys = ['TODOS', 'EN_STOCK', 'BAJO', 'SIN_STOCK', 'SIN_PRECIO', 'SIN_PRECIO_VENTA', 'SIN_PRECIO_COSTO', 'SIN_GANANCIA'];
+  const counts = {};
+  keys.forEach(k => { counts[k] = 0; });
+
+  list.forEach(item => {
+    const st = getEffectiveInvStock(item);
+    const c = getEffectiveInvCost(item);
+    const v = getEffectiveInvSale(item);
+    counts.TODOS++;
+    if (st > 0) counts.EN_STOCK++;
+    if (st > 0 && st <= 3) counts.BAJO++;
+    if (st <= 0) counts.SIN_STOCK++;
+    if (c <= 0 || v <= 0) counts.SIN_PRECIO++;
+    if (v <= 0) counts.SIN_PRECIO_VENTA++;
+    if (c <= 0) counts.SIN_PRECIO_COSTO++;
+    if (c > 0 && v > 0 && (v - c) <= 0) counts.SIN_GANANCIA++;
+  });
+
+  const alertKeys = new Set(['BAJO', 'SIN_STOCK', 'SIN_PRECIO', 'SIN_PRECIO_VENTA', 'SIN_PRECIO_COSTO', 'SIN_GANANCIA']);
+  keys.forEach(k => {
+    const el = document.getElementById(`inv-chip-cnt-${k}`);
+    if (el) {
+      el.textContent = String(counts[k]);
+      el.classList.toggle('is-alert', alertKeys.has(k) && counts[k] > 0);
+    }
+  });
+}
+
+function getFilteredInventoryItems(options = {}) {
   const searchEl = document.getElementById('inv-search');
   const rawQ = (searchEl ? searchEl.value : '').trim();
   toggleSearchClearBtn('inv-search');
 
-  const statusMatches = (i) => {
-    const st = getEffectiveInvStock(i);
-    if (activeInvFilter === 'BAJO') return st > 0 && st <= 3;
-    if (activeInvFilter === 'SIN_STOCK') return st <= 0;
-    if (activeInvFilter === 'SIN_PRECIO') {
-      const c = isInvCombo(i)
-        ? (Number(i.costo) > 0 ? Number(i.costo) : computeComboCost(i))
-        : (Number(i.costo) || 0);
-      const v = Number(i.venta) || 0;
-      return c <= 0 || v <= 0;
-    }
-    return true;
-  };
-
+  let baseItems;
   if (!rawQ) {
-    return (db.inv || []).filter(statusMatches);
+    baseItems = db.inv || [];
+  } else {
+    const scored = [];
+    (db.inv || []).forEach((item, originalIdx) => {
+      const { score } = computeProductSearchScore(rawQ, item);
+      if (score > 0) {
+        scored.push({ item, score, originalIdx });
+      }
+    });
+    scored.sort((a, b) => (b.score - a.score) || (a.originalIdx - b.originalIdx));
+    baseItems = scored.map(entry => entry.item);
   }
 
-  const scored = [];
-  (db.inv || []).forEach((item, originalIdx) => {
-    if (!statusMatches(item)) return;
-    const { score } = computeProductSearchScore(rawQ, item);
-    if (score > 0) {
-      scored.push({ item, score, originalIdx });
-    }
-  });
+  if (options && options.updateChipCounts) {
+    updateInventoryFilterChipCounts(baseItems);
+  }
 
-  scored.sort((a, b) => (b.score - a.score) || (a.originalIdx - b.originalIdx));
-  return scored.map(entry => entry.item);
+  return baseItems.filter(item => matchesInventoryStatusFilter(item, activeInvFilter));
 }
 
 function pruneInvSelection() {
@@ -14402,7 +14465,7 @@ function renderInvStockStepperHtml(item, isMobile = false) {
 function renderInventory() {
   syncComboDerivedFields();
   pruneInvSelection();
-  const items = getFilteredInventoryItems();
+  const items = getFilteredInventoryItems({ updateChipCounts: true });
   const isSelectionMode = activeInvSummaryScope === 'SELECTED';
 
   const countEl = document.getElementById('inv-filter-count');

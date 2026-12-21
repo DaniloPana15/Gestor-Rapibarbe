@@ -1036,10 +1036,14 @@
           </div>
 
           <div class="route-filters inv-filter-chips" id="inv-status-filters">
-            <button type="button" class="chip active" data-inv-filter="TODOS" onclick="setInventoryFilter('TODOS', this)">Todos</button>
-            <button type="button" class="chip" data-inv-filter="BAJO" onclick="setInventoryFilter('BAJO', this)">Stock Bajo</button>
-            <button type="button" class="chip" data-inv-filter="SIN_STOCK" onclick="setInventoryFilter('SIN_STOCK', this)">Sin Stock (0)</button>
-            <button type="button" class="chip" data-inv-filter="SIN_PRECIO" onclick="setInventoryFilter('SIN_PRECIO', this)">Sin precio</button>
+            <button type="button" class="chip active" data-inv-filter="TODOS" onclick="setInventoryFilter('TODOS', this)">Todos <span class="inv-chip-count" id="inv-chip-cnt-TODOS">0</span></button>
+            <button type="button" class="chip" data-inv-filter="EN_STOCK" onclick="setInventoryFilter('EN_STOCK', this)" title="Productos con stock mayor a 0">En stock <span class="inv-chip-count" id="inv-chip-cnt-EN_STOCK">0</span></button>
+            <button type="button" class="chip" data-inv-filter="BAJO" onclick="setInventoryFilter('BAJO', this)" title="Productos con 1 a 3 unidades disponibles">Stock Bajo <span class="inv-chip-count" id="inv-chip-cnt-BAJO">0</span></button>
+            <button type="button" class="chip" data-inv-filter="SIN_STOCK" onclick="setInventoryFilter('SIN_STOCK', this)" title="Productos con stock 0">Sin Stock (0) <span class="inv-chip-count" id="inv-chip-cnt-SIN_STOCK">0</span></button>
+            <button type="button" class="chip" data-inv-filter="SIN_PRECIO" onclick="setInventoryFilter('SIN_PRECIO', this)" title="Falta costo o falta precio de venta">Sin precio <span class="inv-chip-count" id="inv-chip-cnt-SIN_PRECIO">0</span></button>
+            <button type="button" class="chip" data-inv-filter="SIN_PRECIO_VENTA" onclick="setInventoryFilter('SIN_PRECIO_VENTA', this)" title="Precio de venta vacío o en $0">Sin precio venta <span class="inv-chip-count" id="inv-chip-cnt-SIN_PRECIO_VENTA">0</span></button>
+            <button type="button" class="chip" data-inv-filter="SIN_PRECIO_COSTO" onclick="setInventoryFilter('SIN_PRECIO_COSTO', this)" title="Precio de costo vacío o en $0">Sin precio costo <span class="inv-chip-count" id="inv-chip-cnt-SIN_PRECIO_COSTO">0</span></button>
+            <button type="button" class="chip" data-inv-filter="SIN_GANANCIA" onclick="setInventoryFilter('SIN_GANANCIA', this)" title="Tiene costo y venta cargados (> 0), pero ganancia es $0 o pérdida">Sin ganancia ($0 / -) <span class="inv-chip-count" id="inv-chip-cnt-SIN_GANANCIA">0</span></button>
           </div>
         </div>
 
