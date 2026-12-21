@@ -1,9 +1,10 @@
-const CACHE_VERSION = 'rapibarbe-pro-v13';
+const CACHE_VERSION = 'rapibarbe-pro-v14';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
   './style.css',
   './script.js',
+  './xlsx-js-style.bundle.js',
   './firebase-sync.js',
   './firebase-applet-config.json',
   './manifest.json',
@@ -17,7 +18,7 @@ const APP_SHELL_ASSETS = [
 
 const EXTERNAL_CACHE_ASSETS = [
   'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap',
-  'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
+  'https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js',
   'https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js',
   'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js',
   'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js',

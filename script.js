@@ -19761,9 +19761,103 @@ function parseComboComponentsFromExcel(rawStr) {
   }).filter(Boolean);
 }
 
+function applyExcelSheetStyling(ws, moduleType, rowsData) {
+  if (!ws || !ws['!ref'] || typeof XLSX === 'undefined') return;
+  const range = XLSX.utils.decode_range(ws['!ref']);
+
+  const cleanHex = (hex) => String(hex || '').replace('#', '').trim().toUpperCase();
+
+  const borderThin = {
+    top: { style: 'thin', color: { rgb: cleanHex('CBD5E1') } },
+    bottom: { style: 'thin', color: { rgb: cleanHex('CBD5E1') } },
+    left: { style: 'thin', color: { rgb: cleanHex('CBD5E1') } },
+    right: { style: 'thin', color: { rgb: cleanHex('CBD5E1') } }
+  };
+
+  const headerBorder = {
+    top: { style: 'thin', color: { rgb: cleanHex('334155') } },
+    bottom: { style: 'medium', color: { rgb: cleanHex('0F172A') } },
+    left: { style: 'thin', color: { rgb: cleanHex('334155') } },
+    right: { style: 'thin', color: { rgb: cleanHex('334155') } }
+  };
+
+  // Fila de encabezado: fondo gris oscuro/negro, texto blanco en negrita
+  const headerStyle = {
+    fill: { fgColor: { rgb: cleanHex('1E293B') } },
+    font: { name: 'Calibri', sz: 11, bold: true, color: { rgb: cleanHex('FFFFFF') } },
+    alignment: { vertical: 'center', horizontal: 'center' },
+    border: headerBorder
+  };
+
+  // Inventario Stock > 0: verde suave (#DCFCE7)
+  const inStockStyle = {
+    fill: { fgColor: { rgb: cleanHex('DCFCE7') } },
+    font: { name: 'Calibri', sz: 11, color: { rgb: cleanHex('14532D') } },
+    alignment: { vertical: 'center' },
+    border: borderThin
+  };
+
+  // Inventario Stock <= 0: rojo suave (#FEE2E2)
+  const outOfStockStyle = {
+    fill: { fgColor: { rgb: cleanHex('FEE2E2') } },
+    font: { name: 'Calibri', sz: 11, color: { rgb: cleanHex('7F1D1D') } },
+    alignment: { vertical: 'center' },
+    border: borderThin
+  };
+
+  // Clientes con deuda (> 0): amarillo suave (#FEF9C3)
+  const debtStyle = {
+    fill: { fgColor: { rgb: cleanHex('FEF9C3') } },
+    font: { name: 'Calibri', sz: 11, color: { rgb: cleanHex('713F12') } },
+    alignment: { vertical: 'center' },
+    border: borderThin
+  };
+
+  // Clientes sin deuda (<= 0) o filas estándar: blanco (#FFFFFF)
+  const whiteStyle = {
+    fill: { fgColor: { rgb: cleanHex('FFFFFF') } },
+    font: { name: 'Calibri', sz: 11, color: { rgb: cleanHex('0F172A') } },
+    alignment: { vertical: 'center' },
+    border: borderThin
+  };
+
+  // 1. Estilar fila de encabezado (R = 0)
+  for (let C = range.s.c; C <= range.e.c; ++C) {
+    const cellRef = XLSX.utils.encode_cell({ r: 0, c: C });
+    if (!ws[cellRef]) ws[cellRef] = { t: 's', v: '' };
+    ws[cellRef].s = headerStyle;
+  }
+
+  if (!ws['!rows']) ws['!rows'] = [];
+  ws['!rows'][0] = { hpt: 24 };
+
+  // 2. Estilar filas de datos (R >= 1)
+  for (let R = 1; R <= range.e.r; ++R) {
+    const rowObj = (Array.isArray(rowsData) && rowsData[R - 1]) ? rowsData[R - 1] : null;
+    let rowStyle = whiteStyle;
+
+    if (moduleType === 'inv') {
+      const stockVal = rowObj ? Number(rowObj.Stock) : NaN;
+      rowStyle = (!Number.isNaN(stockVal) && stockVal > 0) ? inStockStyle : outOfStockStyle;
+    } else if (moduleType === 'clients') {
+      const saldoVal = rowObj ? (Number(rowObj.Saldo_Actual) || 0) : 0;
+      rowStyle = saldoVal > 0 ? debtStyle : whiteStyle;
+    }
+
+    for (let C = range.s.c; C <= range.e.c; ++C) {
+      const cellRef = XLSX.utils.encode_cell({ r: R, c: C });
+      if (!ws[cellRef]) {
+        ws[cellRef] = { t: 's', v: '', s: rowStyle };
+      } else {
+        ws[cellRef].s = rowStyle;
+      }
+    }
+  }
+}
+
 function exportSelectedModulesToExcel() {
   if (typeof XLSX === 'undefined') {
-    showToast('La librería Excel (SheetJS) no está cargada todavía');
+    showToast('La librería Excel no está cargada todavía');
     return;
   }
   ensureDbArrays();
@@ -19803,6 +19897,7 @@ function exportSelectedModulesToExcel() {
       Codigo: '', Producto: '', Tipo: 'PRODUCTO', Stock: 0, Costo: 0, Venta: 0, Ganancia_Unitaria: 0, Combos_Componentes: '', Etiquetas: '', Imagen_URL: ''
     }]);
     ws['!cols'] = [{ wch: 12 }, { wch: 36 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 16 }, { wch: 24 }, { wch: 28 }, { wch: 38 }];
+    applyExcelSheetStyling(ws, 'inv', rows);
     XLSX.utils.book_append_sheet(wb, ws, 'Inventario');
     exportedNames.push('Inventario');
   }
@@ -19824,6 +19919,7 @@ function exportSelectedModulesToExcel() {
       ID_Sistema: '', Barberia: '', Barbero: '', Zona: '', Ruta: 'A DEFINIR', Telefono: '', Nivel: 'COBRE', Saldo_Actual: 0, Deuda_Base: 0, Notas: ''
     }]);
     ws['!cols'] = [{ wch: 18 }, { wch: 24 }, { wch: 18 }, { wch: 16 }, { wch: 18 }, { wch: 16 }, { wch: 10 }, { wch: 14 }, { wch: 12 }, { wch: 28 }];
+    applyExcelSheetStyling(ws, 'clients', rows);
     XLSX.utils.book_append_sheet(wb, ws, 'Clientes');
     exportedNames.push('Clientes');
   }
@@ -19852,6 +19948,7 @@ function exportSelectedModulesToExcel() {
       ID_Sistema: '', Fecha: todayISO(), Marca: 'OTRA', Cliente: '', Zona: '', Ruta: 'A DEFINIR', Detalle: '', Total_Estimado: 0, Sena: 0, Estado: 'PENDIENTE', Notas: ''
     }]);
     ws['!cols'] = [{ wch: 18 }, { wch: 12 }, { wch: 10 }, { wch: 26 }, { wch: 14 }, { wch: 16 }, { wch: 32 }, { wch: 14 }, { wch: 10 }, { wch: 12 }, { wch: 24 }];
+    applyExcelSheetStyling(ws, 'orders', rows);
     XLSX.utils.book_append_sheet(wb, ws, 'Pedidos');
     exportedNames.push('Pedidos');
   }
@@ -19872,6 +19969,7 @@ function exportSelectedModulesToExcel() {
       ID_Sistema: '', Titulo: '', Categoria: 'GENERAL', Etiquetas: '', Fecha_Programada: todayISO(), Completada: 'NO', Creada: '', Modificada: '', Notas: ''
     }]);
     ws['!cols'] = [{ wch: 18 }, { wch: 34 }, { wch: 12 }, { wch: 24 }, { wch: 14 }, { wch: 11 }, { wch: 18 }, { wch: 18 }, { wch: 28 }];
+    applyExcelSheetStyling(ws, 'tasks', rows);
     XLSX.utils.book_append_sheet(wb, ws, 'Tareas');
     exportedNames.push('Tareas');
   }
@@ -19899,13 +19997,14 @@ function exportSelectedModulesToExcel() {
       ID_Sistema: '', Empresa: 'WMARK', Direccion: 'COMPRA_PROVEEDOR', Numero: '', Fecha: todayISO(), Proveedor_Cliente: '', Condicion: 'CONTADO', Monto_Total: 0, Monto_Abonado: 0, Saldo_Pendiente: 0, Estado: 'PAGADA', Detalle: '', Notas: ''
     }]);
     ws['!cols'] = [{ wch: 18 }, { wch: 10 }, { wch: 18 }, { wch: 14 }, { wch: 12 }, { wch: 24 }, { wch: 11 }, { wch: 14 }, { wch: 14 }, { wch: 15 }, { wch: 11 }, { wch: 30 }, { wch: 24 }];
+    applyExcelSheetStyling(ws, 'invoices', rows);
     XLSX.utils.book_append_sheet(wb, ws, 'Facturas');
     exportedNames.push('Facturas');
   }
 
   const fileName = `Rapibarbe_Excel_${todayISO()}.xlsx`;
   XLSX.writeFile(wb, fileName);
-  showToast(`📊 Excel exportado (${exportedNames.join(', ')})`);
+  showToast(`📊 Excel exportado con colores (${exportedNames.join(', ')})`);
 }
 
 function parseExcelMoney(val) {
