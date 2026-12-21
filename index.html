@@ -1241,13 +1241,23 @@
                   <label class="excel-mod-check"><input type="checkbox" name="excel-imp-mod" value="tasks" checked onchange="syncExcelAllCheckbox('import'); refreshExcelImportPreview()" /> <span>📌 Tareas</span></label>
                   <label class="excel-mod-check"><input type="checkbox" name="excel-imp-mod" value="invoices" checked onchange="syncExcelAllCheckbox('import'); refreshExcelImportPreview()" /> <span>🧾 Facturas</span></label>
                 </div>
+                <div class="excel-inv-mode-box">
+                  <label for="excel-inv-import-mode" class="excel-inv-mode-label">Modo para Inventario</label>
+                  <select id="excel-inv-import-mode" onchange="onExcelInvImportModeChange()">
+                    <option value="MERGE">Actualizar y sumar (sin borrar lo que ya existe)</option>
+                    <option value="REPLACE">Reemplazar todo el inventario (borra lo viejo que no esté en el Excel)</option>
+                  </select>
+                  <div id="excel-inv-replace-warn" class="inline-alert inline-alert-warn" style="display:none; margin-top:6px; font-size:11.5px;">
+                    ⚠️ Reemplazará solo el Inventario (<code>db.inv</code>) sin tocar clientes, ventas, pedidos ni tareas. Los productos viejos que no vengan en el Excel se borrarán también en la nube. Las fotos de los que coincidan se conservan.
+                  </div>
+                </div>
                 <label class="excel-auto-backup-opt">
                   <input type="checkbox" id="excel-auto-download-backup" checked />
                   <span>Descargar respaldo .json automático antes de aplicar</span>
                 </label>
                 <label class="btn-ghost file-btn btn-full">
-                  📂 Seleccionar archivo .xlsx para revisar
-                  <input type="file" id="excel-import-file" accept=".xlsx,.xls" onchange="handleExcelImportFileSelect(event)" hidden />
+                  📂 Seleccionar archivo .xlsx / .xls / .csv para revisar
+                  <input type="file" id="excel-import-file" accept=".xlsx,.xls,.csv" onchange="handleExcelImportFileSelect(event)" hidden />
                 </label>
               </div>
             </div>
@@ -1858,17 +1868,31 @@
           </select>
         </div>
         <div id="inv-import-replace-warn" class="inline-alert inline-alert-warn" style="display:none;">
-          ⚠️ El modo Reemplazar sustituirá únicamente la lista de Stock (db.inv), sin tocar clientes, ventas, pedidos ni tareas.
+          ⚠️ El modo Reemplazar sustituirá únicamente la lista de Stock (<code>db.inv</code>), sin tocar clientes, ventas, pedidos ni tareas. Los productos viejos que no estén en la nueva lista se eliminarán también en la nube. Las fotos de los productos que se mantengan se conservan.
         </div>
         <div class="form-group">
-          <label for="inv-import-text">Pegá tu lista de productos (texto libre, CSV o JSON)</label>
-          <textarea id="inv-import-text" rows="6" oninput="updateInvImportPreview()" placeholder="Un producto por línea. Formatos aceptados:&#10;Filos Gillette | 24 | 2500 | 4500   (Producto | Stock | Costo | Venta)&#10;Cera Mate | 15 | 7000                (Producto | Stock | Venta)&#10;ART-003, Polvo Texturizador, 15, 4200, 8500&#10;10x Capa Barbería costo $4000 venta $8000"></textarea>
+          <label for="inv-import-file">Subir archivo Excel (.xlsx, .xls o .csv)</label>
+          <div class="inv-import-file-row">
+            <label class="btn-ghost file-btn btn-full" for="inv-import-file">
+              📂 Elegir archivo Excel / CSV
+              <input type="file" id="inv-import-file" accept=".xlsx,.xls,.csv" onchange="handleInvImportFileSelect(event)" hidden />
+            </label>
+          </div>
+          <div id="inv-import-file-status" class="inv-import-file-status" style="display:none;"></div>
+        </div>
+        <div class="form-group">
+          <label for="inv-import-text">O pegá tu lista de productos (texto libre, CSV o JSON)</label>
+          <textarea id="inv-import-text" rows="5" oninput="onInvImportTextInput()" placeholder="Un producto por línea. Formatos aceptados:&#10;Filos Gillette | 24 | 2500 | 4500   (Producto | Stock | Costo | Venta)&#10;Cera Mate | 15 | 7000                (Producto | Stock | Venta)&#10;ART-003, Polvo Texturizador, 15, 4200, 8500&#10;10x Capa Barbería costo $4000 venta $8000"></textarea>
           <div class="field-hint-box" style="margin-top:6px;">
-            💡 Podés usar <strong>Producto | Stock | Costo | Venta</strong> o la lista clásica <strong>Producto | Stock | Venta</strong>. Si no ponés costo, se mantiene el actual (o $0 en productos nuevos).
+            💡 Podés subir un Excel (detecta la hoja <strong>Inventario</strong> o la primera hoja) o pegar texto directo. Si no ponés costo, se mantiene el actual (o $0 en productos nuevos).
           </div>
         </div>
+        <label id="inv-import-backup-wrap" class="excel-auto-backup-opt" style="margin-top:-4px;">
+          <input type="checkbox" id="inv-import-auto-backup" checked />
+          <span>Descargar respaldo .json automático antes de reemplazar</span>
+        </label>
         <div id="inv-import-preview" class="field-hint-box" style="display:none;"></div>
-        <button type="submit" class="btn-primary btn-full">✅ Aplicar Lista al Stock</button>
+        <button type="submit" id="inv-import-submit-btn" class="btn-primary btn-full">✅ Aplicar Lista al Stock</button>
       </form>
     </div>
   </div>
