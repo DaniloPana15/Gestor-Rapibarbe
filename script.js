@@ -107,6 +107,10 @@ let activeOrderGroupBy = 'ZONA';
 const collapsedOrderGroups = new Set();
 let activeTaskFilter = 'PENDIENTES';
 let activeReportZone = 'TODAS';
+let activeReportClient = 'TODOS';
+let lastClientDropdownSignature = '';
+let activeClientHistoryId = '';
+let activeClientHistoryType = 'TODOS';
 let activeReportPreset = 'ALL';
 let activeInvFilter = 'TODOS';
 let activeInvoiceBrandFilter = 'TODAS';
@@ -871,6 +875,29 @@ function normalizeInvoiceRecord(inv) {
       : (inv.estado === 'PAGADA' ? monto : 0);
     inv.montoPagado = Math.max(0, Math.min(monto, Number.isFinite(rawPagado) ? rawPagado : 0));
     inv.estado = (monto > 0 && inv.montoPagado >= monto) ? 'PAGADA' : (inv.estado === 'PAGADA' && inv.montoPagado >= monto ? 'PAGADA' : 'PENDIENTE');
+  }
+  if (Array.isArray(inv.items)) {
+    inv.items = inv.items
+      .filter(it => it && typeof it === 'object')
+      .slice(0, 200)
+      .map(it => {
+        const qty = Math.max(1, Math.round(Number(it.qty ?? it.cantidad) || 1));
+        const costoUnitario = Math.max(0, Math.round(Number(it.costoUnitario ?? it.costo) || 0));
+        const rawVenta = it.precioVenta ?? it.venta ?? it.ventaSugerida;
+        const precioVenta = (rawVenta !== undefined && rawVenta !== null && rawVenta !== '')
+          ? Math.max(0, Math.round(Number(rawVenta) || 0))
+          : 0;
+        const subtotal = Math.max(0, Math.round(Number(it.subtotal) || (qty * costoUnitario)));
+        return {
+          productId: String(it.productId || '').trim().slice(0, 80),
+          codigo: String(it.codigo || '').trim().toUpperCase().slice(0, 60),
+          producto: String(it.producto || it.nombre || '').trim().toUpperCase().slice(0, 180),
+          qty,
+          costoUnitario,
+          precioVenta,
+          subtotal
+        };
+      });
   }
 }
 
@@ -11750,9 +11777,162 @@ function resetMovementsFilters() {
   if (endEl) endEl.value = '';
   activeReportPreset = 'ALL';
   activeReportZone = 'TODAS';
+  activeReportClient = 'TODOS';
   const zoneSel = document.getElementById('report-zone-filter');
   if (zoneSel) zoneSel.value = 'TODAS';
+  const cliSel = document.getElementById('report-client-filter');
+  if (cliSel) cliSel.value = 'TODOS';
+  const cliBtn = document.getElementById('btn-open-report-client-history');
+  if (cliBtn) cliBtn.style.display = 'none';
   renderMovements();
+}
+
+function buildClientFilterKey(barberia, barbero) {
+  const b1 = stripAccents(String(barberia || '')).trim().toUpperCase();
+  const b2 = stripAccents(String(barbero || '')).trim().toUpperCase();
+  return `${b1}||${b2}`;
+}
+
+function parseEntryClientNames(entry) {
+  if (!entry || typeof entry !== 'object') return { barberia: '', barbero: '' };
+  if (entry.barberia || entry.barbero) {
+    return {
+      barberia: String(entry.barberia || '').trim().toUpperCase(),
+      barbero: String(entry.barbero || '').trim().toUpperCase()
+    };
+  }
+  const parts = String(entry.cliente || '').split('|');
+  return {
+    barberia: String(parts[0] || '').trim().toUpperCase(),
+    barbero: String(parts[1] || '').trim().toUpperCase()
+  };
+}
+
+function doesRecordMatchClientKey(rec, filterKey) {
+  if (!filterKey || filterKey === 'TODOS') return true;
+  const { barberia, barbero } = parseEntryClientNames(rec);
+  return buildClientFilterKey(barberia, barbero) === filterKey;
+}
+
+function doesRecordMatchClient(rec, client) {
+  if (!client || !rec) return false;
+  const targetKey = buildClientFilterKey(client.barberia, client.barbero);
+  return doesRecordMatchClientKey(rec, targetKey);
+}
+
+function findClientRecordByFilterKey(filterKey) {
+  if (!filterKey || filterKey === 'TODOS') return null;
+  return (db.clients || []).find(c => buildClientFilterKey(c.barberia, c.barbero) === filterKey) || null;
+}
+
+function updateReportClientHistoryBtn() {
+  const btn = document.getElementById('btn-open-report-client-history');
+  if (!btn) return;
+  const matched = findClientRecordByFilterKey(activeReportClient);
+  btn.style.display = matched ? 'inline-flex' : 'none';
+}
+
+function populateReportClientDropdown() {
+  const sel = document.getElementById('report-client-filter');
+  if (!sel) return;
+  const map = new Map();
+  const addOption = (barberia, barbero) => {
+    const b1 = String(barberia || '').trim().toUpperCase();
+    const b2 = String(barbero || '').trim().toUpperCase();
+    if (!b1 && !b2) return;
+    const key = buildClientFilterKey(b1, b2);
+    if (map.has(key)) return;
+    const label = b2 ? `${b1 || 'SIN BARBERÍA'} · ${b2}` : b1;
+    map.set(key, label);
+  };
+  (db.clients || []).forEach(c => addOption(c.barberia, c.barbero));
+  (db.movs || []).forEach(m => addOption(m.barberia, m.barbero));
+  (db.orders || []).forEach(o => {
+    const names = parseEntryClientNames(o);
+    addOption(names.barberia, names.barbero);
+  });
+  (db.trash || []).forEach(t => {
+    if (t && (t.type === 'MOVEMENT' || t.type === 'ORDER') && t.data) {
+      const names = parseEntryClientNames(t.data);
+      addOption(names.barberia, names.barbero);
+    }
+  });
+
+  if (activeReportClient !== 'TODOS' && !map.has(activeReportClient)) {
+    activeReportClient = 'TODOS';
+  }
+  const sorted = Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+  const signature = sorted.map(([k, l]) => `${k}::${l}`).join('\n');
+  if (signature !== lastClientDropdownSignature) {
+    lastClientDropdownSignature = signature;
+    sel.innerHTML = `<option value="TODOS">Todos los clientes</option>` +
+      sorted.map(([k, l]) => `<option value="${escapeAttr(k)}">${escapeAttr(l)}</option>`).join('');
+  }
+  sel.value = activeReportClient;
+  updateReportClientHistoryBtn();
+}
+
+function setReportClientFilter(val) {
+  movsDisplayLimit = LIST_PAGE_SIZE;
+  activeReportClient = val || 'TODOS';
+  updateReportClientHistoryBtn();
+  renderMovements();
+}
+
+function openSelectedReportClientHistory() {
+  const matched = findClientRecordByFilterKey(activeReportClient);
+  if (!matched) {
+    showToast('Este registro no tiene ficha de cliente guardada en Clientes');
+    return;
+  }
+  openClientHistoryModal(matched.id);
+}
+
+function getCancelledEntriesFromTrash() {
+  const out = [];
+  (db.trash || []).forEach(entry => {
+    if (!entry || (entry.type !== 'MOVEMENT' && entry.type !== 'ORDER')) return;
+    const d = entry.data || {};
+    const isOrder = entry.type === 'ORDER';
+    const { barberia, barbero } = parseEntryClientNames(d);
+    const zona = resolveOperationZona({ ...d, barberia, barbero });
+    const fecha = String(d.fecha || '').trim() || (entry.deletedAt ? new Date(entry.deletedAt).toISOString().slice(0, 10) : todayISO());
+    const origLabel = isOrder
+      ? `Pedido (${d.estado || 'PENDIENTE'})`
+      : getOpTypeLabel(normalizeOpType(d.tipo));
+    const desc = isOrder
+      ? ((Array.isArray(d.items) && d.items.length)
+          ? d.items.map(i => `${i.qty}x ${i.producto}`).join(', ')
+          : (d.detalleManual || d.notas || 'Pedido cancelado'))
+      : (d.detalle || '');
+    const monto = Math.max(0, Number(isOrder ? d.totalEstimado : d.monto) || 0);
+    const tsMs = Number(entry.deletedAt) || parseCreatedAtMs(d.createdAt) || 0;
+    const detalleFull = `${origLabel}${desc ? ' · ' + desc : ''}`;
+    out.push({
+      id: entry.trashId || ('TR-' + tsMs),
+      fecha,
+      createdAt: entry.deletedAt || d.createdAt || tsMs,
+      createdAtMs: tsMs,
+      deletedAt: entry.deletedAt || tsMs,
+      barberia: barberia || 'VENTA RÁPIDA',
+      barbero,
+      zona,
+      tipo: 'CANCELACION',
+      origTipo: isOrder ? 'PEDIDO' : normalizeOpType(d.tipo),
+      origLabel,
+      detalle: detalleFull,
+      monto,
+      items: Array.isArray(d.items) ? d.items : [],
+      isOrder,
+      isCancelled: true,
+      estadoLabel: 'CANCELADA / PAPELERA',
+      _searchBlob: stripAccents(`${barberia} ${barbero} ${zona} ${origLabel} ${desc} ${fecha} ${formatDateDMY(fecha)} cancelada papelera`).toLowerCase()
+    });
+  });
+  return out.sort((a, b) => {
+    const cmp = (b.fecha || '').localeCompare(a.fecha || '');
+    return cmp !== 0 ? cmp : (b.createdAtMs - a.createdAtMs);
+  });
 }
 
 function populateReportZoneDropdown() {
@@ -11847,6 +12027,10 @@ function renderMovements(options = {}) {
     populateReportZoneDropdown();
     const selZoneEl = document.getElementById('report-zone-filter');
     activeReportZone = selZoneEl ? (selZoneEl.value || 'TODAS') : 'TODAS';
+    populateReportClientDropdown();
+    const selCliEl = document.getElementById('report-client-filter');
+    if (selCliEl) activeReportClient = selCliEl.value || 'TODOS';
+    updateReportClientHistoryBtn();
 
     let rangeContado = 0, rangeContadoCount = 0;
     let rangeCredito = 0, rangeCreditoCount = 0;
@@ -11856,6 +12040,7 @@ function renderMovements(options = {}) {
 
     (db.movs || []).forEach(m => {
       if (!isInDateRange(m.fecha)) return;
+      if (activeReportClient !== 'TODOS' && !doesRecordMatchClientKey(m, activeReportClient)) return;
       const monto = Number(m.monto) || 0;
       const normTipo = normalizeOpType(m.tipo);
       const zona = resolveOperationZona(m);
@@ -11876,6 +12061,7 @@ function renderMovements(options = {}) {
 
     (db.orders || []).forEach(o => {
       if (!isInDateRange(o.fecha)) return;
+      if (activeReportClient !== 'TODOS' && !doesRecordMatchClientKey(o, activeReportClient)) return;
       const monto = Number(o.totalEstimado) || 0;
       const zona = resolveOperationZona(o);
 
@@ -11951,6 +12137,9 @@ function renderMovements(options = {}) {
   } else {
     const selZoneEl = document.getElementById('report-zone-filter');
     if (selZoneEl && selZoneEl.value) activeReportZone = selZoneEl.value;
+    const selCliEl = document.getElementById('report-client-filter');
+    if (selCliEl && selCliEl.value) activeReportClient = selCliEl.value;
+    updateReportClientHistoryBtn();
   }
 
   const cardContado = document.getElementById('card-chk-contado');
@@ -11981,12 +12170,17 @@ function renderMovements(options = {}) {
       'VENTA A CREDITO': 'Solo Crédito',
       PEDIDO: 'Solo Pedidos',
       'ABONO / PAGO': 'Solo Abonos',
-      'PAGO FACTURA': 'Solo Pagos a Facturas'
+      'PAGO FACTURA': 'Solo Pagos a Facturas',
+      CANCELACION: 'Solo Cancelaciones'
     };
     const chipParts = [
       rangeHumanLabel,
       activeReportZone === 'TODAS' ? 'Todas las zonas' : activeReportZone
     ];
+    if (activeReportClient !== 'TODOS') {
+      const selOpt = document.getElementById('report-client-filter')?.selectedOptions?.[0];
+      chipParts.push(selOpt ? selOpt.textContent : activeReportClient.replace('||', ' · '));
+    }
     if (typeLabelMap[typeFilter]) chipParts.push(typeLabelMap[typeFilter]);
     activeChipEl.textContent = chipParts.join(' · ');
   }
@@ -11998,18 +12192,22 @@ function renderMovements(options = {}) {
   const q = stripAccents(qRaw).toLowerCase();
   toggleSearchClearBtn('movs-history-search');
 
-  const unifiedList = getUnifiedOperationsList().filter(item => {
+  const sourceList = typeFilter === 'CANCELACION' ? getCancelledEntriesFromTrash() : getUnifiedOperationsList();
+  const unifiedList = sourceList.filter(item => {
     const itemFecha = item.fecha || '';
     if (hasDateFilter && !isInDateRange(itemFecha)) return false;
     if (activeReportZone !== 'TODAS' && item.zona !== activeReportZone) return false;
+    if (activeReportClient !== 'TODOS' && !doesRecordMatchClientKey(item, activeReportClient)) return false;
 
-    const normTipo = normalizeOpType(item.tipo);
-    if (typeFilter === 'VENTAS' && normTipo !== 'VENTA A CREDITO' && normTipo !== 'VENTA CONTADO') return false;
-    if (typeFilter === 'VENTA CONTADO' && normTipo !== 'VENTA CONTADO') return false;
-    if (typeFilter === 'VENTA A CREDITO' && normTipo !== 'VENTA A CREDITO') return false;
-    if (typeFilter === 'PEDIDO' && !item.isOrder) return false;
-    if (typeFilter === 'ABONO / PAGO' && normTipo !== 'ABONO / PAGO') return false;
-    if (typeFilter === 'PAGO FACTURA' && normTipo !== 'PAGO FACTURA') return false;
+    if (typeFilter !== 'CANCELACION') {
+      const normTipo = normalizeOpType(item.tipo);
+      if (typeFilter === 'VENTAS' && normTipo !== 'VENTA A CREDITO' && normTipo !== 'VENTA CONTADO') return false;
+      if (typeFilter === 'VENTA CONTADO' && normTipo !== 'VENTA CONTADO') return false;
+      if (typeFilter === 'VENTA A CREDITO' && normTipo !== 'VENTA A CREDITO') return false;
+      if (typeFilter === 'PEDIDO' && !item.isOrder) return false;
+      if (typeFilter === 'ABONO / PAGO' && normTipo !== 'ABONO / PAGO') return false;
+      if (typeFilter === 'PAGO FACTURA' && normTipo !== 'PAGO FACTURA') return false;
+    }
 
     if (q) {
       const hay = item._searchBlob || stripAccents(`${item.barberia} ${item.barbero} ${item.zona || ''} ${item.detalle} ${getOpTypeLabel(item.tipo)} ${itemFecha} ${formatDateDMY(itemFecha)}`).toLowerCase();
@@ -12020,13 +12218,34 @@ function renderMovements(options = {}) {
 
   const historyCountEl = document.getElementById('movs-history-count');
   if (historyCountEl) {
-    const opsCountLabel = `${unifiedList.length} ${unifiedList.length === 1 ? 'operación' : 'operaciones'}`;
+    const opsCountLabel = typeFilter === 'CANCELACION'
+      ? `${unifiedList.length} ${unifiedList.length === 1 ? 'cancelación' : 'cancelaciones'}`
+      : `${unifiedList.length} ${unifiedList.length === 1 ? 'operación' : 'operaciones'}`;
     historyCountEl.textContent = hasDateFilter ? `${opsCountLabel} · ${rangeHumanLabel}` : opsCountLabel;
   }
 
   const pageItems = unifiedList.slice(0, movsDisplayLimit);
 
   tbody.innerHTML = pageItems.length ? pageItems.map(m => {
+    if (m.isCancelled) {
+      return `
+        <tr class="row-cancelled">
+          <td class="op-date-cell">${formatOpDateTimeHtml(m.fecha, m.deletedAt, 0)}</td>
+          <td>
+            <div class="font-bold">${escapeAttr(m.barberia)}${m.barbero ? ' · ' + escapeAttr(m.barbero) : ''}</div>
+            <div class="muted" style="font-size:11.5px;">${m.zona && m.zona !== 'MOSTRADOR / SIN ZONA' && m.zona !== 'SIN ZONA' ? escapeAttr(m.zona) + ' · ' : ''}${escapeAttr(m.detalle || '')}</div>
+          </td>
+          <td><span class="kpi-badge badge-red">🗑️ ${escapeAttr(m.estadoLabel || 'CANCELADA / PAPELERA')}</span></td>
+          <td class="text-right font-bold muted">
+            <div>${fmtMoney(m.monto)}</div>
+          </td>
+          <td class="text-right" style="white-space:nowrap;">
+            <span class="muted" style="font-size:11.5px;">En papelera</span>
+          </td>
+        </tr>
+      `;
+    }
+
     const normTipo = normalizeOpType(m.tipo);
     let badgeClass = 'badge-blue';
     if (normTipo === 'ABONO / PAGO') badgeClass = 'badge-green';
@@ -12755,6 +12974,7 @@ function renderClients() {
                 </svg>
               </a>`;
             })()}
+            <button type="button" class="btn-icon" onclick="openClientHistoryModal('${safeClientId}')" title="Ver historial completo">🕒</button>
             <button class="btn-icon" onclick="openOperationWithClient('${safeClientId}')" title="Nueva operación para este cliente">📝</button>
             <button class="btn-icon" onclick="openClientModal('${safeClientId}')" title="Editar cliente">✏️</button>
             <button class="btn-icon btn-icon-del" onclick="deleteClient('${safeClientId}')" title="Eliminar cliente">🗑</button>
@@ -12763,6 +12983,231 @@ function renderClients() {
       </tr>
     `;
   }).join('') : `<tr><td colspan="7" class="text-center muted" style="padding:24px;">No hay clientes que coincidan con los filtros seleccionados.</td></tr>`;
+}
+
+function getClientHistoryEntries(client) {
+  if (!client) return [];
+  const activeOps = getUnifiedOperationsList()
+    .filter(item => doesRecordMatchClient(item, client))
+    .map(item => {
+      const normTipo = normalizeOpType(item.tipo);
+      let estadoLabel = 'REGISTRADA';
+      let statusTone = 'is-green';
+      if (item.isOrder) {
+        estadoLabel = item.orderEstado || 'PENDIENTE';
+        statusTone = item.orderEstado === 'ENTREGADO' ? 'is-green' : 'is-amber';
+      } else if (normTipo === 'VENTA A CREDITO') {
+        estadoLabel = 'A CRÉDITO';
+        statusTone = 'is-amber';
+      } else if (normTipo === 'VENTA CONTADO') {
+        estadoLabel = 'CONTADO';
+        statusTone = 'is-green';
+      } else if (normTipo === 'ABONO / PAGO') {
+        estadoLabel = 'COBRADO';
+        statusTone = 'is-green';
+      } else if (normTipo === 'PAGO FACTURA') {
+        estadoLabel = 'PAGO FACTURA';
+        statusTone = 'is-green';
+      }
+      return {
+        ...item,
+        normTipo,
+        isCancelled: false,
+        estadoLabel,
+        statusTone
+      };
+    });
+
+  const cancelledOps = getCancelledEntriesFromTrash()
+    .filter(item => doesRecordMatchClient(item, client))
+    .map(item => ({
+      ...item,
+      normTipo: 'CANCELACION',
+      isCancelled: true,
+      estadoLabel: 'CANCELADA / PAPELERA',
+      statusTone: 'is-red'
+    }));
+
+  return [...activeOps, ...cancelledOps].sort((a, b) => {
+    const cmp = String(b.fecha || '').localeCompare(String(a.fecha || ''));
+    if (cmp !== 0) return cmp;
+    return (Number(b.createdAtMs) || 0) - (Number(a.createdAtMs) || 0);
+  });
+}
+
+function openClientHistoryModal(clientId) {
+  const client = (db.clients || []).find(c => c.id === clientId);
+  if (!client) {
+    showToast('No se encontró la ficha del cliente');
+    return;
+  }
+  activeClientHistoryId = client.id;
+  activeClientHistoryType = 'TODOS';
+  const searchEl = document.getElementById('cli-hist-search');
+  if (searchEl) searchEl.value = '';
+  toggleSearchClearBtn('cli-hist-search');
+  renderClientHistoryModal();
+  const modal = document.getElementById('client-history-modal');
+  if (modal) modal.style.display = 'flex';
+}
+
+function closeClientHistoryModal() {
+  activeClientHistoryId = '';
+  const modal = document.getElementById('client-history-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+function setClientHistoryTypeFilter(typeVal) {
+  activeClientHistoryType = typeVal || 'TODOS';
+  renderClientHistoryModal();
+}
+
+function newOpFromClientHistory() {
+  const id = activeClientHistoryId;
+  closeClientHistoryModal();
+  if (id) openOperationWithClient(id);
+}
+
+function renderClientHistoryModal() {
+  const client = (db.clients || []).find(c => c.id === activeClientHistoryId);
+  if (!client) return;
+
+  const titleEl = document.getElementById('cli-hist-title');
+  const subEl = document.getElementById('cli-hist-subtitle');
+  const waLink = document.getElementById('cli-hist-wa-link');
+  const kpisEl = document.getElementById('cli-hist-kpis');
+  const countEl = document.getElementById('cli-hist-count');
+  const listEl = document.getElementById('cli-hist-list');
+
+  const fullName = `${client.barberia || 'Sin barbería'}${client.barbero ? ' · ' + client.barbero : ''}`;
+  const tier = getClientTierMeta(client);
+  const saldo = getClientBalance(client);
+
+  if (titleEl) titleEl.textContent = `🕒 ${fullName}`;
+  if (subEl) {
+    subEl.textContent = `${client.zona || 'Sin zona'} · ${tier.emoji} ${tier.label}${client.telefono ? ' · Tel: ' + client.telefono : ''}`;
+  }
+  if (waLink) {
+    const waUrl = buildDirectWhatsAppUrl(client.telefono);
+    if (waUrl) {
+      waLink.href = waUrl;
+      waLink.style.display = 'inline-flex';
+    } else {
+      waLink.style.display = 'none';
+    }
+  }
+
+  document.querySelectorAll('#cli-hist-type-chips .chip').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset?.chType === activeClientHistoryType);
+  });
+
+  const allEntries = getClientHistoryEntries(client);
+  let totalVentas = 0;
+  let totalAbonos = 0;
+  let pedidosCount = 0;
+  let cancelCount = 0;
+
+  allEntries.forEach(item => {
+    if (item.isCancelled) {
+      cancelCount++;
+      return;
+    }
+    const amt = Math.max(0, Number(item.monto) || 0);
+    if (item.isOrder) {
+      pedidosCount++;
+    } else if (item.normTipo === 'VENTA CONTADO' || item.normTipo === 'VENTA A CREDITO') {
+      totalVentas += amt;
+    } else if (item.normTipo === 'ABONO / PAGO') {
+      totalAbonos += amt;
+    }
+  });
+
+  if (kpisEl) {
+    kpisEl.innerHTML = `
+      <div class="cli-hist-kpi">
+        <span>Saldo Actual</span>
+        <strong class="${saldo > 0 ? 'text-amber' : 'text-green'}">${fmtMoney(saldo)}</strong>
+      </div>
+      <div class="cli-hist-kpi">
+        <span>Total Compras</span>
+        <strong>${fmtMoney(totalVentas)}</strong>
+      </div>
+      <div class="cli-hist-kpi">
+        <span>Total Abonado</span>
+        <strong class="text-green">${fmtMoney(totalAbonos)}</strong>
+      </div>
+      <div class="cli-hist-kpi">
+        <span>Pedidos / Cancel.</span>
+        <strong>${pedidosCount} / <span class="${cancelCount > 0 ? 'text-red' : 'muted'}">${cancelCount}</span></strong>
+      </div>
+    `;
+  }
+
+  const qRaw = (document.getElementById('cli-hist-search')?.value || '').trim();
+  const q = stripAccents(qRaw).toLowerCase();
+  toggleSearchClearBtn('cli-hist-search');
+
+  const filtered = allEntries.filter(item => {
+    if (activeClientHistoryType === 'VENTAS' && (item.isCancelled || item.isOrder || (item.normTipo !== 'VENTA CONTADO' && item.normTipo !== 'VENTA A CREDITO'))) return false;
+    if (activeClientHistoryType === 'PEDIDOS' && (item.isCancelled || !item.isOrder)) return false;
+    if (activeClientHistoryType === 'ABONOS' && (item.isCancelled || item.normTipo !== 'ABONO / PAGO')) return false;
+    if (activeClientHistoryType === 'FACTURAS' && (item.isCancelled || item.normTipo !== 'PAGO FACTURA')) return false;
+    if (activeClientHistoryType === 'CANCELACIONES' && !item.isCancelled) return false;
+    if (q) {
+      const hay = item._searchBlob || stripAccents(`${item.barberia} ${item.barbero} ${item.detalle} ${item.tipo} ${item.estadoLabel} ${item.fecha} ${formatDateDMY(item.fecha)}`).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (countEl) {
+    countEl.textContent = `Mostrando ${filtered.length} de ${allEntries.length} ${allEntries.length === 1 ? 'registro' : 'registros'} (más reciente primero)`;
+  }
+
+  if (listEl) {
+    listEl.innerHTML = filtered.length ? filtered.map(item => {
+      let badgeClass = 'badge-blue';
+      let typeLabel = getOpTypeLabel(item.normTipo);
+      if (item.isCancelled) {
+        badgeClass = 'badge-red';
+        typeLabel = '🗑️ CANCELADA';
+      } else if (item.isOrder) {
+        badgeClass = item.orderEstado === 'ENTREGADO' ? 'badge-green' : 'badge-purple';
+        typeLabel = '📦 ' + item.tipo;
+      } else if (item.normTipo === 'ABONO / PAGO') {
+        badgeClass = 'badge-green';
+      } else if (item.normTipo === 'VENTA A CREDITO') {
+        badgeClass = 'badge-amber';
+      } else if (item.normTipo === 'PAGO FACTURA') {
+        badgeClass = 'badge-purple';
+        typeLabel = '🧾 PAGO A FACTURA';
+      }
+
+      const dateText = formatDateDMY(item.fecha || '');
+      const editBtnHtml = !item.isCancelled
+        ? `<button type="button" class="btn-sm btn-ghost" onclick="closeClientHistoryModal(); openEditOperationModal('${escapeAttr(item.id)}', ${Boolean(item.isOrder)})" title="Editar operación">✏️</button>`
+        : '';
+
+      return `
+        <div class="cli-hist-card ${item.isCancelled ? 'is-cancelled' : ''}">
+          <div class="cli-hist-card-top">
+            <div class="cli-hist-card-badges">
+              <span class="muted" style="font-size:12px; font-weight:600;">${escapeAttr(dateText)}</span>
+              <span class="kpi-badge ${badgeClass}">${escapeAttr(typeLabel)}</span>
+              <span class="cli-hist-status-pill ${item.statusTone}">${escapeAttr(item.estadoLabel)}</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <strong class="cli-hist-amount ${item.isCancelled ? 'muted' : ''}">${fmtMoney(item.monto)}</strong>
+              ${editBtnHtml}
+            </div>
+          </div>
+          <div class="cli-hist-card-body">
+            <div class="cli-hist-detail">${escapeAttr(item.detalle || 'Sin detalle')}</div>
+          </div>
+        </div>
+      `;
+    }).join('') : `<div class="inv-empty-card muted" style="padding:20px; text-align:center;">No hay operaciones registradas para este cliente con este filtro.</div>`;
+  }
 }
 
 function applyClientDebtAdjustment(c, currentSaldo, targetSaldo) {
@@ -19135,7 +19580,7 @@ function renderInvoiceAiReview() {
     ${(d.items || []).length ? `
     <label class="invoice-ai-impact-check">
       <input type="checkbox" id="invoice-impact-stock-chk" ${d.impactStock ? 'checked' : ''} onchange="toggleInvoiceAiImpactStock(this.checked)" />
-      <span><strong>Actualizar stock y precios en Inventario al guardar</strong> (suma cantidades, actualiza costo/venta/foto y crea productos nuevos con ID PROD_…)</span>
+      <span><strong>Actualizar stock y precios en Inventario al guardar</strong> (suma cantidades, actualiza costo/venta/foto y crea productos nuevos con ID PROD_…)${d._isEditingExisting ? `<span class="muted" style="display:block; font-size:11.5px; margin-top:2px;">(Edición: desactivado por defecto para no duplicar stock ya sumado)</span>` : ''}</span>
     </label>` : ''}
   `;
   updateInvoiceSaveButtonLabel();
@@ -19747,6 +20192,8 @@ async function applyInvoiceAiStockImpact() {
           await persistInvoiceItemPhotoToStock(prod, it._photoFullDataUrl, it._photoThumbDataUrl, nowTs);
           photosSaved++;
         }
+        it._resolvedProductId = prod.id || '';
+        it._resolvedCodigo = prod.codigo || '';
         updated++;
         continue;
       }
@@ -19763,6 +20210,8 @@ async function applyInvoiceAiStockImpact() {
         await persistInvoiceItemPhotoToStock(exact, it._photoFullDataUrl, it._photoThumbDataUrl, nowTs);
         photosSaved++;
       }
+      it._resolvedProductId = exact.id || '';
+      it._resolvedCodigo = exact.codigo || '';
       updated++;
     } else {
       const desiredCode = sanitizeInvoiceItemCode(it.codigo || it.predictedNewCode);
@@ -19786,6 +20235,8 @@ async function applyInvoiceAiStockImpact() {
         await persistInvoiceItemPhotoToStock(newProd, it._photoFullDataUrl, it._photoThumbDataUrl, nowTs);
         photosSaved++;
       }
+      it._resolvedProductId = newProd.id || '';
+      it._resolvedCodigo = newProd.codigo || '';
       created++;
     }
   }
@@ -19954,7 +20405,10 @@ function renderInvoices() {
           </td>
           <td class="font-bold">${escapeAttr(formatDateDMY(inv.fecha || ''))}</td>
           <td>
-            <div class="font-bold">${escapeAttr(conceptoTitle)}</div>
+            <div class="font-bold">
+              ${escapeAttr(conceptoTitle)}
+              ${Array.isArray(inv.items) && inv.items.length > 0 ? `<span class="inv-table-items-chip">📦 ${inv.items.length} prod.</span>` : ''}
+            </div>
             ${inv.detalle && inv.detalle !== inv.cliente ? `<div class="muted" style="font-size:11.5px;">${escapeAttr(inv.detalle)}</div>` : ''}
             ${inv.notas ? `<div class="muted" style="font-size:11px;">${escapeAttr(inv.notas)}</div>` : ''}
           </td>
@@ -19993,7 +20447,10 @@ function renderInvoices() {
           </div>
           <div class="invoice-mobile-card-main">
             <div style="min-width:0;">
-              <div class="font-bold" style="font-size:15px;">${escapeAttr(conceptoTitle)}</div>
+              <div class="font-bold" style="font-size:15px;">
+                ${escapeAttr(conceptoTitle)}
+                ${Array.isArray(inv.items) && inv.items.length > 0 ? `<span class="inv-table-items-chip">📦 ${inv.items.length} prod.</span>` : ''}
+              </div>
               <div class="muted" style="font-size:12px;">${escapeAttr(formatDateDMY(inv.fecha || ''))}</div>
               ${subHtml}
             </div>
@@ -20060,6 +20517,105 @@ function resetInvoiceModalForm() {
   setInvoiceModalMode('ATTACH');
 }
 
+function resolveInvoiceProductMatch(item) {
+  if (!item || typeof item !== 'object') return null;
+  const invList = Array.isArray(db.inv) ? db.inv : [];
+  const pid = String(item.productId || '').trim();
+  if (pid) {
+    const byId = invList.find(p => p && p.id === pid);
+    if (byId) return byId;
+  }
+  const code = String(item.codigo || '').trim().toUpperCase();
+  if (code) {
+    const byCode = invList.find(p => p && String(p.codigo || '').trim().toUpperCase() === code);
+    if (byCode) return byCode;
+  }
+  return null;
+}
+
+function serializeInvoiceAiItemsForRecord(draftItems) {
+  if (!Array.isArray(draftItems)) return [];
+  const invList = Array.isArray(db.inv) ? db.inv : [];
+  return draftItems
+    .filter(it => it && typeof it === 'object')
+    .slice(0, 200)
+    .map(it => {
+      const qty = Math.max(1, Math.round(Number(it.cantidad) || 1));
+      const costoUnitario = Math.max(0, Math.round(Number(it.costoUnitario) || 0));
+      const hasVenta = it.ventaSugerida !== '' && it.ventaSugerida !== null && it.ventaSugerida !== undefined && Number(it.ventaSugerida) > 0;
+      const precioVenta = hasVenta ? Math.max(0, Math.round(Number(it.ventaSugerida) || 0)) : 0;
+      const subtotal = Math.max(0, qty * costoUnitario);
+      const resolvedCode = String(
+        it._resolvedCodigo ||
+        (it.matchedCodigo && it.matchedCodigo !== '__NEW__' ? it.matchedCodigo : (it.codigo || it.predictedNewCode || ''))
+      ).trim().toUpperCase();
+      const prodMatch = it._resolvedProductId
+        ? invList.find(p => p && p.id === it._resolvedProductId)
+        : (resolvedCode ? invList.find(p => p && String(p.codigo || '').trim().toUpperCase() === resolvedCode) : null);
+      return {
+        productId: String(it._resolvedProductId || (prodMatch && prodMatch.id) || '').trim().slice(0, 80),
+        codigo: String((prodMatch && prodMatch.codigo) || resolvedCode || '').trim().toUpperCase().slice(0, 60),
+        producto: String(it.nombre || (prodMatch && prodMatch.producto) || '').trim().toUpperCase().slice(0, 180),
+        qty,
+        costoUnitario,
+        precioVenta: precioVenta || (prodMatch ? Math.max(0, Math.round(Number(prodMatch.venta) || 0)) : 0),
+        subtotal
+      };
+    });
+}
+
+function buildInvoiceDraftFromSavedInvoice(inv) {
+  const rawItems = Array.isArray(inv?.items) ? inv.items : [];
+  const usedNewCodes = [];
+  const mappedItems = rawItems.map((it, idx) => {
+    const matchedProd = resolveInvoiceProductMatch(it);
+    const isExisting = Boolean(matchedProd && !isInvCombo(matchedProd));
+    const qty = Math.max(1, Math.round(Number(it.qty ?? it.cantidad) || 1));
+    const costo = Math.max(0, Math.round(Number(it.costoUnitario ?? it.costo) || 0));
+    const rawVenta = it.precioVenta ?? it.venta;
+    const ventaSug = (rawVenta !== undefined && rawVenta !== null && rawVenta !== '' && Number(rawVenta) > 0)
+      ? Math.max(0, Math.round(Number(rawVenta) || 0))
+      : (isExisting && Number(matchedProd.venta) > 0 ? Math.round(Number(matchedProd.venta)) : '');
+    let newCode = '';
+    if (!isExisting) {
+      const cleanCode = sanitizeInvoiceItemCode(it.codigo);
+      newCode = cleanCode || getNextUniqueInvoiceProductCode(usedNewCodes);
+      usedNewCodes.push(newCode);
+    }
+    return {
+      _uid: `FACIT-EDIT-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+      codigo: isExisting ? matchedProd.codigo : newCode,
+      nombre: String(it.producto || (matchedProd && matchedProd.producto) || '').trim().toUpperCase(),
+      _nameEdited: false,
+      cantidad: qty,
+      costoUnitario: costo,
+      subtotal: qty * costo,
+      matchedCodigo: isExisting ? matchedProd.codigo : '__NEW__',
+      predictedNewCode: newCode,
+      ventaSugerida: ventaSug,
+      _photoFullDataUrl: '',
+      _photoThumbDataUrl: '',
+      _searchOpen: false,
+      _searchQuery: ''
+    };
+  });
+
+  return {
+    direccion: inv.direccion === 'VENTA_CLIENTE' ? 'VENTA_CLIENTE' : 'COMPRA_PROVEEDOR',
+    empresa: inv.empresa || 'OTRA',
+    proveedorOCliente: inv.cliente || '',
+    fecha: inv.fecha || todayISO(),
+    numero: inv.numero || '',
+    montoTotal: Math.max(0, Number(inv.monto) || 0),
+    condicion: inv.condicion === 'CREDITO' ? 'CREDITO' : 'CONTADO',
+    estado: inv.estado || 'PAGADA',
+    observaciones: inv.notas || '',
+    items: mappedItems,
+    impactStock: false,
+    _isEditingExisting: true
+  };
+}
+
 async function openInvoiceModal(id = null) {
   resetInvoiceModalForm();
   if (id) {
@@ -20085,6 +20641,11 @@ async function openInvoiceModal(id = null) {
     onInvoiceCondicionChange();
     document.getElementById('invoice-detalle').value = inv.detalle || '';
     document.getElementById('invoice-notas').value = inv.notas || '';
+
+    if (Array.isArray(inv.items) && inv.items.length > 0) {
+      currentInvoiceAiDraft = buildInvoiceDraftFromSavedInvoice(inv);
+      renderInvoiceAiReview();
+    }
 
     if (inv.hasFile || invoiceFileCache.has(inv.id) || hasCloudMediaEntry('FAC::' + inv.id)) {
       setInvoiceModalMode('ATTACH');
@@ -20217,7 +20778,13 @@ async function saveInvoice(e) {
     }
   }
 
+  const hadInvoiceDraft = Boolean(currentInvoiceAiDraft && Array.isArray(currentInvoiceAiDraft.items));
+  const draftItemsSnapshot = hadInvoiceDraft ? currentInvoiceAiDraft.items : null;
   const stockRes = await applyInvoiceAiStockImpact();
+
+  if (invRecord && hadInvoiceDraft) {
+    invRecord.items = serializeInvoiceAiItemsForRecord(draftItemsSnapshot);
+  }
 
   resetInvoiceModalForm();
   closeModal('invoice-modal');
@@ -20285,11 +20852,19 @@ function payCurrentDetailInvoiceInOperations() {
   payInvoiceInOperations(id);
 }
 
+function editCurrentDetailInvoice() {
+  const id = currentPrintInvoiceId;
+  if (!id) return;
+  closeModal('invoice-print-modal');
+  openInvoiceModal(id);
+}
+
 function buildPrintableInvoiceHtml(inv) {
   const meta = getInvoiceBrandMeta(inv.empresa) || INVOICE_BRANDS.OTRA;
   const pay = getInvoicePaymentSummary(inv);
   const { badgeHtml } = getInvoiceBadgeMetaHtml(inv);
   const hasAtt = Boolean(inv.hasFile || invoiceFileCache.has(inv.id));
+  const savedItems = Array.isArray(inv.items) ? inv.items : [];
 
   const paymentStatsHtml = pay.isCredit
     ? `
@@ -20319,6 +20894,54 @@ function buildPrintableInvoiceHtml(inv) {
         </div>
       </div>`;
 
+  const itemsSectionHtml = savedItems.length > 0
+    ? `
+      <div class="inv-detail-items-section">
+        <div class="inv-detail-items-head">
+          <span>📦 Productos de la factura (${savedItems.length})</span>
+          <span class="muted" style="font-size:11.5px;">Total ítems: ${fmtMoney(savedItems.reduce((acc, it) => acc + (Math.max(0, Number(it.subtotal) || ((Number(it.qty) || 1) * (Number(it.costoUnitario) || 0)))), 0))}</span>
+        </div>
+        <div class="inv-detail-items-list">
+          ${savedItems.map((it, idx) => {
+            const prod = resolveInvoiceProductMatch(it);
+            const thumbSrc = prod ? getInvThumbSrc(prod) : '';
+            const codeDisplay = String((prod && prod.codigo) || it.codigo || '').trim().toUpperCase();
+            const hasCloud = codeDisplay ? hasCloudMediaEntry('INV::' + codeDisplay) : false;
+            const qty = Math.max(1, Math.round(Number(it.qty ?? it.cantidad) || 1));
+            const costo = Math.max(0, Math.round(Number(it.costoUnitario) || 0));
+            const venta = Math.max(0, Math.round(Number(it.precioVenta ?? (prod && prod.venta)) || 0));
+            const subtotal = Math.max(0, Math.round(Number(it.subtotal) || (qty * costo)));
+            const marginMeta = venta > 0 ? getInvoiceItemMarginMeta(costo, venta) : null;
+            return `
+              <div class="inv-detail-item-card">
+                <div class="inv-detail-item-thumb" id="inv-detail-item-thumb-${idx}">
+                  ${thumbSrc
+                    ? `<img src="${escapeAttr(thumbSrc)}" alt="${escapeAttr(it.producto || '')}" />`
+                    : `<span style="font-size:18px; line-height:1;">${hasCloud ? '☁️' : '📦'}</span>`}
+                </div>
+                <div class="inv-detail-item-info">
+                  <div class="inv-detail-item-title">
+                    <strong>${escapeAttr(it.producto || (prod && prod.producto) || 'Producto sin nombre')}</strong>
+                    ${codeDisplay ? `<span class="inv-detail-item-code">${escapeAttr(codeDisplay)}</span>` : ''}
+                  </div>
+                  <div class="inv-detail-item-metrics">
+                    <span>Cant.: <strong>${qty}</strong></span>
+                    <span>Costo u.: <strong>${fmtMoney(costo)}</strong></span>
+                    ${venta > 0 ? `<span>Venta u.: <strong>${fmtMoney(venta)}</strong></span>` : ''}
+                    ${marginMeta && marginMeta.text ? `<span class="invoice-margin-pill ${marginMeta.cls}">${marginMeta.text}</span>` : ''}
+                  </div>
+                </div>
+                <div class="inv-detail-item-sub">
+                  <span class="muted" style="font-size:11px;">Subtotal</span>
+                  <strong>${fmtMoney(subtotal)}</strong>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>`
+    : '';
+
   return `
     <div class="inv-detail-card">
       <div class="inv-detail-head">
@@ -20338,6 +20961,8 @@ function buildPrintableInvoiceHtml(inv) {
         ${inv.notas ? `<div><span class="muted">Observaciones:</span> ${escapeAttr(inv.notas)}</div>` : ''}
       </div>
 
+      ${itemsSectionHtml}
+
       <div id="invoice-detail-attachment-frame" class="inv-detail-attachment-frame">
         ${hasAtt
           ? `<div class="muted" style="font-size:12.5px; padding:12px;">Cargando archivo adjunto (${escapeAttr(inv.fileName || 'documento')})...</div>`
@@ -20345,6 +20970,35 @@ function buildPrintableInvoiceHtml(inv) {
       </div>
     </div>
   `;
+}
+
+async function hydrateInvoiceDetailItemPhotos(inv) {
+  const id = inv?.id;
+  const savedItems = Array.isArray(inv?.items) ? inv.items : [];
+  if (!id || !savedItems.length) return;
+  for (let idx = 0; idx < savedItems.length; idx++) {
+    if (currentPrintInvoiceId !== id) return;
+    const it = savedItems[idx];
+    const prod = resolveInvoiceProductMatch(it);
+    const code = String((prod && prod.codigo) || it.codigo || '').trim().toUpperCase();
+    if (!code) continue;
+    const currentSrc = prod ? getInvThumbSrc(prod) : '';
+    if (currentSrc) continue;
+    let cached = invPhotoCache.get(code) || await idbGet(MEDIA_STORE_PHOTOS, code);
+    if (!cached && hasCloudMediaEntry('INV::' + code)) {
+      await ensureMediaItemDownloaded('INV::' + code);
+      cached = invPhotoCache.get(code);
+    }
+    if (currentPrintInvoiceId !== id) return;
+    const thumbSrc = cached && (cached.thumbDataUrl || cached.fullDataUrl);
+    if (thumbSrc) {
+      invPhotoCache.set(code, cached);
+      const slot = document.getElementById(`inv-detail-item-thumb-${idx}`);
+      if (slot) {
+        slot.innerHTML = `<img src="${escapeAttr(thumbSrc)}" alt="${escapeAttr(it.producto || '')}" />`;
+      }
+    }
+  }
 }
 
 async function openInvoicePrintPreview(id) {
@@ -20365,6 +21019,8 @@ async function openInvoicePrintPreview(id) {
   if (dlBtn) dlBtn.style.display = 'none';
 
   document.getElementById('invoice-print-modal').style.display = 'flex';
+
+  hydrateInvoiceDetailItemPhotos(inv).catch(() => {});
 
   if (inv.hasFile || invoiceFileCache.has(id) || hasCloudMediaEntry('FAC::' + id)) {
     let att = invoiceFileCache.get(id) || await idbGet(MEDIA_STORE_INVOICES, id);

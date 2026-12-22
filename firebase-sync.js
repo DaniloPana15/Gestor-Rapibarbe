@@ -815,6 +815,36 @@ function sanitizeLineItems(items, maxItems = 200) {
   });
 }
 
+function sanitizeInvoiceItems(items, maxItems = 200) {
+  if (!Array.isArray(items)) return [];
+  return items.slice(0, maxItems).map(it => {
+    if (!it || typeof it !== 'object') {
+      return {
+        productId: '',
+        codigo: '',
+        producto: strClamp(it || 'PRODUCTO', 220),
+        qty: 1,
+        costoUnitario: 0,
+        precioVenta: 0,
+        subtotal: 0
+      };
+    }
+    const qty = Math.max(1, Math.round(numNonNeg(it.qty ?? it.cantidad, 1)));
+    const costoUnitario = numNonNeg(it.costoUnitario ?? it.costo, 0);
+    const precioVenta = numNonNeg(it.precioVenta ?? it.ventaSugerida ?? it.venta, 0);
+    const subtotal = numNonNeg(it.subtotal, qty * costoUnitario);
+    return {
+      productId: strClamp(it.productId || it.id || '', 128),
+      codigo: strClamp(it.codigo || '', 128).toUpperCase(),
+      producto: strClamp(String(it.producto || it.nombre || 'PRODUCTO').trim() || 'PRODUCTO', 220).toUpperCase(),
+      qty,
+      costoUnitario,
+      precioVenta,
+      subtotal
+    };
+  });
+}
+
 function sanitizeComboComponents(components) {
   if (!Array.isArray(components)) return [];
   return components.slice(0, 100).map(c => ({
@@ -1058,7 +1088,7 @@ function serializeEntity(colName, item, uid, docId) {
     const condicion = String(item.condicion || '').toUpperCase() === 'CREDITO' ? 'CREDITO' : 'CONTADO';
     const montoPagado = condicion === 'CONTADO' ? monto : Math.min(monto, numNonNeg(item.montoPagado, 0));
     const estado = (condicion === 'CONTADO' || (monto > 0 && montoPagado >= monto)) ? 'PAGADA' : 'PENDIENTE';
-    return {
+    const cleanInvoice = {
       id: cleanId,
       empresa: normalizeInvoiceBrandSafe(item.empresa),
       fecha: strClamp(item.fecha || '', 32),
@@ -1079,6 +1109,10 @@ function serializeEntity(colName, item, uid, docId) {
       updatedAt: numNonNeg(item.updatedAt, cAt),
       ownerId: safeUid
     };
+    if (Array.isArray(item.items)) {
+      cleanInvoice.items = sanitizeInvoiceItems(item.items, 200);
+    }
+    return cleanInvoice;
   }
   if (colName === 'trash') {
     const cleanId = toSafeDocId(docId || item.trashId, 'TRASH');

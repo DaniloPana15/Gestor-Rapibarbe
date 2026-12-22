@@ -590,6 +590,10 @@
         "fileSize": {
           "type": "number"
         },
+        "items": {
+          "type": "array",
+          "description": "Optional structured invoice line items (max 200): productId, codigo, producto, qty, costoUnitario, precioVenta, subtotal."
+        },
         "createdAt": {
           "type": "number"
         },

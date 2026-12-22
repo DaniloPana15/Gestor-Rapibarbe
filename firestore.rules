@@ -251,7 +251,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'empresa', 'fecha', 'numero', 'cliente', 'condicion',
           'montoPagado', 'estado', 'detalle', 'monto', 'notas', 'direccion',
-          'hasFile', 'fileName', 'fileType', 'fileSize', 'createdAt', 'updatedAt',
+          'hasFile', 'fileName', 'fileType', 'fileSize', 'items', 'createdAt', 'updatedAt',
           'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && isValidId(data.id) && data.id == invoiceId
@@ -270,6 +270,7 @@ service cloud.firestore {
         && data.fileName is string && data.fileName.size() <= 255
         && data.fileType is string && data.fileType.size() <= 128
         && (data.fileSize is int || data.fileSize is float) && data.fileSize >= 0
+        && (!('items' in data) || (data.items is list && data.items.size() <= 200 && (data.items.size() == 0 || data.items[0] is map)))
         && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
         && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
         && isValidId(data.ownerId) && data.ownerId == request.auth.uid
@@ -528,7 +529,7 @@ service cloud.firestore {
             (existing().estado != 'PAGADA' && incoming().diff(existing()).affectedKeys().hasOnly(['montoPagado', 'estado', 'updatedAt', 'fsUpdatedAt']))
             ||
             // Action: Owner invoice correction or attachment edit
-            incoming().diff(existing()).affectedKeys().hasOnly(['empresa', 'fecha', 'numero', 'cliente', 'condicion', 'montoPagado', 'estado', 'detalle', 'monto', 'notas', 'direccion', 'hasFile', 'fileName', 'fileType', 'fileSize', 'updatedAt', 'fsUpdatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['empresa', 'fecha', 'numero', 'cliente', 'condicion', 'montoPagado', 'estado', 'detalle', 'monto', 'notas', 'direccion', 'hasFile', 'fileName', 'fileType', 'fileSize', 'items', 'updatedAt', 'fsUpdatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(invoiceId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
       }
