@@ -166,6 +166,8 @@ let lastSyncErrorDetail = '';
 let cloudSyncPaused = false;
 let mediaMigrationPromise = null;
 let cachedGeminiModel = '';
+let cachedGeminiModelList = null;
+let cachedGeminiModelListKey = '';
 const CLOUD_FETCH_TIMEOUT_MS = 15000;
 const CLOUD_SYNC_LOCK_MAX_MS = 35000;
 const REAL_NET_PROBE_TIMEOUT_MS = 3500;
@@ -3177,6 +3179,8 @@ async function saveCloudConfig(e) {
   }
   config.geminiKey = document.getElementById('gemini-key').value.trim();
   cachedGeminiModel = '';
+  cachedGeminiModelList = null;
+  cachedGeminiModelListKey = '';
   saveConfigLocal();
   showToast('✅ Gemini API Key guardada');
 }
@@ -7122,29 +7126,79 @@ Devolvé ÚNICAMENTE un objeto JSON válido con esta estructura exacta:
 }
 
 async function getAvailableGeminiModels(apiKey) {
-  if (cachedGeminiModel) return [cachedGeminiModel];
-  const preferred = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview', 'gemini-2.5-flash', 'gemini-flash-latest'];
+  const key = String(apiKey || '').trim();
+  const preferred = [
+    'gemini-3.5-flash-lite',
+    'gemini-helium',
+    'gemini-2.5-flash',
+    'gemini-flash-latest'
+  ];
+
+  const prioritize = (list) => {
+    const ordered = [];
+    if (cachedGeminiModel && cachedGeminiModelListKey === key && (!list.length || list.includes(cachedGeminiModel))) {
+      ordered.push(cachedGeminiModel);
+    }
+    preferred.forEach(p => { if ((!list.length || list.includes(p)) && !ordered.includes(p)) ordered.push(p); });
+    list.filter(n => n.includes('flash-lite')).forEach(v => { if (!ordered.includes(v)) ordered.push(v); });
+    list.forEach(v => { if (!ordered.includes(v)) ordered.push(v); });
+    return ordered;
+  };
+
+  if (Array.isArray(cachedGeminiModelList) && cachedGeminiModelList.length && cachedGeminiModelListKey === key) {
+    return prioritize(cachedGeminiModelList);
+  }
+
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`);
-    if (!res.ok) return preferred;
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`);
+    if (!res.ok) return prioritize([]);
     const data = await res.json();
     const valid = (data.models || [])
       .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-      .map(m => m.name.replace(/^models\//, ''))
-      .filter(name => name.includes('flash') && !name.includes('image') && !name.includes('audio') && !name.includes('tts'));
+      .map(m => String(m.name || '').replace(/^models\//, ''))
+      .filter(name => {
+        const lower = name.toLowerCase();
+        if (!lower.includes('flash') && lower !== 'gemini-helium') return false;
+        if (/gemini-1\.5|gemini-2\.0|image|audio|tts|live|thinking|embedding|robotics|computer-use|learnlm/.test(lower)) return false;
+        return true;
+      });
 
-    if (!valid.length) return preferred;
+    if (!valid.length) return prioritize([]);
 
-    const ordered = [];
-    preferred.forEach(p => { if (valid.includes(p)) ordered.push(p); });
-    valid.forEach(v => { if (!ordered.includes(v)) ordered.push(v); });
-    return ordered;
+    cachedGeminiModelList = valid;
+    cachedGeminiModelListKey = key;
+    return prioritize(valid);
   } catch (e) {
-    return preferred;
+    return prioritize([]);
   }
 }
 
-async function callGeminiWithFallback(partsArray) {
+function buildGeminiGenerationConfigForModel(model, options = {}, flags = {}) {
+  const lower = String(model || '').toLowerCase();
+  const cfg = {
+    responseMimeType: 'application/json'
+  };
+
+  if (!flags.omitTemperature && !/gemini-helium|gemini-4/.test(lower)) {
+    cfg.temperature = typeof options.temperature === 'number' ? options.temperature : 0.1;
+  }
+
+  if (options.responseSchema && !flags.omitSchema) {
+    cfg.responseSchema = options.responseSchema;
+  }
+
+  if (!flags.omitThinking && options.disableThinking !== false) {
+    if (/gemini-2\.5/.test(lower)) {
+      cfg.thinkingConfig = { thinkingBudget: 0 };
+    } else if (/gemini-helium|gemini-3|gemini-4/.test(lower)) {
+      cfg.thinkingConfig = { thinkingLevel: options.thinkingLevel || 'minimal' };
+    }
+  }
+
+  return cfg;
+}
+
+async function callGeminiWithFallback(partsArray, options = {}) {
   const apiKey = (config.geminiKey || '').trim();
   if (!apiKey) throw new Error('Falta configurar la Gemini API Key en Nube & IA.');
 
@@ -7152,49 +7206,68 @@ async function callGeminiWithFallback(partsArray) {
   let lastError = 'Error desconocido';
 
   for (const model of models) {
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: partsArray }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.1
+    const flags = { omitThinking: false, omitSchema: false, omitTemperature: false };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const generationConfig = buildGeminiGenerationConfigForModel(model, options, flags);
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: partsArray }],
+            generationConfig
+          })
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = (data.error && data.error.message) ? data.error.message : `HTTP ${res.status}`;
+          lastError = msg;
+          if (res.status === 400) {
+            const lowerMsg = msg.toLowerCase();
+            if (!flags.omitThinking && generationConfig.thinkingConfig && /thinking|budget|level/.test(lowerMsg)) {
+              flags.omitThinking = true;
+              continue;
+            }
+            if (!flags.omitSchema && generationConfig.responseSchema && /schema|property|additionalproperties|enum/.test(lowerMsg)) {
+              flags.omitSchema = true;
+              continue;
+            }
+            if (!flags.omitTemperature && generationConfig.temperature !== undefined && /temperature/.test(lowerMsg)) {
+              flags.omitTemperature = true;
+              continue;
+            }
           }
-        })
-      });
+          if (cachedGeminiModel === model) cachedGeminiModel = '';
+          break;
+        }
 
-      const data = await res.json();
-      if (!res.ok) {
-        cachedGeminiModel = '';
-        lastError = (data.error && data.error.message) ? data.error.message : `HTTP ${res.status}`;
-        continue;
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        if (!rawText) {
+          lastError = 'Respuesta vacía de Gemini';
+          break;
+        }
+
+        cachedGeminiModel = model;
+        cachedGeminiModelListKey = apiKey;
+        const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+        const firstBracket = cleaned.indexOf('[');
+        const firstBrace = cleaned.indexOf('{');
+
+        if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
+          const lastBracket = cleaned.lastIndexOf(']');
+          const arr = JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
+          return { operaciones: arr };
+        }
+
+        const lastBrace = cleaned.lastIndexOf('}');
+        const jsonStr = (firstBrace !== -1 && lastBrace !== -1) ? cleaned.slice(firstBrace, lastBrace + 1) : cleaned;
+        return JSON.parse(jsonStr);
+      } catch (err) {
+        if (cachedGeminiModel === model) cachedGeminiModel = '';
+        lastError = err.message || String(err);
+        break;
       }
-
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      if (!rawText) {
-        lastError = 'Respuesta vacía de Gemini';
-        continue;
-      }
-
-      cachedGeminiModel = model;
-      const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-      const firstBracket = cleaned.indexOf('[');
-      const firstBrace = cleaned.indexOf('{');
-
-      if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
-        const lastBracket = cleaned.lastIndexOf(']');
-        const arr = JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
-        return { operaciones: arr };
-      }
-
-      const lastBrace = cleaned.lastIndexOf('}');
-      const jsonStr = (firstBrace !== -1 && lastBrace !== -1) ? cleaned.slice(firstBrace, lastBrace + 1) : cleaned;
-      return JSON.parse(jsonStr);
-    } catch (err) {
-      cachedGeminiModel = '';
-      lastError = err.message || String(err);
     }
   }
 
@@ -18717,6 +18790,7 @@ async function loadInvoiceFileIntoModal(file) {
     currentInvoiceAttachment = parsed;
     currentInvoiceAttachmentRemoved = false;
     renderInvoiceModalAttachmentUI();
+    setInvoiceAiStatus('');
     showToast(`📎 Archivo listo: ${parsed.fileName}`);
   } catch (err) {
     console.error('Error leyendo archivo de factura:', err);
@@ -18731,6 +18805,7 @@ function removeInvoiceModalAttachment() {
   const input = document.getElementById('invoice-file-input');
   if (input) input.value = '';
   renderInvoiceModalAttachmentUI();
+  setInvoiceAiStatus('');
 }
 
 function getInlineDataPayloadFromDataUrl(dataUrl, fallbackMime = 'application/pdf') {
@@ -18956,12 +19031,145 @@ function removeInvoiceAiItem(uid) {
   renderInvoiceAiReview();
 }
 
+let isAnalyzingInvoiceAi = false;
+const invoiceAiCompressedCache = new WeakMap();
+
+const INVOICE_AI_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    direccion: { type: 'string', enum: ['COMPRA_PROVEEDOR', 'VENTA_CLIENTE'] },
+    empresa: { type: 'string', enum: ['WMARK', 'VGR', 'MOSKU', 'OTRA'] },
+    proveedorOCliente: { type: 'string' },
+    fecha: { type: 'string' },
+    numero: { type: 'string' },
+    montoTotal: { type: 'number' },
+    estado: { type: 'string', enum: ['PAGADA', 'PENDIENTE'] },
+    observaciones: { type: 'string' },
+    items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          nombre: { type: 'string' },
+          cantidad: { type: 'number' },
+          costoUnitario: { type: 'number' },
+          subtotal: { type: 'number' }
+        },
+        required: ['nombre', 'cantidad', 'costoUnitario', 'subtotal']
+      }
+    }
+  },
+  required: ['direccion', 'empresa', 'proveedorOCliente', 'fecha', 'numero', 'montoTotal', 'estado', 'items']
+};
+
+function setInvoiceAiStatus(message = '', state = '') {
+  const el = document.getElementById('invoice-ai-status');
+  if (!el) return;
+  if (!message) {
+    el.style.display = 'none';
+    el.textContent = '';
+    el.className = 'invoice-ai-status';
+    return;
+  }
+  el.textContent = message;
+  el.className = `invoice-ai-status${state ? ' is-' + state : ''}`;
+  el.style.display = 'flex';
+}
+
+function estimateBase64DataUrlBytes(dataUrl) {
+  const raw = String(dataUrl || '');
+  const idx = raw.indexOf(',');
+  if (idx === -1) return 0;
+  const b64 = raw.slice(idx + 1).replace(/\s+/g, '');
+  const pad = b64.endsWith('==') ? 2 : (b64.endsWith('=') ? 1 : 0);
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+}
+
+async function compressInvoiceImageForAI(dataUrl, maxSide = 1440, quality = 0.78) {
+  const originalBytes = estimateBase64DataUrlBytes(dataUrl);
+  const img = await loadImageElementFromSrc(dataUrl);
+  let width = img.naturalWidth || img.width || 0;
+  let height = img.naturalHeight || img.height || 0;
+  if (!width || !height) {
+    return { dataUrl, originalBytes, compressedBytes: originalBytes, width, height, didCompress: false };
+  }
+
+  const needsResize = width > maxSide || height > maxSide;
+  if (needsResize) {
+    if (width >= height) {
+      height = Math.max(1, Math.round((height * maxSide) / width));
+      width = maxSide;
+    } else {
+      width = Math.max(1, Math.round((width * maxSide) / height));
+      height = maxSide;
+    }
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+
+  const jpegUrl = canvas.toDataURL('image/jpeg', quality);
+  const compressedBytes = estimateBase64DataUrlBytes(jpegUrl);
+  const isAlreadySmallJpeg = /^data:image\/jpeg;base64,/i.test(String(dataUrl || '')) && !needsResize;
+
+  if (isAlreadySmallJpeg || (compressedBytes > 0 && originalBytes > 0 && compressedBytes >= originalBytes)) {
+    return { dataUrl, originalBytes, compressedBytes: originalBytes, width: img.naturalWidth || width, height: img.naturalHeight || height, didCompress: false };
+  }
+  return { dataUrl: jpegUrl, originalBytes, compressedBytes, width, height, didCompress: true };
+}
+
+function compactInvoiceTextForAI(text, maxChars = 12000) {
+  return String(text || '')
+    .replace(/\r/g, '')
+    .split('\n')
+    .map(line => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(line => line && !/^[,;\s|]+$/.test(line))
+    .join('\n')
+    .slice(0, maxChars)
+    .trim();
+}
+
+function buildCompactInvoiceCatalogHint(textHint = '') {
+  const cleaned = compactInvoiceTextForAI(textHint, 4000);
+  if (!cleaned) return '';
+  const norm = (s) => stripAccents(String(s || '').toLowerCase());
+  const haystack = norm(cleaned);
+  const tokens = Array.from(new Set(haystack.split(/[^a-z0-9]+/).filter(t => t.length >= 3)));
+  if (!tokens.length) return '';
+
+  const ranked = (db.inv || [])
+    .filter(p => !isInvCombo(p) && p.producto)
+    .map(p => {
+      const nameNorm = norm(`${p.codigo || ''} ${p.producto || ''}`);
+      let score = 0;
+      if (p.codigo && haystack.includes(norm(p.codigo))) score += 5;
+      for (const tok of tokens) {
+        if (nameNorm.includes(tok)) score += 1;
+      }
+      return { p, score };
+    })
+    .filter(entry => entry.score >= 2)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 20)
+    .map(({ p }) => `${p.codigo}:${String(p.producto).slice(0, 38)}`);
+
+  return ranked.length ? `Referencia breve: ${ranked.join(' | ')}\n` : '';
+}
+
 function dismissInvoiceAiReview() {
   currentInvoiceAiDraft = null;
   renderInvoiceAiReview();
+  setInvoiceAiStatus('');
 }
 
 async function analyzeInvoiceWithAI() {
+  if (isAnalyzingInvoiceAi) return;
+
   if (!config.geminiKey) {
     showToast('Configurá tu Gemini API Key en Nube & IA para usar la IA');
     closeModal('invoice-modal');
@@ -18976,59 +19184,65 @@ async function analyzeInvoiceWithAI() {
     return;
   }
 
+  isAnalyzingInvoiceAi = true;
+  const startedAt = performance.now();
   const btn = document.getElementById('btn-analyze-invoice-ai');
-  const prevBtnText = btn ? btn.textContent : '';
-  if (btn) {
+  const prevBtnText = btn ? btn.textContent : '✨ Analizar Factura con IA';
+  const setBtnLabel = (txt) => {
+    if (!btn) return;
     btn.disabled = true;
-    btn.textContent = '⏳ Analizando factura...';
-  }
+    btn.classList.add('is-loading');
+    btn.textContent = txt;
+  };
+
+  let sizeNote = '';
 
   try {
-    const invCatalog = (db.inv || []).filter(p => !isInvCombo(p)).slice(0, 120).map(p => `${p.codigo}:${p.producto}`).join(' | ');
-    const promptText = `Analizá esta factura o comprobante comercial argentino de insumos de barbería (Rapibarbe) y devolvé ÚNICAMENTE un objeto JSON válido (sin markdown ni texto extra).
-
-Catálogo actual de referencia: ${invCatalog || 'Sin productos aún'}
-
-Esquema JSON obligatorio:
-{
-  "direccion": "COMPRA_PROVEEDOR" | "VENTA_CLIENTE",
-  "empresa": "WMARK" | "VGR" | "MOSKU" | "OTRA",
-  "proveedorOCliente": "Nombre del proveedor o cliente",
-  "fecha": "YYYY-MM-DD",
-  "numero": "Número de comprobante o factura",
-  "montoTotal": 0,
-  "estado": "PAGADA" | "PENDIENTE",
-  "observaciones": "Resumen breve opcional",
-  "items": [
-    { "nombre": "Nombre del producto en mayúsculas", "cantidad": 1, "costoUnitario": 0, "subtotal": 0 }
-  ]
-}
-
-Reglas:
-- Si la factura es de compra a proveedor / distribuidor (Wmark, VGR, Mosku u otro mayorista), usá direccion="COMPRA_PROVEEDOR".
-- Si es una factura emitida hacia una barbería o cliente final, usá direccion="VENTA_CLIENTE".
-- Si el emisor/marca es Wmark -> "WMARK", VGR -> "VGR", Mosku -> "MOSKU", cualquier otro proveedor -> "OTRA".
-- Todos los montos deben ser números enteros o decimales positivos en ARS (sin símbolo $ ni separadores de miles).
-- Si falta la fecha, usá "${todayISO()}".
-- En "items", incluí cada producto detectado con su cantidad real y precio unitario (costoUnitario).`;
-
     const parts = [];
+    const compactedPreview = att && att.previewText ? compactInvoiceTextForAI(att.previewText, 12000) : '';
+    const compactedRaw = compactInvoiceTextForAI(rawText, 3000);
+
     if (att) {
       const kind = att.kind || detectInvoiceFileKind(att.fileName, att.fileType);
-      if (kind === 'PDF' || kind === 'IMAGE') {
-        const inlineObj = getInlineDataPayloadFromDataUrl(att.dataUrl, kind === 'PDF' ? 'application/pdf' : 'image/jpeg');
+      if (kind === 'IMAGE') {
+        let compressed = invoiceAiCompressedCache.get(att);
+        if (!compressed) {
+          setBtnLabel('Optimizando imagen...');
+          setInvoiceAiStatus('Optimizando imagen para enviarla más rápido...', 'working');
+          compressed = await compressInvoiceImageForAI(att.dataUrl, 1440, 0.78);
+          invoiceAiCompressedCache.set(att, compressed);
+        }
+        if (compressed.didCompress && compressed.originalBytes > compressed.compressedBytes) {
+          sizeNote = ` (${formatFileSizeShort(compressed.originalBytes)} → ${formatFileSizeShort(compressed.compressedBytes)})`;
+        }
+        const inlineObj = getInlineDataPayloadFromDataUrl(compressed.dataUrl, 'image/jpeg');
+        if (inlineObj) parts.push({ inline_data: inlineObj });
+      } else if (kind === 'PDF') {
+        const inlineObj = getInlineDataPayloadFromDataUrl(att.dataUrl, 'application/pdf');
         if (inlineObj) parts.push({ inline_data: inlineObj });
       }
-      if (att.previewText) {
-        parts.push({ text: `CONTENIDO EXTRAÍDO DEL ARCHIVO (${att.fileName}):\n${att.previewText.slice(0, 22000)}` });
+      if (compactedPreview) {
+        parts.push({ text: `TEXTO DEL ARCHIVO (${att.fileName}):\n${compactedPreview}` });
       }
     }
-    if (rawText) {
-      parts.push({ text: `TEXTO / ACLARACIÓN ADICIONAL DEL USUARIO:\n${rawText}` });
+
+    if (compactedRaw) {
+      parts.push({ text: `ACLARACIÓN:\n${compactedRaw}` });
     }
+
+    setBtnLabel('Leyendo factura...');
+    setInvoiceAiStatus(`Leyendo factura con IA...${sizeNote}`, 'working');
+
+    const catalogHint = buildCompactInvoiceCatalogHint([compactedPreview, compactedRaw].filter(Boolean).join('\n'));
+    const promptText = `Extraé datos de esta factura de barbería (Argentina, ARS). Respondé SOLO el JSON del esquema.
+${catalogHint}Reglas: compra a proveedor/mayorista (Wmark/VGR/Mosku/otro)=COMPRA_PROVEEDOR; venta a cliente=VENTA_CLIENTE. Marca WMARK/VGR/MOSKU/OTRA. Montos numéricos positivos sin $. Si falta fecha usá ${todayISO()}. Incluí cada producto en items con nombre en MAYÚSCULAS, cantidad, costoUnitario y subtotal.`;
+
     parts.push({ text: promptText });
 
-    const rawAi = await callGeminiWithFallback(parts);
+    const rawAi = await callGeminiWithFallback(parts, {
+      responseSchema: INVOICE_AI_RESPONSE_SCHEMA,
+      thinkingLevel: 'minimal'
+    });
     const data = Array.isArray(rawAi?.operaciones) ? (rawAi.operaciones[0] || {}) : (rawAi || {});
 
     const dir = String(data.direccion || '').toUpperCase().includes('VENTA') ? 'VENTA_CLIENTE' : 'COMPRA_PROVEEDOR';
@@ -19056,13 +19270,19 @@ Reglas:
 
     syncInvoiceAiDraftToFormFields();
     renderInvoiceAiReview();
-    showToast(`✨ Factura analizada: ${matchedItems.length} ítem(s) detectado(s)`);
+    const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
+    setInvoiceAiStatus(`✓ Listo en ${elapsedSec}s · ${matchedItems.length} ítem(s) detectado(s)${sizeNote}`, 'done');
+    showToast(`✨ Factura analizada en ${elapsedSec}s: ${matchedItems.length} ítem(s)`);
   } catch (err) {
     console.error('Error analizando factura con IA:', err);
-    showToast(`⚠️ ${err.message || 'No se pudo analizar la factura con IA'}`);
+    const errMsg = err.message || 'No se pudo analizar la factura con IA';
+    setInvoiceAiStatus(`⚠️ ${errMsg}`, 'error');
+    showToast(`⚠️ ${errMsg}`);
   } finally {
+    isAnalyzingInvoiceAi = false;
     if (btn) {
       btn.disabled = false;
+      btn.classList.remove('is-loading');
       btn.textContent = prevBtnText || '✨ Analizar Factura con IA';
     }
   }
@@ -19379,6 +19599,7 @@ function resetInvoiceModalForm() {
   currentInvoiceAiDraft = null;
   renderInvoiceModalAttachmentUI();
   renderInvoiceAiReview();
+  setInvoiceAiStatus('');
   setInvoiceModalMode('ATTACH');
 }
 

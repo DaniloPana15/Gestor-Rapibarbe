@@ -5662,6 +5662,65 @@ input:focus, select:focus, textarea:focus {
 .invoice-ai-btn {
   flex: 0 0 auto;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.invoice-ai-btn:disabled,
+.invoice-ai-btn.is-loading {
+  opacity: 0.78;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.invoice-ai-btn.is-loading::before {
+  content: "";
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  animation: invoiceAiSpin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes invoiceAiSpin {
+  to { transform: rotate(360deg); }
+}
+
+.invoice-ai-status {
+  margin-top: 2px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.55);
+  color: #cbd5e1;
+}
+
+.invoice-ai-status.is-working {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(14, 165, 233, 0.12);
+  color: #bae6fd;
+}
+
+.invoice-ai-status.is-done {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.12);
+  color: #a7f3d0;
+}
+
+.invoice-ai-status.is-error {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fecaca;
 }
 
 .invoice-ai-review-card {
