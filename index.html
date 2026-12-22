@@ -2110,6 +2110,10 @@
             <button type="button" id="btn-analyze-invoice-ai" class="btn-primary invoice-ai-btn" onclick="analyzeInvoiceWithAI()">✨ Analizar Factura con IA</button>
           </div>
           <div id="invoice-ai-status" class="invoice-ai-status" aria-live="polite" style="display:none;"></div>
+          <div class="invoice-manual-items-bar" id="invoice-manual-items-bar">
+            <button type="button" class="btn-sm btn-ghost invoice-open-items-btn" onclick="ensureInvoiceAiDraftAndAddItem()">➕ Cargar productos de la factura manualmente (con foto)</button>
+          </div>
+          <input type="file" id="invoice-item-photo-input" accept="image/*" onchange="handleInvoiceItemPhotoSelect(event)" hidden />
 
           <!-- TARJETA DE REVISIÓN IA EDITABLE -->
           <div id="invoice-ai-review-card" class="invoice-ai-review-card" style="display:none;"></div>

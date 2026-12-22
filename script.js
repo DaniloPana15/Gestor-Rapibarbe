@@ -18821,9 +18821,20 @@ function getInlineDataPayloadFromDataUrl(dataUrl, fallbackMime = 'application/pd
   };
 }
 
+let pendingInvoiceItemPhotoUid = '';
+
+function sanitizeInvoiceItemCode(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+}
+
+function getNextUniqueInvoiceProductCode(extraUsedCodes = []) {
+  const virtualInv = [...(db.inv || []), ...extraUsedCodes.map(c => ({ codigo: c }))];
+  return getNextProductCode(virtualInv);
+}
+
 function buildMatchedAiInvoiceItems(rawItems) {
   const items = Array.isArray(rawItems) ? rawItems : [];
-  const virtualInv = [...(db.inv || [])];
+  const usedCodes = [];
 
   return items.map((it, idx) => {
     const rawName = String(it.nombre || it.producto || it.descripcion || '').trim().toUpperCase();
@@ -18834,21 +18845,78 @@ function buildMatchedAiInvoiceItems(rawItems) {
 
     let predictedCode = '';
     if (!matched) {
-      predictedCode = getNextProductCode(virtualInv);
-      virtualInv.push({ codigo: predictedCode });
+      predictedCode = getNextUniqueInvoiceProductCode(usedCodes);
+      usedCodes.push(predictedCode);
     }
 
+    const effectiveCosto = costoU || (qty > 0 ? Math.round(subtotal / qty) : 0);
+
     return {
-      _uid: 'FACIT-' + (idx + 1) + '-' + Date.now(),
-      nombre: rawName || 'PRODUCTO SIN NOMBRE',
+      _uid: 'FACIT-' + (idx + 1) + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
+      codigo: matched ? String(matched.codigo || '').trim().toUpperCase() : predictedCode,
+      nombre: rawName || (matched ? String(matched.producto || '').trim().toUpperCase() : 'PRODUCTO SIN NOMBRE'),
+      _nameEdited: false,
       cantidad: qty,
-      costoUnitario: costoU || (qty > 0 ? Math.round(subtotal / qty) : 0),
-      subtotal,
+      costoUnitario: effectiveCosto,
+      subtotal: qty * effectiveCosto,
       matchedCodigo: matched ? matched.codigo : '__NEW__',
       predictedNewCode: predictedCode,
-      ventaSugerida: matched ? Math.max(0, Number(matched.venta) || 0) : ''
+      ventaSugerida: matched ? Math.max(0, Number(matched.venta) || 0) : '',
+      _photoFullDataUrl: '',
+      _photoThumbDataUrl: '',
+      _searchOpen: false,
+      _searchQuery: ''
     };
   });
+}
+
+function getInvoiceItemMarginMeta(costo, venta) {
+  const c = Math.max(0, Number(costo) || 0);
+  const hasVenta = venta !== '' && venta !== null && venta !== undefined && Number(venta) > 0;
+  if (!hasVenta || c <= 0) {
+    return { text: 'Ganancia: —', cls: '' };
+  }
+  const pct = calcInvMarginPct(c, Number(venta) || 0);
+  if (pct === null) return { text: 'Ganancia: —', cls: '' };
+  const cls = pct > 0 ? 'is-positive' : (pct < 0 ? 'is-negative' : 'is-zero');
+  const sign = pct > 0 ? '+' : '';
+  return { text: `Ganancia: ${sign}${pct}%`, cls };
+}
+
+function syncInvoiceTotalsFromItems(forceUpdateForm = true) {
+  if (!currentInvoiceAiDraft) return 0;
+  const items = Array.isArray(currentInvoiceAiDraft.items) ? currentInvoiceAiDraft.items : [];
+  const total = items.reduce((acc, it) => {
+    const q = Math.max(1, Math.round(Number(it.cantidad) || 1));
+    const c = Math.max(0, Math.round(Number(it.costoUnitario) || 0));
+    it.subtotal = q * c;
+    return acc + it.subtotal;
+  }, 0);
+  currentInvoiceAiDraft.montoTotal = total;
+
+  const chip = document.getElementById('invoice-ai-total-chip');
+  if (chip) chip.textContent = `Total ítems: ${fmtMoney(total)}`;
+
+  if (forceUpdateForm) {
+    const montoEl = document.getElementById('invoice-monto');
+    if (montoEl) montoEl.value = total;
+    const detalleEl = document.getElementById('invoice-detalle');
+    if (detalleEl) {
+      const summary = items
+        .map(it => `${Math.max(1, Math.round(Number(it.cantidad) || 1))}x ${String(it.nombre || 'PRODUCTO').trim()}`)
+        .filter(Boolean)
+        .join(', ')
+        .slice(0, 2000);
+      detalleEl.value = summary || currentInvoiceAiDraft.observaciones || '';
+    }
+    const condEl = document.getElementById('invoice-condicion');
+    const pagadoEl = document.getElementById('invoice-pagado');
+    if (condEl && condEl.value === 'CONTADO' && pagadoEl) {
+      pagadoEl.value = total;
+    }
+    onInvoiceCondicionChange();
+  }
+  return total;
 }
 
 function syncInvoiceAiDraftToFormFields() {
@@ -18871,13 +18939,16 @@ function syncInvoiceAiDraftToFormFields() {
   if (document.getElementById('invoice-pagado')) {
     document.getElementById('invoice-pagado').value = isCredit ? 0 : Math.round(d.montoTotal || 0);
   }
-  if (d.montoTotal > 0 && document.getElementById('invoice-monto')) {
-    document.getElementById('invoice-monto').value = Math.round(d.montoTotal);
-  }
-  onInvoiceCondicionChange();
-  if (document.getElementById('invoice-detalle')) {
-    const summaryItems = (d.items || []).map(it => `${it.cantidad}x ${it.nombre}`).join(', ');
-    document.getElementById('invoice-detalle').value = summaryItems || d.observaciones || '';
+  if ((d.items || []).length > 0) {
+    syncInvoiceTotalsFromItems(true);
+  } else {
+    if (d.montoTotal > 0 && document.getElementById('invoice-monto')) {
+      document.getElementById('invoice-monto').value = Math.round(d.montoTotal);
+    }
+    onInvoiceCondicionChange();
+    if (document.getElementById('invoice-detalle')) {
+      document.getElementById('invoice-detalle').value = (d.observaciones || '').slice(0, 2000);
+    }
   }
   if (d.observaciones && document.getElementById('invoice-notas')) {
     document.getElementById('invoice-notas').value = d.observaciones;
@@ -18896,71 +18967,153 @@ function updateInvoiceSaveButtonLabel() {
   btn.textContent = willImpact ? '✅ Guardar Factura e Impactar en Stock' : '💾 Guardar Factura';
 }
 
+function renderInvoiceItemSuggestionsHtml(uid, queryText) {
+  const q = String(queryText || '').trim();
+  const candidates = q
+    ? findProductSuggestions(q, 8).map(s => s.product).filter(p => p && !isInvCombo(p))
+    : (db.inv || []).filter(p => !isInvCombo(p)).slice(0, 8);
+
+  if (!candidates.length) {
+    return `<div class="muted" style="font-size:11.5px; padding:4px 2px;">Sin coincidencias en Stock. Podés crearlo como producto nuevo.</div>`;
+  }
+
+  return candidates.map(p => {
+    const thumb = getInvThumbSrc(p);
+    const safeCode = escapeAttr(p.codigo);
+    return `
+      <button type="button" class="invoice-item-suggest-opt" onclick="selectInvoiceAiItemProduct('${escapeAttr(uid)}', '${safeCode}')">
+        ${thumb
+          ? `<img src="${escapeAttr(thumb)}" class="invoice-item-suggest-thumb" alt="" />`
+          : `<span class="invoice-item-suggest-thumb">📦</span>`}
+        <div class="invoice-item-suggest-meta">
+          <span class="invoice-item-suggest-title">${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)}</span>
+          <span class="invoice-item-suggest-sub">Stock: ${Number(p.stock) || 0} · Costo: ${fmtMoney(p.costo || 0)} · Venta: ${fmtMoney(p.venta || 0)}</span>
+        </div>
+      </button>
+    `;
+  }).join('');
+}
+
 function renderInvoiceAiReview() {
   const card = document.getElementById('invoice-ai-review-card');
+  const manualBar = document.getElementById('invoice-manual-items-bar');
   if (!card) return;
   if (!currentInvoiceAiDraft) {
     card.style.display = 'none';
     card.innerHTML = '';
+    if (manualBar) manualBar.style.display = 'flex';
     updateInvoiceSaveButtonLabel();
     return;
   }
+  if (manualBar) manualBar.style.display = 'none';
 
   const d = currentInvoiceAiDraft;
   const isCompra = d.direccion === 'COMPRA_PROVEEDOR';
   const physProducts = (db.inv || []).filter(p => !isInvCombo(p));
+  const itemsTotal = (d.items || []).reduce((acc, it) => acc + ((Math.max(1, Math.round(Number(it.cantidad) || 1))) * (Math.max(0, Math.round(Number(it.costoUnitario) || 0)))), 0);
 
   const itemsHtml = (d.items || []).length
     ? d.items.map(it => {
+        const uidAttr = escapeAttr(it._uid);
         const matchedProd = (it.matchedCodigo && it.matchedCodigo !== '__NEW__')
           ? physProducts.find(p => p.codigo === it.matchedCodigo)
           : null;
         const isExisting = Boolean(matchedProd);
-        const newStockVal = isExisting ? ((Number(matchedProd.stock) || 0) + (Number(it.cantidad) || 0)) : it.cantidad;
-        const prodOpts = [
-          `<option value="__NEW__" ${!isExisting ? 'selected' : ''}>✨ Crear producto nuevo (${escapeAttr(it.predictedNewCode || 'AUTO')})</option>`,
-          ...physProducts.map(p => `<option value="${escapeAttr(p.codigo)}" ${matchedProd && p.codigo === matchedProd.codigo ? 'selected' : ''}>${escapeAttr(p.codigo)} · ${escapeAttr(p.producto)} (Stock: ${Number(p.stock) || 0})</option>`)
-        ].join('');
+        const newStockVal = isExisting ? ((Number(matchedProd.stock) || 0) + (Math.max(1, Math.round(Number(it.cantidad) || 1)))) : (Math.max(1, Math.round(Number(it.cantidad) || 1)));
+        const existingThumb = isExisting ? getInvThumbSrc(matchedProd) : '';
+        const stagedThumb = it._photoThumbDataUrl || it._photoFullDataUrl || '';
+        const displayThumb = stagedThumb || existingThumb;
+        const displayCode = isExisting ? matchedProd.codigo : (it.codigo || it.predictedNewCode || 'AUTO');
+        const rowSubtotal = Math.max(1, Math.round(Number(it.cantidad) || 1)) * Math.max(0, Math.round(Number(it.costoUnitario) || 0));
+        const marginMeta = getInvoiceItemMarginMeta(it.costoUnitario, it.ventaSugerida);
 
         return `
-          <div class="invoice-ai-item-row ${isExisting ? 'is-existing' : 'is-new'}">
+          <div class="invoice-ai-item-row ${isExisting ? 'is-existing' : 'is-new'}" id="inv-ai-row-${uidAttr}">
             <div class="invoice-ai-item-head">
               <span class="kpi-badge ${isExisting ? 'badge-green' : 'badge-amber'}">
-                ${isExisting ? `Ya existe en Stock (${escapeAttr(matchedProd.codigo)})` : `✨ Producto Nuevo (${escapeAttr(it.predictedNewCode || 'AUTO')})`}
+                ${isExisting ? `En Stock (${escapeAttr(matchedProd.codigo)})` : `✨ Producto Nuevo (${escapeAttr(displayCode)})`}
               </span>
-              ${isExisting
-                ? `<span class="invoice-ai-stock-diff">Stock: ${Number(matchedProd.stock) || 0} → <strong>${newStockVal}</strong> · Costo: ${fmtMoney(matchedProd.costo || 0)} → <strong>${fmtMoney(it.costoUnitario)}</strong></span>`
-                : `<span class="invoice-ai-stock-diff">Stock inicial: <strong>${it.cantidad}</strong></span>`}
-              <button type="button" class="btn-icon btn-icon-del" onclick="removeInvoiceAiItem('${it._uid}')" title="Quitar ítem">✕</button>
+              <span class="invoice-ai-stock-diff" id="inv-ai-diff-${uidAttr}">
+                ${isExisting
+                  ? `Stock: ${Number(matchedProd.stock) || 0} → <strong>${newStockVal}</strong> · Costo: ${fmtMoney(matchedProd.costo || 0)} → <strong>${fmtMoney(it.costoUnitario)}</strong>`
+                  : `Stock inicial: <strong>${it.cantidad}</strong>`}
+              </span>
+              <div class="invoice-ai-item-head-actions">
+                <button type="button" class="btn-sm btn-ghost" onclick="toggleInvoiceAiItemSearch('${uidAttr}')" title="Buscar y vincular producto en Inventario">${isExisting ? '🔎 Cambiar' : '🔎 Vincular'}</button>
+                <button type="button" class="btn-icon btn-icon-del" onclick="removeInvoiceAiItem('${uidAttr}')" title="Eliminar producto">✕</button>
+              </div>
             </div>
 
-            <div class="invoice-ai-item-grid">
-              <div class="invoice-ai-field invoice-ai-field-wide">
-                <label>Vincular en Stock</label>
-                <select onchange="updateInvoiceAiItemField('${it._uid}', 'matchedCodigo', this.value)">${prodOpts}</select>
+            ${it._searchOpen ? `
+            <div class="invoice-item-search-box" id="inv-ai-searchbox-${uidAttr}">
+              <div class="invoice-item-search-row">
+                <input type="text" id="inv-ai-search-${uidAttr}" value="${escapeAttr(it._searchQuery || '')}" placeholder="Buscar por código o nombre en Stock..." oninput="onInvoiceAiItemSearchInput('${uidAttr}', this.value)" />
+                ${isExisting ? `<button type="button" class="btn-sm btn-ghost" onclick="markInvoiceAiItemAsNew('${uidAttr}')">✨ Marcar nuevo</button>` : ''}
+                <button type="button" class="btn-icon" onclick="toggleInvoiceAiItemSearch('${uidAttr}')" title="Cerrar buscador">✕</button>
               </div>
-              ${!isExisting ? `
-              <div class="invoice-ai-field invoice-ai-field-wide">
-                <label>Nombre del nuevo producto</label>
-                <input type="text" value="${escapeAttr(it.nombre)}" oninput="updateInvoiceAiItemField('${it._uid}', 'nombre', this.value)" />
-              </div>` : ''}
-              <div class="invoice-ai-field">
-                <label>Cant.</label>
-                <input type="number" min="1" step="1" value="${it.cantidad}" oninput="updateInvoiceAiItemField('${it._uid}', 'cantidad', this.value)" />
+              <div class="invoice-item-suggest-list" id="inv-ai-suggest-${uidAttr}">
+                ${renderInvoiceItemSuggestionsHtml(it._uid, it._searchQuery || '')}
               </div>
-              <div class="invoice-ai-field">
-                <label>Costo u. ($)</label>
-                <input type="number" min="0" step="any" value="${it.costoUnitario}" oninput="updateInvoiceAiItemField('${it._uid}', 'costoUnitario', this.value)" />
+            </div>` : ''}
+
+            <div class="invoice-ai-item-body">
+              <div class="invoice-item-photo-wrap">
+                <button
+                  type="button"
+                  class="invoice-item-photo-drop ${displayThumb ? 'has-photo' : ''}"
+                  onclick="triggerInvoiceItemPhotoUpload('${uidAttr}')"
+                  ondragenter="handleInvoiceItemPhotoDragOver(event, this)"
+                  ondragover="handleInvoiceItemPhotoDragOver(event, this)"
+                  ondragleave="handleInvoiceItemPhotoDragLeave(event, this)"
+                  ondrop="handleInvoiceItemPhotoDrop(event, '${uidAttr}', this)"
+                  title="Tocá o arrastrá una imagen para asignar foto a este producto"
+                >
+                  ${displayThumb
+                    ? `<img src="${escapeAttr(displayThumb)}" alt="${escapeAttr(it.nombre)}" />
+                       ${stagedThumb ? `<span class="invoice-item-photo-badge">Nueva</span>` : ''}`
+                    : `<span style="font-size:18px; line-height:1;">📷</span>
+                       <span class="invoice-item-photo-hint">Soltar o subir</span>`}
+                </button>
+                ${stagedThumb ? `<button type="button" class="invoice-item-photo-clear" onclick="clearInvoiceAiItemPhoto('${uidAttr}')" title="Quitar foto cargada">Quitar</button>` : ''}
               </div>
-              <div class="invoice-ai-field">
-                <label>${isExisting ? 'Venta u. (opc.)' : 'Precio Venta ($)'}</label>
-                <input type="number" min="0" step="any" value="${it.ventaSugerida !== '' ? it.ventaSugerida : ''}" placeholder="${isExisting ? fmtMoney(matchedProd.venta || 0) : '0'}" oninput="updateInvoiceAiItemField('${it._uid}', 'ventaSugerida', this.value)" />
+
+              <div class="invoice-ai-item-fields">
+                <div class="invoice-ai-top-fields">
+                  <div class="invoice-ai-field">
+                    <label>Código ${isExisting ? '(vinculado)' : '(opc./auto)'}</label>
+                    <input type="text" value="${escapeAttr(displayCode)}" ${isExisting ? 'readonly title="Para cambiar el código usá Cambiar / Vincular o Marcar nuevo"' : ''} placeholder="AUTO" oninput="updateInvoiceAiItemField('${uidAttr}', 'codigo', this.value)" />
+                  </div>
+                  <div class="invoice-ai-field">
+                    <label>Nombre del producto</label>
+                    <input type="text" value="${escapeAttr(it.nombre)}" placeholder="Ej: CLIPPER WMARK NG-202" oninput="updateInvoiceAiItemField('${uidAttr}', 'nombre', this.value)" />
+                  </div>
+                </div>
+
+                <div class="invoice-ai-item-grid">
+                  <div class="invoice-ai-field">
+                    <label>Cant.</label>
+                    <input type="number" min="1" step="1" value="${it.cantidad}" oninput="updateInvoiceAiItemField('${uidAttr}', 'cantidad', this.value)" />
+                  </div>
+                  <div class="invoice-ai-field">
+                    <label>Costo u. ($)</label>
+                    <input type="number" min="0" step="any" value="${it.costoUnitario}" oninput="updateInvoiceAiItemField('${uidAttr}', 'costoUnitario', this.value)" />
+                  </div>
+                  <div class="invoice-ai-field">
+                    <label>${isExisting ? 'Venta u. ($)' : 'Precio Venta ($)'}</label>
+                    <input type="number" min="0" step="any" value="${it.ventaSugerida !== '' ? it.ventaSugerida : ''}" placeholder="${isExisting ? String(Math.max(0, Number(matchedProd.venta) || 0)) : '0'}" oninput="updateInvoiceAiItemField('${uidAttr}', 'ventaSugerida', this.value)" />
+                  </div>
+                </div>
+
+                <div class="invoice-ai-metrics-row">
+                  <span>Subtotal: <strong id="inv-ai-sub-${uidAttr}">${fmtMoney(rowSubtotal)}</strong></span>
+                  <span class="invoice-margin-pill ${marginMeta.cls}" id="inv-ai-margin-${uidAttr}">${marginMeta.text}</span>
+                </div>
               </div>
             </div>
           </div>
         `;
       }).join('')
-    : `<div class="muted" style="font-size:12.5px; padding:8px 0;">No se detectaron renglones individuales de productos; los datos generales de la factura ya están cargados abajo.</div>`;
+    : `<div class="muted" style="font-size:12.5px; padding:8px 0;">No hay productos en la lista. Tocá <strong>"+ Agregar producto"</strong> para sumar ítems manualmente.</div>`;
 
   card.style.display = 'flex';
   card.innerHTML = `
@@ -18969,15 +19122,20 @@ function renderInvoiceAiReview() {
         <button type="button" class="inv-seg-btn ${isCompra ? 'active' : ''}" onclick="setInvoiceAiDirection('COMPRA_PROVEEDOR')">📥 Compra a Proveedor → Ingresa a Stock</button>
         <button type="button" class="inv-seg-btn ${!isCompra ? 'active' : ''}" onclick="setInvoiceAiDirection('VENTA_CLIENTE')">📤 Factura a Cliente</button>
       </div>
-      <button type="button" class="btn-icon" onclick="dismissInvoiceAiReview()" title="Ocultar análisis IA">✕</button>
+      <button type="button" class="btn-icon" onclick="dismissInvoiceAiReview()" title="Ocultar lista de productos">✕</button>
     </div>
 
     <div class="invoice-ai-items-list">${itemsHtml}</div>
 
+    <div class="invoice-ai-footer-bar">
+      <button type="button" class="btn-sm btn-ghost" onclick="addInvoiceAiItem()">➕ Agregar producto</button>
+      <span class="invoice-ai-total-chip" id="invoice-ai-total-chip">Total ítems: ${fmtMoney(itemsTotal)}</span>
+    </div>
+
     ${(d.items || []).length ? `
     <label class="invoice-ai-impact-check">
       <input type="checkbox" id="invoice-impact-stock-chk" ${d.impactStock ? 'checked' : ''} onchange="toggleInvoiceAiImpactStock(this.checked)" />
-      <span><strong>Impactar en Stock</strong> (crear productos nuevos, sumar cantidades y actualizar costos)</span>
+      <span><strong>Actualizar stock y precios en Inventario al guardar</strong> (suma cantidades, actualiza costo/venta/foto y crea productos nuevos con ID PROD_…)</span>
     </label>` : ''}
   `;
   updateInvoiceSaveButtonLabel();
@@ -18996,21 +19154,251 @@ function toggleInvoiceAiImpactStock(checked) {
   updateInvoiceSaveButtonLabel();
 }
 
+function ensureInvoiceAiDraftAndAddItem() {
+  if (!currentInvoiceAiDraft) {
+    currentInvoiceAiDraft = {
+      direccion: 'COMPRA_PROVEEDOR',
+      empresa: document.getElementById('invoice-empresa')?.value || 'OTRA',
+      proveedorOCliente: document.getElementById('invoice-cliente')?.value || '',
+      fecha: document.getElementById('invoice-fecha')?.value || todayISO(),
+      numero: document.getElementById('invoice-numero')?.value || '',
+      montoTotal: Math.max(0, Number(document.getElementById('invoice-monto')?.value) || 0),
+      condicion: document.getElementById('invoice-condicion')?.value === 'CREDITO' ? 'CREDITO' : 'CONTADO',
+      estado: document.getElementById('invoice-estado')?.value || 'PAGADA',
+      observaciones: document.getElementById('invoice-notas')?.value || '',
+      items: [],
+      impactStock: true
+    };
+  }
+  addInvoiceAiItem();
+}
+
+function addInvoiceAiItem() {
+  if (!currentInvoiceAiDraft) {
+    ensureInvoiceAiDraftAndAddItem();
+    return;
+  }
+  if (!Array.isArray(currentInvoiceAiDraft.items)) currentInvoiceAiDraft.items = [];
+  const usedCodes = currentInvoiceAiDraft.items
+    .filter(x => x.matchedCodigo === '__NEW__')
+    .map(x => x.codigo || x.predictedNewCode)
+    .filter(Boolean);
+  const newCode = getNextUniqueInvoiceProductCode(usedCodes);
+  const newItem = {
+    _uid: 'FACIT-MAN-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
+    codigo: newCode,
+    nombre: '',
+    _nameEdited: true,
+    cantidad: 1,
+    costoUnitario: 0,
+    subtotal: 0,
+    matchedCodigo: '__NEW__',
+    predictedNewCode: newCode,
+    ventaSugerida: '',
+    _photoFullDataUrl: '',
+    _photoThumbDataUrl: '',
+    _searchOpen: true,
+    _searchQuery: ''
+  };
+  currentInvoiceAiDraft.items.push(newItem);
+  if (currentInvoiceAiDraft.direccion === 'COMPRA_PROVEEDOR') {
+    currentInvoiceAiDraft.impactStock = true;
+  }
+  renderInvoiceAiReview();
+  syncInvoiceTotalsFromItems(true);
+  setTimeout(() => {
+    const searchEl = document.getElementById('inv-ai-search-' + newItem._uid);
+    if (searchEl && typeof searchEl.focus === 'function') searchEl.focus();
+  }, 20);
+}
+
+function toggleInvoiceAiItemSearch(uid) {
+  if (!currentInvoiceAiDraft) return;
+  const item = (currentInvoiceAiDraft.items || []).find(x => x._uid === uid);
+  if (!item) return;
+  item._searchOpen = !item._searchOpen;
+  if (item._searchOpen && !item._searchQuery) {
+    item._searchQuery = item.matchedCodigo === '__NEW__' ? (item.nombre || '') : '';
+  }
+  renderInvoiceAiReview();
+  if (item._searchOpen) {
+    setTimeout(() => {
+      const el = document.getElementById('inv-ai-search-' + uid);
+      if (el && typeof el.focus === 'function') el.focus();
+    }, 20);
+  }
+}
+
+function onInvoiceAiItemSearchInput(uid, val) {
+  if (!currentInvoiceAiDraft) return;
+  const item = (currentInvoiceAiDraft.items || []).find(x => x._uid === uid);
+  if (!item) return;
+  item._searchQuery = String(val || '');
+  const listEl = document.getElementById('inv-ai-suggest-' + uid);
+  if (listEl) {
+    listEl.innerHTML = renderInvoiceItemSuggestionsHtml(uid, item._searchQuery);
+  }
+}
+
+function selectInvoiceAiItemProduct(uid, codigo) {
+  if (!currentInvoiceAiDraft) return;
+  const item = (currentInvoiceAiDraft.items || []).find(x => x._uid === uid);
+  if (!item) return;
+  const cleanCode = String(codigo || '').trim().toUpperCase();
+  const prod = (db.inv || []).find(p => String(p.codigo || '').trim().toUpperCase() === cleanCode && !isInvCombo(p));
+  if (!prod) return;
+
+  item.matchedCodigo = prod.codigo;
+  item.codigo = prod.codigo;
+  item.nombre = String(prod.producto || '').trim().toUpperCase();
+  item._nameEdited = false;
+  if (!(Number(item.costoUnitario) > 0) && Number(prod.costo) > 0) {
+    item.costoUnitario = Math.round(Number(prod.costo) || 0);
+  }
+  item.ventaSugerida = Math.max(0, Math.round(Number(prod.venta) || 0));
+  item.subtotal = item.cantidad * item.costoUnitario;
+  item._searchOpen = false;
+  item._searchQuery = '';
+  renderInvoiceAiReview();
+  syncInvoiceTotalsFromItems(true);
+}
+
+function markInvoiceAiItemAsNew(uid) {
+  if (!currentInvoiceAiDraft) return;
+  const item = (currentInvoiceAiDraft.items || []).find(x => x._uid === uid);
+  if (!item) return;
+  const usedCodes = (currentInvoiceAiDraft.items || [])
+    .filter(x => x._uid !== uid && x.matchedCodigo === '__NEW__')
+    .map(x => x.codigo || x.predictedNewCode)
+    .filter(Boolean);
+  const newCode = item.predictedNewCode || getNextUniqueInvoiceProductCode(usedCodes);
+  item.matchedCodigo = '__NEW__';
+  item.predictedNewCode = newCode;
+  item.codigo = newCode;
+  item._nameEdited = true;
+  item._searchOpen = false;
+  item._searchQuery = '';
+  renderInvoiceAiReview();
+}
+
+function triggerInvoiceItemPhotoUpload(uid) {
+  pendingInvoiceItemPhotoUid = String(uid || '');
+  const input = document.getElementById('invoice-item-photo-input');
+  if (input) {
+    input.value = '';
+    input.click();
+  }
+}
+
+async function applyPhotoFileToInvoiceAiItem(uid, file) {
+  if (!currentInvoiceAiDraft || !uid || !file) return false;
+  if (!isImageFile(file)) {
+    showToast('⚠️ Arrastrá o elegí un archivo de imagen válido');
+    return false;
+  }
+  const item = (currentInvoiceAiDraft.items || []).find(x => x._uid === uid);
+  if (!item) return false;
+
+  try {
+    const { fullDataUrl, thumbDataUrl } = await processProductPhotoVariants(file);
+    item._photoFullDataUrl = fullDataUrl;
+    item._photoThumbDataUrl = thumbDataUrl;
+    renderInvoiceAiReview();
+    showToast(`📷 Foto lista para "${item.nombre || 'este producto'}" (se guarda al confirmar la factura)`);
+    return true;
+  } catch (err) {
+    console.error('Error procesando foto de ítem de factura:', err);
+    showToast('No se pudo procesar esa foto');
+    return false;
+  }
+}
+
+async function handleInvoiceItemPhotoSelect(event) {
+  const file = event?.target?.files?.[0];
+  const uid = pendingInvoiceItemPhotoUid;
+  pendingInvoiceItemPhotoUid = '';
+  if (event?.target) event.target.value = '';
+  if (!file || !uid) return;
+  await applyPhotoFileToInvoiceAiItem(uid, file);
+}
+
+function clearInvoiceAiItemPhoto(uid) {
+  if (!currentInvoiceAiDraft) return;
+  const item = (currentInvoiceAiDraft.items || []).find(x => x._uid === uid);
+  if (!item) return;
+  item._photoFullDataUrl = '';
+  item._photoThumbDataUrl = '';
+  renderInvoiceAiReview();
+}
+
+function clearInvoicePanelDragHighlightOnly() {
+  const panel = document.getElementById('invoice-attach-panel');
+  const dz = document.getElementById('invoice-file-dropzone');
+  if (panel) panel.classList.remove('is-dragover');
+  if (dz) dz.classList.remove('is-dragover');
+}
+
+function handleInvoiceItemPhotoDragOver(event, el) {
+  if (!hasDragFiles(event)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  clearInvoicePanelDragHighlightOnly();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  if (el && el.classList && !el.classList.contains('is-photo-dragover')) {
+    document.querySelectorAll('.is-photo-dragover').forEach(node => {
+      if (node !== el) node.classList.remove('is-photo-dragover');
+    });
+    el.classList.add('is-photo-dragover');
+  }
+}
+
+function handleInvoiceItemPhotoDragLeave(event, el) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (!el || !el.classList) return;
+  if (event.relatedTarget && el.contains && el.contains(event.relatedTarget)) return;
+  el.classList.remove('is-photo-dragover');
+}
+
+async function handleInvoiceItemPhotoDrop(event, uid, el) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (el && el.classList) el.classList.remove('is-photo-dragover');
+  clearInvoicePanelDragHighlightOnly();
+  clearAllImageDragHighlights();
+  const files = extractDroppedImageFiles(event);
+  if (!files.length) {
+    showToast('⚠️ Soltá una imagen válida (JPG, PNG o WEBP) para la foto del producto');
+    return;
+  }
+  await applyPhotoFileToInvoiceAiItem(uid, files[0]);
+}
+
 function updateInvoiceAiItemField(uid, field, val) {
   if (!currentInvoiceAiDraft) return;
   const item = (currentInvoiceAiDraft.items || []).find(x => x._uid === uid);
   if (!item) return;
 
   if (field === 'matchedCodigo') {
-    item.matchedCodigo = val || '__NEW__';
-    if (item.matchedCodigo !== '__NEW__') {
-      const m = (db.inv || []).find(p => p.codigo === item.matchedCodigo);
-      if (m) item.ventaSugerida = Math.max(0, Number(m.venta) || 0);
+    if (val && val !== '__NEW__') {
+      selectInvoiceAiItemProduct(uid, val);
+    } else {
+      markInvoiceAiItemAsNew(uid);
     }
-    renderInvoiceAiReview();
     return;
   }
-  if (field === 'nombre') item.nombre = String(val || '').toUpperCase();
+  if (field === 'codigo' && item.matchedCodigo === '__NEW__') {
+    const clean = sanitizeInvoiceItemCode(val);
+    item.codigo = clean;
+    item.predictedNewCode = clean;
+    return;
+  }
+  if (field === 'nombre') {
+    item.nombre = String(val || '').toUpperCase();
+    item._nameEdited = true;
+    syncInvoiceTotalsFromItems(true);
+    return;
+  }
   if (field === 'cantidad') {
     item.cantidad = Math.max(1, Math.round(Number(val) || 1));
     item.subtotal = item.cantidad * item.costoUnitario;
@@ -19022,12 +19410,35 @@ function updateInvoiceAiItemField(uid, field, val) {
   if (field === 'ventaSugerida') {
     item.ventaSugerida = val === '' ? '' : Math.max(0, Math.round(Number(val) || 0));
   }
+
+  const subEl = document.getElementById('inv-ai-sub-' + uid);
+  if (subEl) subEl.textContent = fmtMoney(item.subtotal);
+  const marginEl = document.getElementById('inv-ai-margin-' + uid);
+  if (marginEl) {
+    const mm = getInvoiceItemMarginMeta(item.costoUnitario, item.ventaSugerida);
+    marginEl.textContent = mm.text;
+    marginEl.className = `invoice-margin-pill ${mm.cls}`.trim();
+  }
+  const diffEl = document.getElementById('inv-ai-diff-' + uid);
+  if (diffEl) {
+    const matchedProd = (item.matchedCodigo && item.matchedCodigo !== '__NEW__')
+      ? (db.inv || []).find(p => p.codigo === item.matchedCodigo && !isInvCombo(p))
+      : null;
+    if (matchedProd) {
+      const nextStock = (Number(matchedProd.stock) || 0) + item.cantidad;
+      diffEl.innerHTML = `Stock: ${Number(matchedProd.stock) || 0} → <strong>${nextStock}</strong> · Costo: ${fmtMoney(matchedProd.costo || 0)} → <strong>${fmtMoney(item.costoUnitario)}</strong>`;
+    } else {
+      diffEl.innerHTML = `Stock inicial: <strong>${item.cantidad}</strong>`;
+    }
+  }
+  syncInvoiceTotalsFromItems(true);
 }
 
 function removeInvoiceAiItem(uid) {
   if (!currentInvoiceAiDraft) return;
   currentInvoiceAiDraft.items = (currentInvoiceAiDraft.items || []).filter(x => x._uid !== uid);
   if (!currentInvoiceAiDraft.items.length) currentInvoiceAiDraft.impactStock = false;
+  syncInvoiceTotalsFromItems(true);
   renderInvoiceAiReview();
 }
 
@@ -19288,16 +19699,41 @@ ${catalogHint}Reglas: compra a proveedor/mayorista (Wmark/VGR/Mosku/otro)=COMPRA
   }
 }
 
-function applyInvoiceAiStockImpact() {
-  if (!currentInvoiceAiDraft || !currentInvoiceAiDraft.impactStock) return { updated: 0, created: 0 };
+async function persistInvoiceItemPhotoToStock(prod, fullDataUrl, thumbDataUrl, nowTs) {
+  if (!prod || !fullDataUrl) return false;
+  const cleanCode = String(prod.codigo || '').trim().toUpperCase();
+  if (!cleanCode) return false;
+  const rec = {
+    codigo: cleanCode,
+    fullDataUrl,
+    thumbDataUrl: thumbDataUrl || '',
+    updatedAt: nowTs
+  };
+  invPhotoCache.set(cleanCode, rec);
+  await idbPut(MEDIA_STORE_PHOTOS, rec);
+  prod.hasPhoto = true;
+  prod.thumb = thumbDataUrl || '';
+  prod.updatedAt = nowTs;
+  delete prod.foto;
+  delete prod.photoUrl;
+  enqueueMediaSync('INV::' + cleanCode, false);
+  return true;
+}
+
+async function applyInvoiceAiStockImpact() {
+  if (!currentInvoiceAiDraft || !currentInvoiceAiDraft.impactStock) return { updated: 0, created: 0, photosSaved: 0 };
   let updated = 0;
   let created = 0;
+  let photosSaved = 0;
+  const nowTs = Date.now();
 
   for (const it of (currentInvoiceAiDraft.items || [])) {
     const qty = Math.max(1, Math.round(Number(it.cantidad) || 1));
     const costo = Math.max(0, Math.round(Number(it.costoUnitario) || 0));
     const hasVenta = it.ventaSugerida !== '' && it.ventaSugerida !== null && it.ventaSugerida !== undefined && Number(it.ventaSugerida) > 0;
     const ventaVal = hasVenta ? Math.max(0, Math.round(Number(it.ventaSugerida) || 0)) : 0;
+    const cleanName = String(it.nombre || '').trim().toUpperCase();
+    const hasStagedPhoto = Boolean(it._photoFullDataUrl);
 
     if (it.matchedCodigo && it.matchedCodigo !== '__NEW__') {
       const prod = (db.inv || []).find(p => p.codigo === it.matchedCodigo && !isInvCombo(p));
@@ -19305,40 +19741,60 @@ function applyInvoiceAiStockImpact() {
         prod.stock = (Number(prod.stock) || 0) + qty;
         if (costo > 0) prod.costo = costo;
         if (hasVenta) prod.venta = ventaVal;
+        if (it._nameEdited && cleanName) prod.producto = cleanName;
+        prod.updatedAt = nowTs;
+        if (hasStagedPhoto) {
+          await persistInvoiceItemPhotoToStock(prod, it._photoFullDataUrl, it._photoThumbDataUrl, nowTs);
+          photosSaved++;
+        }
         updated++;
         continue;
       }
     }
 
-    const nombre = String(it.nombre || '').trim().toUpperCase();
-    if (!nombre) continue;
-    const exact = findExactInventoryMatch(nombre);
+    if (!cleanName) continue;
+    const exact = findExactInventoryMatch(cleanName);
     if (exact && !isInvCombo(exact)) {
       exact.stock = (Number(exact.stock) || 0) + qty;
       if (costo > 0) exact.costo = costo;
       if (hasVenta) exact.venta = ventaVal;
+      exact.updatedAt = nowTs;
+      if (hasStagedPhoto) {
+        await persistInvoiceItemPhotoToStock(exact, it._photoFullDataUrl, it._photoThumbDataUrl, nowTs);
+        photosSaved++;
+      }
       updated++;
     } else {
-      const newCode = (it.predictedNewCode && !db.inv.some(p => p.codigo === it.predictedNewCode))
-        ? it.predictedNewCode
-        : getNextProductCode(db.inv);
-      db.inv.unshift({
+      const desiredCode = sanitizeInvoiceItemCode(it.codigo || it.predictedNewCode);
+      const codeExists = desiredCode && (db.inv || []).some(p => String(p.codigo || '').trim().toUpperCase() === desiredCode);
+      const newCode = (desiredCode && !codeExists) ? desiredCode : getNextProductCode(db.inv);
+      const newProd = {
         id: generateFixedProductId(),
         codigo: newCode,
-        producto: nombre,
+        producto: cleanName,
         stock: qty,
         costo,
         venta: ventaVal,
-        updatedAt: Date.now()
-      });
+        hasPhoto: false,
+        thumb: '',
+        isCombo: false,
+        components: [],
+        updatedAt: nowTs
+      };
+      db.inv.unshift(newProd);
+      if (hasStagedPhoto) {
+        await persistInvoiceItemPhotoToStock(newProd, it._photoFullDataUrl, it._photoThumbDataUrl, nowTs);
+        photosSaved++;
+      }
       created++;
     }
   }
 
   if (updated > 0 || created > 0) {
+    rebuildMemoryIndexes(db);
     syncComboDerivedFields(db.inv);
   }
-  return { updated, created };
+  return { updated, created, photosSaved };
 }
 
 function getInvoicePaymentSummary(inv) {
@@ -19597,6 +20053,7 @@ function resetInvoiceModalForm() {
   currentInvoiceAttachment = null;
   currentInvoiceAttachmentRemoved = false;
   currentInvoiceAiDraft = null;
+  pendingInvoiceItemPhotoUid = '';
   renderInvoiceModalAttachmentUI();
   renderInvoiceAiReview();
   setInvoiceAiStatus('');
@@ -19760,17 +20217,15 @@ async function saveInvoice(e) {
     }
   }
 
-  const stockRes = applyInvoiceAiStockImpact();
-  if (invRecord && (stockRes.updated > 0 || stockRes.created > 0)) {
-    invRecord.stockImpacted = true;
-  }
+  const stockRes = await applyInvoiceAiStockImpact();
 
   resetInvoiceModalForm();
   closeModal('invoice-modal');
   await persistData();
 
   if (stockRes.updated > 0 || stockRes.created > 0) {
-    showToast(`✅ Factura ${numero} guardada · Stock: ${stockRes.updated} actualizados, ${stockRes.created} nuevos`);
+    const photoNote = stockRes.photosSaved > 0 ? `, ${stockRes.photosSaved} foto(s)` : '';
+    showToast(`✅ Factura ${numero} guardada · Stock: ${stockRes.updated} actualizados, ${stockRes.created} nuevos${photoNote}`);
   } else {
     showToast(editId ? `✅ Factura ${meta.label} actualizada` : `🧾 Factura ${meta.label} (${numero}) guardada`);
   }
