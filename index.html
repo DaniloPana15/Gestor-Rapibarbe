@@ -110,131 +110,114 @@
       <span>🟠 <strong>Sin internet real · Guardado local seguro</strong> — Seguís trabajando normal y se sube solo al volver la señal.</span>
     </div>
 
-    <!-- HERO BALANCE + BOTONES DE ACCIÓN RÁPIDA -->
-    <section class="hero-balance-section">
-      <div class="balance-main">
-        <span class="balance-label">Por Cobrar</span>
-        <div class="balance-amount" id="kpi-deuda">$0</div>
-        <div class="balance-trend">
-          <span class="trend-pill" id="kpi-deudores-count">0 activos</span>
-          <span class="trend-sub" id="kpi-ventas-split">Contado: $0 · Crédito: $0</span>
-        </div>
-      </div>
-
-      <!-- 4 ACCIONES RÁPIDAS TIPO BILLETERA -->
-      <div class="quick-actions-grid">
-        <button class="qa-item" onclick="triggerQuickAction('VENTA A CREDITO')">
-          <div class="qa-box">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
-          </div>
-          <span>A Crédito</span>
-        </button>
-
-        <button class="qa-item" onclick="triggerQuickAction('ABONO / PAGO')">
-          <div class="qa-box qa-box-blue">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          </div>
-          <span>Cobrar</span>
-        </button>
-
-        <button class="qa-item" onclick="switchTab('agenda')">
-          <div class="qa-box qa-box-purple">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="m9 16 2 2 4-4"/></svg>
-          </div>
-          <span>Tareas</span>
-        </button>
-
-        <button class="qa-item" onclick="switchTab('pedidos')">
-          <div class="qa-box qa-box-amber">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
-          </div>
-          <span>Pedidos</span>
-        </button>
-      </div>
-
-      <!-- MINI TARJETAS DE MÉTRICAS SECUNDARIAS -->
-      <div class="mini-stats-row">
-        <div class="mini-stat-card glass-card">
-          <div class="mini-stat-icon icon-green">↓</div>
-          <div class="mini-stat-info">
-            <div class="mini-stat-title">Cobrado</div>
-            <div class="mini-stat-val text-green" id="kpi-cobrado">$0</div>
-          </div>
-        </div>
-        <div class="mini-stat-card glass-card" onclick="switchTab('inventario')" style="cursor:pointer;">
-          <div class="mini-stat-icon icon-blue">📦</div>
-          <div class="mini-stat-info">
-            <div class="mini-stat-title">Ventas</div>
-            <div class="mini-stat-val" id="kpi-ventas">$0</div>
-            <div class="mini-stat-sub">Stock bajo: <b id="kpi-stock-bajo">0</b></div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 1: DASHBOARD & HOJA DE RUTA -->
+    <!-- TAB 1: DASHBOARD FINANCIERO SAAS -->
     <main id="tab-dashboard" class="tab-content active">
-      <div class="dashboard-split">
-        <div class="glass-card panel-box">
-          <div class="panel-head">
-            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-              <h2>Cobranzas por Ruta</h2>
-              <button type="button" class="btn-sm boss-summary-trigger-btn" onclick="openBossSummaryModal()" title="Ver ranking de deudores, deuda por zona y copiar reporte para WhatsApp">📊 Resumen Rápido para Jefe</button>
-            </div>
-            <div class="route-filters" id="route-filters">
-              <button class="chip active" onclick="setRouteFilter('TODOS', this)">Todos</button>
-              <button class="chip" onclick="setRouteFilter('LUNES / VIERNES', this)">Lun/Vie (Celina)</button>
-              <button class="chip" onclick="setRouteFilter('MARTES', this)">Martes (Liniers)</button>
-              <button class="chip" onclick="setRouteFilter('JUEVES', this)">Jueves (Virreyes)</button>
-              <button class="chip" onclick="setRouteFilter('VIERNES', this)">Viernes (Flores/Pompeya)</button>
-            </div>
+      <!-- 4 TARJETAS KPI PRINCIPALES -->
+      <section class="hero-balance-section saas-kpi-grid" aria-label="Indicadores financieros principales">
+        <div class="glass-card saas-kpi-card is-primary">
+          <div class="saas-kpi-top">
+            <span class="saas-kpi-label">Dinero Total Disponible</span>
+            <span class="saas-kpi-icon icon-blue" aria-hidden="true">💳</span>
           </div>
+          <div class="saas-kpi-val" id="kpi-dinero-total">$0</div>
+          <div class="saas-kpi-sub" id="kpi-dinero-sub">Suma de tus 5 cuentas y billeteras</div>
+        </div>
 
-          <div class="search-bar-inline search-clear-row">
-            <input type="text" id="dash-search" placeholder="🔍 Buscar barbería, barbero o zona..." oninput="onDebouncedSearchInput('dash')" />
-            <button type="button" class="btn-clear-filter" onclick="resetDashboardFilters()">✕ Limpiar</button>
+        <div class="glass-card saas-kpi-card">
+          <div class="saas-kpi-top">
+            <span class="saas-kpi-label">Gastos del Período</span>
+            <span class="saas-kpi-icon icon-red" aria-hidden="true">📉</span>
           </div>
+          <div class="saas-kpi-val text-red" id="kpi-gastos-periodo">$0</div>
+          <div class="saas-kpi-sub" id="kpi-gastos-split">Emprendimiento: $0 · Hogar: $0</div>
+        </div>
 
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Barbería / Barbero</th>
-                  <th>Zona & Ruta</th>
-                  <th class="text-right">Saldo</th>
-                  <th class="text-right">Acciones</th>
-                </tr>
-              </thead>
-              <tbody id="dash-debtors-body"></tbody>
-            </table>
+        <div class="glass-card saas-kpi-card is-clickable" onclick="switchTab('clientes')" role="button" tabindex="0">
+          <div class="saas-kpi-top">
+            <span class="saas-kpi-label">Por Cobrar (Clientes)</span>
+            <span class="saas-kpi-icon icon-amber" aria-hidden="true">🕒</span>
+          </div>
+          <div class="saas-kpi-val text-amber" id="kpi-deuda">$0</div>
+          <div class="saas-kpi-sub"><span id="kpi-deudores-count">0 activos</span> · ver clientes →</div>
+        </div>
+
+        <div class="glass-card saas-kpi-card is-clickable" onclick="switchTab('inventario')" role="button" tabindex="0">
+          <div class="saas-kpi-top">
+            <span class="saas-kpi-label">Mercadería (Precio Venta)</span>
+            <span class="saas-kpi-icon icon-green" aria-hidden="true">📦</span>
+          </div>
+          <div class="saas-kpi-val text-green" id="kpi-mercaderia-venta">$0</div>
+          <div class="saas-kpi-sub" id="kpi-mercaderia-meta">0 unidades en stock</div>
+        </div>
+      </section>
+
+      <!-- MIS CUENTAS / BILLETERAS -->
+      <section class="glass-card panel-box saas-section-box" aria-label="Mis cuentas y billeteras">
+        <div class="panel-head saas-panel-head">
+          <div>
+            <h2>Mis Cuentas / Billeteras</h2>
+            <p class="muted saas-panel-sub">Saldo real calculado con tu base, ventas contado, abonos, pagos de factura y gastos.</p>
+          </div>
+          <div class="saas-head-actions">
+            <button type="button" class="btn-sm btn-ghost" onclick="openAccountTransferModal()">⇄ Transferir entre cuentas</button>
+          </div>
+        </div>
+        <div id="dash-accounts-grid" class="wallets-grid"></div>
+      </section>
+
+      <!-- CONTROL DE GASTOS (HOGAR VS. EMPRENDIMIENTO) -->
+      <section class="glass-card panel-box saas-section-box" aria-label="Control de gastos">
+        <div class="panel-head saas-panel-head">
+          <div>
+            <h2>Control de Gastos <span class="muted" style="font-weight:500; font-size:14px;">(Hogar vs. Emprendimiento)</span></h2>
+            <p class="muted saas-panel-sub">Registrá salidas de dinero y mantené separado tu negocio de tu casa.</p>
+          </div>
+          <div class="saas-head-actions">
+            <div class="route-filters saas-expense-filters" id="dash-expense-period-chips">
+              <button type="button" class="chip" data-exp-period="TODAY" onclick="setDashboardExpensePeriod('TODAY')">Hoy</button>
+              <button type="button" class="chip" data-exp-period="7D" onclick="setDashboardExpensePeriod('7D')">7 días</button>
+              <button type="button" class="chip active" data-exp-period="MONTH" onclick="setDashboardExpensePeriod('MONTH')">Mes</button>
+              <button type="button" class="chip" data-exp-period="ALL" onclick="setDashboardExpensePeriod('ALL')">Todo</button>
+            </div>
+            <button type="button" class="btn-sm btn-primary" onclick="openExpenseModal()">+ Registrar Gasto</button>
           </div>
         </div>
 
-        <div class="side-stack">
-          <div class="glass-card panel-box">
-            <div class="panel-head">
-              <h3>Tareas Pendientes</h3>
-              <button class="btn-link" onclick="switchTab('agenda')">Ver todas</button>
+        <div class="expenses-dashboard-grid">
+          <div class="expenses-compare-card">
+            <div class="expenses-compare-head">
+              <span>Comparativa del período</span>
+              <strong id="dash-expense-compare-total">$0</strong>
             </div>
-            <div id="dash-today-tasks" class="activity-list"></div>
+
+            <div class="expense-bar-group">
+              <div class="expense-bar-labels">
+                <span>🏪 Emprendimiento</span>
+                <span><strong id="dash-exp-biz-monto">$0</strong> <span class="muted" id="dash-exp-biz-pct">(0%)</span></span>
+              </div>
+              <div class="bar-track expense-bar-track"><div class="bar-fill expense-bar-biz" id="dash-exp-biz-bar" style="width:0%;"></div></div>
+            </div>
+
+            <div class="expense-bar-group">
+              <div class="expense-bar-labels">
+                <span>🏠 Hogar</span>
+                <span><strong id="dash-exp-home-monto">$0</strong> <span class="muted" id="dash-exp-home-pct">(0%)</span></span>
+              </div>
+              <div class="bar-track expense-bar-track"><div class="bar-fill expense-bar-home" id="dash-exp-home-bar" style="width:0%;"></div></div>
+            </div>
+
+            <div id="dash-exp-period-note" class="muted saas-exp-note">Mostrando gastos del mes actual.</div>
           </div>
 
-          <div class="glass-card panel-box">
-            <div class="panel-head">
-              <h3>Saldo por Ruta</h3>
+          <div class="expenses-recent-card">
+            <div class="expenses-recent-head">
+              <span>Últimos 5 gastos</span>
+              <span class="muted" id="dash-expense-count">0 registros</span>
             </div>
-            <div id="route-bars" class="bar-chart-container"></div>
-          </div>
-
-          <div class="glass-card panel-box">
-            <div class="panel-head">
-              <h3>Últimos Movimientos</h3>
-              <button class="btn-link" onclick="switchTab('movimientos')">Ver todos</button>
-            </div>
-            <div id="recent-movs-list" class="activity-list"></div>
+            <div id="dash-recent-expenses" class="expenses-recent-list"></div>
           </div>
         </div>
-      </div>
+      </section>
     </main>
 
     <!-- TAB 2: TAREAS / PENDIENTES CON FOTOS (SIN HABIT TRACKER) -->
@@ -509,10 +492,13 @@
                 <input type="number" id="mov-monto" min="0" step="any" placeholder="45000" oninput="onMovMontoManualInput()" required />
               </div>
               <div class="form-group">
-                <label>Medio</label>
+                <label>Medio / Cuenta</label>
                 <select id="mov-medio">
-                  <option value="EFECTIVO">Efectivo</option>
-                  <option value="TRANSFERENCIA">Transferencia / MP</option>
+                  <option value="MERCADO PAGO 1">Mercado Pago 1</option>
+                  <option value="MERCADO PAGO 2">Mercado Pago 2</option>
+                  <option value="BANCO NACION">Banco Nación</option>
+                  <option value="BANCO CIUDAD">Banco Ciudad</option>
+                  <option value="EFECTIVO" selected>Efectivo</option>
                   <option value="CUENTA CORRIENTE">Cuenta Corriente</option>
                 </select>
               </div>
@@ -1569,10 +1555,13 @@
             <input type="number" id="edit-op-monto" min="0" step="any" oninput="updateEditOpProfitPreview()" required />
           </div>
           <div class="form-group">
-            <label>Medio de Pago</label>
+            <label>Medio de Pago / Cuenta</label>
             <select id="edit-op-medio">
+              <option value="MERCADO PAGO 1">Mercado Pago 1</option>
+              <option value="MERCADO PAGO 2">Mercado Pago 2</option>
+              <option value="BANCO NACION">Banco Nación</option>
+              <option value="BANCO CIUDAD">Banco Ciudad</option>
               <option value="EFECTIVO">Efectivo</option>
-              <option value="TRANSFERENCIA">Transferencia / MP</option>
               <option value="CUENTA CORRIENTE">Cuenta Corriente (Venta a Crédito)</option>
               <option value="ENCARGO">Encargo / Pedido</option>
             </select>
@@ -2285,6 +2274,124 @@
 
       <div id="cli-hist-count" class="muted" style="font-size:12px;"></div>
       <div id="cli-hist-list" class="cli-hist-list"></div>
+    </div>
+  </div>
+
+  <!-- MODAL 9B: AJUSTAR SALDO REAL DE CUENTA / BILLETERA -->
+  <div id="account-adjust-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('account-adjust-modal')">
+    <div class="modal-card glass-card" role="dialog" aria-modal="true">
+      <div class="panel-head">
+        <h3 id="acc-adjust-title">⚙️ Ajustar saldo real</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('account-adjust-modal')" aria-label="Cerrar">✕</button>
+      </div>
+      <form id="account-adjust-form" onsubmit="saveAccountAdjustment(event)" class="styled-form">
+        <input type="hidden" id="acc-adjust-id" />
+        <div id="acc-adjust-current-box" class="field-hint-box"></div>
+        <div class="form-group">
+          <label for="acc-adjust-mode">¿Qué querés editar?</label>
+          <select id="acc-adjust-mode" onchange="updateAccountAdjustPreview()">
+            <option value="REAL">Indicar saldo real que tengo hoy en la cuenta</option>
+            <option value="INICIAL">Editar saldo inicial directamente</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="acc-adjust-amount" id="acc-adjust-amount-label">Saldo real hoy ($ ARS)</label>
+          <input type="number" id="acc-adjust-amount" step="any" oninput="updateAccountAdjustPreview()" required />
+          <div id="acc-adjust-preview" class="field-hint-box" style="margin-top:6px;"></div>
+        </div>
+        <div class="form-row">
+          <button type="button" class="btn-ghost" onclick="closeModal('account-adjust-modal')">Cancelar</button>
+          <button type="submit" class="btn-primary">Guardar saldo</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 9C: TRANSFERENCIA / TRASPASO ENTRE CUENTAS -->
+  <div id="account-transfer-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('account-transfer-modal')">
+    <div class="modal-card glass-card" role="dialog" aria-modal="true">
+      <div class="panel-head">
+        <h3>⇄ Transferir entre cuentas</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('account-transfer-modal')" aria-label="Cerrar">✕</button>
+      </div>
+      <form id="account-transfer-form" onsubmit="saveAccountTransfer(event)" class="styled-form">
+        <div class="field-hint-box">El traspaso mueve dinero entre tus propias billeteras sin sumarlo como gasto ni como venta.</div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="acc-tr-from">Desde (sale de)</label>
+            <select id="acc-tr-from" required></select>
+          </div>
+          <div class="form-group">
+            <label for="acc-tr-to">Hacia (entra en)</label>
+            <select id="acc-tr-to" required></select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="acc-tr-amount">Monto a transferir ($ ARS) *</label>
+          <input type="number" id="acc-tr-amount" min="0.01" step="any" placeholder="Ej: 50000" required />
+        </div>
+        <div class="form-row">
+          <button type="button" class="btn-ghost" onclick="closeModal('account-transfer-modal')">Cancelar</button>
+          <button type="submit" class="btn-primary">Confirmar traspaso</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 9D: REGISTRAR / EDITAR GASTO (HOGAR VS EMPRENDIMIENTO) -->
+  <div id="expense-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('expense-modal')">
+    <div class="modal-card glass-card" role="dialog" aria-modal="true">
+      <div class="panel-head">
+        <h3 id="expense-modal-title">💸 Registrar Gasto</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('expense-modal')" aria-label="Cerrar">✕</button>
+      </div>
+      <form id="expense-form" onsubmit="saveExpense(event)" class="styled-form">
+        <input type="hidden" id="edit-expense-id" />
+        <div class="form-group">
+          <label>¿A qué corresponde este gasto? *</label>
+          <div class="inv-seg-control" id="exp-ambito-switch" role="group" aria-label="Ámbito del gasto">
+            <button type="button" class="inv-seg-btn active" data-exp-ambito="EMPRENDIMIENTO" onclick="setExpenseModalAmbito('EMPRENDIMIENTO')">🏪 Emprendimiento</button>
+            <button type="button" class="inv-seg-btn" data-exp-ambito="HOGAR" onclick="setExpenseModalAmbito('HOGAR')">🏠 Hogar</button>
+          </div>
+          <input type="hidden" id="exp-ambito" value="EMPRENDIMIENTO" />
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="exp-fecha">Fecha *</label>
+            <input type="date" id="exp-fecha" required />
+          </div>
+          <div class="form-group">
+            <label for="exp-monto">Monto ($ ARS) *</label>
+            <input type="number" id="exp-monto" min="0" step="any" placeholder="Ej: 15000" required />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="exp-categoria">Categoría *</label>
+            <select id="exp-categoria" required>
+              <option value="Mercadería">Mercadería</option>
+              <option value="Envío">Envío</option>
+              <option value="Publicidad">Publicidad</option>
+              <option value="Servicios">Servicios</option>
+              <option value="Comida">Comida</option>
+              <option value="Personal">Personal</option>
+              <option value="Otro">Otro</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="exp-account-id">Salió de la cuenta *</label>
+            <select id="exp-account-id" required></select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="exp-detalle">Detalle / Descripción</label>
+          <input type="text" id="exp-detalle" maxlength="500" placeholder="Ej: Envío a Liniers, luz del local, compra supermercado..." />
+        </div>
+        <div class="form-row">
+          <button type="button" class="btn-ghost" onclick="closeModal('expense-modal')">Cancelar</button>
+          <button type="submit" class="btn-primary">Guardar Gasto</button>
+        </div>
+      </form>
     </div>
   </div>
 

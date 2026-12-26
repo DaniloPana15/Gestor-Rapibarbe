@@ -38,7 +38,7 @@ export const OperationType = Object.freeze({
   WRITE: 'write'
 });
 
-const COLLECTION_NAMES = ['clients', 'movs', 'inv', 'orders', 'tasks', 'invoices', 'trash'];
+const COLLECTION_NAMES = ['clients', 'movs', 'inv', 'orders', 'tasks', 'invoices', 'accounts', 'expenses', 'trash'];
 const FIREBASE_UID_KEY = 'rapibarbe_fb_uid_v1';
 const FIREBASE_LAST_PROFILE_KEY = 'rapibarbe_fb_last_profile_v1';
 const FIREBASE_EXPLICIT_SIGNOUT_KEY = 'rapibarbe_fb_logged_out_v1';
@@ -161,6 +161,8 @@ const initialLoaded = {
   orders: false,
   tasks: false,
   invoices: false,
+  accounts: false,
+  expenses: false,
   trash: false
 };
 
@@ -172,6 +174,8 @@ const remoteDocs = {
   orders: new Map(),
   tasks: new Map(),
   invoices: new Map(),
+  accounts: new Map(),
+  expenses: new Map(),
   trash: new Map()
 };
 
@@ -182,6 +186,8 @@ const lastSyncedIds = {
   orders: new Set(),
   tasks: new Set(),
   invoices: new Set(),
+  accounts: new Set(),
+  expenses: new Set(),
   trash: new Set()
 };
 
@@ -192,6 +198,8 @@ const pendingDeletes = {
   orders: new Map(),
   tasks: new Map(),
   invoices: new Map(),
+  accounts: new Map(),
+  expenses: new Map(),
   trash: new Map()
 };
 
@@ -370,6 +378,11 @@ function getHumanRecordLabel(colName, item) {
   if (colName === 'orders') return `Pedido ${String(item.cliente || '').replace('|', ' · ').trim()}`.trim();
   if (colName === 'tasks') return String(item.titulo || 'Tarea').trim();
   if (colName === 'invoices') return `Factura ${String(item.numero || item.empresa || '').trim()}`.trim();
+  if (colName === 'accounts') return `Cuenta ${String(item.nombre || item.id || '').trim()}`.trim();
+  if (colName === 'expenses') {
+    const cat = String(item.categoria || 'Gasto').trim();
+    return Number(item.monto) > 0 ? `${cat} ($${Number(item.monto).toLocaleString('es-AR')})` : cat;
+  }
   if (colName === 'trash') return String(item.title || 'Papelera').trim();
   return 'Registro';
 }
@@ -1113,6 +1126,43 @@ function serializeEntity(colName, item, uid, docId) {
       cleanInvoice.items = sanitizeInvoiceItems(item.items, 200);
     }
     return cleanInvoice;
+  }
+  if (colName === 'accounts') {
+    const cleanId = toSafeDocId(docId || item.id, 'ACC');
+    const rawTipo = String(item.tipo || '').trim().toUpperCase();
+    const tipo = ['DIGITAL', 'BANCO', 'EFECTIVO'].includes(rawTipo) ? rawTipo : 'DIGITAL';
+    const rawSaldo = Number(item.saldoInicial);
+    let saldoInicial = Number.isFinite(rawSaldo) ? Math.round(rawSaldo * 100) / 100 : 0;
+    if (saldoInicial < -1000000000) saldoInicial = -1000000000;
+    if (saldoInicial > 1000000000) saldoInicial = 1000000000;
+    return {
+      id: cleanId,
+      nombre: strClamp(String(item.nombre || 'Cuenta').trim() || 'Cuenta', 80),
+      tipo,
+      saldoInicial,
+      updatedAt: numNonNeg(item.updatedAt, 0),
+      ownerId: safeUid
+    };
+  }
+  if (colName === 'expenses') {
+    const cleanId = toSafeDocId(docId || item.id, 'EXP');
+    const cAt = numNonNeg(item.createdAt, extractIdTimestamp(cleanId, 0));
+    const rawAmbito = String(item.ambito || '').trim().toUpperCase();
+    const ambito = rawAmbito === 'HOGAR' ? 'HOGAR' : 'EMPRENDIMIENTO';
+    const fechaClean = strClamp(String(item.fecha || '').trim() || new Date().toISOString().slice(0, 10), 32);
+    const montoClean = Math.min(1000000000, numNonNeg(item.monto, 0));
+    return {
+      id: cleanId,
+      fecha: fechaClean,
+      ambito,
+      categoria: strClamp(String(item.categoria || 'Otro').trim() || 'Otro', 80),
+      accountId: strClamp(String(item.accountId || 'ACC_EFECTIVO').trim() || 'ACC_EFECTIVO', 128),
+      monto: montoClean,
+      detalle: strClamp(String(item.detalle || '').trim(), 500),
+      createdAt: cAt,
+      updatedAt: numNonNeg(item.updatedAt, cAt),
+      ownerId: safeUid
+    };
   }
   if (colName === 'trash') {
     const cleanId = toSafeDocId(docId || item.trashId, 'TRASH');
@@ -1954,6 +2004,8 @@ async function applyRemoteToLocalApp(options = {}) {
       orders: Array.isArray(localDb.orders) ? [...localDb.orders] : [],
       tasks: Array.isArray(localDb.tasks) ? [...localDb.tasks] : [],
       invoices: Array.isArray(localDb.invoices) ? [...localDb.invoices] : [],
+      accounts: Array.isArray(localDb.accounts) ? [...localDb.accounts] : [],
+      expenses: Array.isArray(localDb.expenses) ? [...localDb.expenses] : [],
       trash: Array.isArray(localDb.trash) ? [...localDb.trash] : []
     };
     reconcileLocalAndRemoteCollections(mergedRemote, {

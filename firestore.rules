@@ -331,6 +331,49 @@ service cloud.firestore {
         && data.fsUpdatedAt is timestamp;
     }
 
+    function isValidAccount(data, accountId) {
+      return data.keys().hasAll([
+          'id', 'nombre', 'tipo', 'saldoInicial', 'updatedAt',
+          'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'nombre', 'tipo', 'saldoInicial', 'updatedAt',
+          'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == accountId
+        && data.nombre is string && data.nombre.size() >= 1 && data.nombre.size() <= 80
+        && data.tipo in ['DIGITAL', 'BANCO', 'EFECTIVO']
+        && (data.saldoInicial is int || data.saldoInicial is float)
+        && data.saldoInicial >= -1000000000 && data.saldoInicial <= 1000000000
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
+    function isValidExpense(data, expenseId) {
+      return data.keys().hasAll([
+          'id', 'fecha', 'ambito', 'categoria', 'accountId', 'monto', 'detalle',
+          'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'fecha', 'ambito', 'categoria', 'accountId', 'monto', 'detalle',
+          'createdAt', 'updatedAt', 'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
+        ])
+        && isValidId(data.id) && data.id == expenseId
+        && data.fecha is string && data.fecha.size() >= 1 && data.fecha.size() <= 32
+        && data.ambito in ['EMPRENDIMIENTO', 'HOGAR']
+        && data.categoria is string && data.categoria.size() >= 1 && data.categoria.size() <= 80
+        && data.accountId is string && data.accountId.size() >= 1 && data.accountId.size() <= 128
+        && (data.monto is int || data.monto is float) && data.monto >= 0 && data.monto <= 1000000000
+        && data.detalle is string && data.detalle.size() <= 500
+        && (data.createdAt is int || data.createdAt is float) && data.createdAt >= 0
+        && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.fsCreatedAt is timestamp
+        && data.fsUpdatedAt is timestamp;
+    }
+
     // =========================================================================
     // STARTUP CONNECTION PROBE
     // =========================================================================
@@ -566,6 +609,48 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['mediaKey', 'kindType', 'targetId', 'fullDataUrl', 'thumbDataUrl', 'images', 'fileName', 'fileType', 'fileSize', 'fileKind', 'dataUrl', 'previewText', 'previewTableHtml', 'updatedAt', 'fsUpdatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(mediaId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /accounts/{accountId} {
+        allow get: if isOwner(userId) && isValidId(accountId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(accountId)
+          && parentWorkspaceExists(userId)
+          && isValidAccount(incoming(), accountId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(accountId)
+          && parentWorkspaceExists(userId)
+          && isValidAccount(incoming(), accountId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Edit account label/type or adjust initial balance / transfer
+            incoming().diff(existing()).affectedKeys().hasOnly(['nombre', 'tipo', 'saldoInicial', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(accountId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /expenses/{expenseId} {
+        allow get: if isOwner(userId) && isValidId(expenseId) && parentWorkspaceExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(expenseId)
+          && parentWorkspaceExists(userId)
+          && isValidExpense(incoming(), expenseId)
+          && incoming().fsCreatedAt == request.time
+          && incoming().fsUpdatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(expenseId)
+          && parentWorkspaceExists(userId)
+          && isValidExpense(incoming(), expenseId)
+          && isImmutableCoreFields()
+          && (
+            // Action: Edit expense details
+            incoming().diff(existing()).affectedKeys().hasOnly(['fecha', 'ambito', 'categoria', 'accountId', 'monto', 'detalle', 'updatedAt', 'fsUpdatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(expenseId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
       }
     }
   }

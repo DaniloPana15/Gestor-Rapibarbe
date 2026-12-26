@@ -767,6 +767,112 @@
         "previewText", "previewTableHtml", "updatedAt", "ownerId", "fsCreatedAt", "fsUpdatedAt"
       ]
     },
+    "Account": {
+      "title": "Account",
+      "description": "Financial wallet or bank account (digital, bank, or cash) with editable opening balance.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nombre": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tipo": {
+          "type": "string",
+          "enum": ["DIGITAL", "BANCO", "EFECTIVO"]
+        },
+        "saldoInicial": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "nombre", "tipo", "saldoInicial", "updatedAt", "ownerId", "fsCreatedAt", "fsUpdatedAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Business or household expense deducted from a specific wallet/account.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fecha": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "ambito": {
+          "type": "string",
+          "enum": ["EMPRENDIMIENTO", "HOGAR"]
+        },
+        "categoria": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "monto": {
+          "type": "number"
+        },
+        "detalle": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fsCreatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fsUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id", "fecha", "ambito", "categoria", "accountId", "monto", "detalle",
+        "createdAt", "updatedAt", "ownerId", "fsCreatedAt", "fsUpdatedAt"
+      ]
+    },
     "ConnectionTest": {
       "title": "ConnectionTest",
       "description": "Read-only connection validation document checked on app startup.",
@@ -818,6 +924,14 @@
     "/users/{userId}/media/{mediaId}": {
       "schema": { "$ref": "#/entities/MediaItem" },
       "description": "Compressed media payloads cached locally in IndexedDB."
+    },
+    "/users/{userId}/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/Account" },
+      "description": "User financial accounts/wallets (Mercado Pago 1/2, Banco Nación, Banco Ciudad, Efectivo)."
+    },
+    "/users/{userId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Business (EMPRENDIMIENTO) and household (HOGAR) expenses."
     },
     "/test/{docId}": {
       "schema": { "$ref": "#/entities/ConnectionTest" },
