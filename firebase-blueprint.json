@@ -787,6 +787,14 @@
           "type": "string",
           "enum": ["DIGITAL", "BANCO", "EFECTIVO"]
         },
+        "titular": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "logo": {
+          "type": "string",
+          "maxLength": 150000
+        },
         "saldoInicial": {
           "type": "number"
         },

@@ -337,12 +337,14 @@ service cloud.firestore {
           'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'nombre', 'tipo', 'saldoInicial', 'updatedAt',
+          'id', 'nombre', 'tipo', 'titular', 'logo', 'saldoInicial', 'updatedAt',
           'ownerId', 'fsCreatedAt', 'fsUpdatedAt'
         ])
         && isValidId(data.id) && data.id == accountId
         && data.nombre is string && data.nombre.size() >= 1 && data.nombre.size() <= 80
         && data.tipo in ['DIGITAL', 'BANCO', 'EFECTIVO']
+        && (!('titular' in data) || (data.titular is string && data.titular.size() <= 100))
+        && (!('logo' in data) || (data.logo is string && data.logo.size() <= 150000 && (data.logo == '' || data.logo.matches('^https?://.*') || data.logo.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$'))))
         && (data.saldoInicial is int || data.saldoInicial is float)
         && data.saldoInicial >= -1000000000 && data.saldoInicial <= 1000000000
         && (data.updatedAt is int || data.updatedAt is float) && data.updatedAt >= 0
@@ -626,8 +628,8 @@ service cloud.firestore {
           && isValidAccount(incoming(), accountId)
           && isImmutableCoreFields()
           && (
-            // Action: Edit account label/type or adjust initial balance / transfer
-            incoming().diff(existing()).affectedKeys().hasOnly(['nombre', 'tipo', 'saldoInicial', 'updatedAt', 'fsUpdatedAt'])
+            // Action: Edit account label/type/owner/logo or adjust initial balance / transfer
+            incoming().diff(existing()).affectedKeys().hasOnly(['nombre', 'tipo', 'titular', 'logo', 'saldoInicial', 'updatedAt', 'fsUpdatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(accountId) && parentWorkspaceExists(userId) && existing().ownerId == request.auth.uid;
       }

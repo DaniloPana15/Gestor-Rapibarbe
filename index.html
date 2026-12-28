@@ -165,60 +165,6 @@
         </div>
         <div id="dash-accounts-grid" class="wallets-grid"></div>
       </section>
-
-      <!-- CONTROL DE GASTOS (HOGAR VS. EMPRENDIMIENTO) -->
-      <section class="glass-card panel-box saas-section-box" aria-label="Control de gastos">
-        <div class="panel-head saas-panel-head">
-          <div>
-            <h2>Control de Gastos <span class="muted" style="font-weight:500; font-size:14px;">(Hogar vs. Emprendimiento)</span></h2>
-            <p class="muted saas-panel-sub">Registrá salidas de dinero y mantené separado tu negocio de tu casa.</p>
-          </div>
-          <div class="saas-head-actions">
-            <div class="route-filters saas-expense-filters" id="dash-expense-period-chips">
-              <button type="button" class="chip" data-exp-period="TODAY" onclick="setDashboardExpensePeriod('TODAY')">Hoy</button>
-              <button type="button" class="chip" data-exp-period="7D" onclick="setDashboardExpensePeriod('7D')">7 días</button>
-              <button type="button" class="chip active" data-exp-period="MONTH" onclick="setDashboardExpensePeriod('MONTH')">Mes</button>
-              <button type="button" class="chip" data-exp-period="ALL" onclick="setDashboardExpensePeriod('ALL')">Todo</button>
-            </div>
-            <button type="button" class="btn-sm btn-primary" onclick="openExpenseModal()">+ Registrar Gasto</button>
-          </div>
-        </div>
-
-        <div class="expenses-dashboard-grid">
-          <div class="expenses-compare-card">
-            <div class="expenses-compare-head">
-              <span>Comparativa del período</span>
-              <strong id="dash-expense-compare-total">$0</strong>
-            </div>
-
-            <div class="expense-bar-group">
-              <div class="expense-bar-labels">
-                <span>🏪 Emprendimiento</span>
-                <span><strong id="dash-exp-biz-monto">$0</strong> <span class="muted" id="dash-exp-biz-pct">(0%)</span></span>
-              </div>
-              <div class="bar-track expense-bar-track"><div class="bar-fill expense-bar-biz" id="dash-exp-biz-bar" style="width:0%;"></div></div>
-            </div>
-
-            <div class="expense-bar-group">
-              <div class="expense-bar-labels">
-                <span>🏠 Hogar</span>
-                <span><strong id="dash-exp-home-monto">$0</strong> <span class="muted" id="dash-exp-home-pct">(0%)</span></span>
-              </div>
-              <div class="bar-track expense-bar-track"><div class="bar-fill expense-bar-home" id="dash-exp-home-bar" style="width:0%;"></div></div>
-            </div>
-
-            <div id="dash-exp-period-note" class="muted saas-exp-note">Mostrando gastos del mes actual.</div>
-          </div>
-
-          <div class="expenses-recent-card">
-            <div class="expenses-recent-head">
-              <span>Últimos 5 gastos</span>
-              <span class="muted" id="dash-expense-count">0 registros</span>
-            </div>
-            <div id="dash-recent-expenses" class="expenses-recent-list"></div>
-          </div>
-        </div>
-      </section>
     </main>
 
     <!-- TAB 2: TAREAS / PENDIENTES CON FOTOS (SIN HABIT TRACKER) -->
@@ -615,10 +561,10 @@
             </div>
           </div>
 
-          <!-- RESUMEN & VENTAS POR ZONA -->
+          <!-- RESUMEN DE OPERACIONES -->
           <div class="glass-card panel-box daily-papa-card">
             <div class="panel-head" style="margin-bottom:10px;">
-              <h3>📊 Resumen & Ventas por Zona</h3>
+              <h3>📊 Resumen de Operaciones</h3>
             </div>
 
             <div class="papa-kpi-box papa-kpi-main" style="margin-bottom:10px;">
@@ -659,6 +605,25 @@
               </label>
             </div>
 
+            <!-- INDICADORES FINANCIEROS SINCRONIZADOS (GASTOS / INVERSIÓN / GANANCIA) -->
+            <div class="report-profit-strip" aria-label="Indicadores financieros del período">
+              <div class="papa-kpi-box report-profit-tile is-expense">
+                <span class="papa-kpi-label">💸 Gastos del período</span>
+                <strong class="papa-kpi-value text-red" id="report-gastos-monto">$0</strong>
+                <span class="papa-kpi-sub" id="report-gastos-split">Negocio: $0 · Hogar: $0</span>
+              </div>
+              <div class="papa-kpi-box report-profit-tile is-cost">
+                <span class="papa-kpi-label">🏭 Inversión (Costo)</span>
+                <strong class="papa-kpi-value" id="report-inversion-monto">$0</strong>
+                <span class="papa-kpi-sub" id="report-inversion-sub">Costo de las ventas incluidas</span>
+              </div>
+              <div class="papa-kpi-box report-profit-tile is-profit">
+                <span class="papa-kpi-label">📈 Ganancia</span>
+                <strong class="papa-kpi-value text-green" id="report-ganancia-monto">$0</strong>
+                <span class="papa-kpi-sub" id="report-ganancia-sub">Venta − Costo (según filtros)</span>
+              </div>
+            </div>
+
             <!-- DESGLOSE VENTAS POR ZONA -->
             <div class="zone-sales-section">
               <div class="zone-sales-head">
@@ -678,10 +643,22 @@
               </div>
             </div>
 
+            <div id="movs-selection-bar" class="bulk-selection-bar" style="display:none;">
+              <span id="movs-selection-bar-text">0 seleccionados</span>
+              <div class="bulk-selection-bar-actions">
+                <button type="button" class="btn-sm btn-primary" onclick="openBulkEditModal('movs')">✏️ Editar en lote</button>
+                <button type="button" class="btn-sm btn-danger-outline" onclick="deleteSelectedMovements()">🗑️ Eliminar seleccionados</button>
+                <button type="button" class="btn-clear-filter" onclick="clearMovSelection()">Limpiar</button>
+              </div>
+            </div>
+
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
+                    <th class="bulk-chk-col">
+                      <input type="checkbox" id="movs-select-all-chk" class="bulk-row-chk" onchange="toggleSelectAllVisibleMovs(this.checked)" title="Seleccionar todas las operaciones visibles" aria-label="Seleccionar todas las operaciones visibles" />
+                    </th>
                     <th>Fecha</th>
                     <th>Cliente / Detalle</th>
                     <th>Tipo</th>
@@ -694,6 +671,73 @@
             </div>
             <div id="movs-load-more-wrap" class="load-more-wrap" style="display:none;"></div>
           </div>
+
+          <!-- CONTROL DE GASTOS (HOGAR VS. EMPRENDIMIENTO) -->
+          <section class="glass-card panel-box saas-section-box" id="ops-expenses-section" aria-label="Control de gastos">
+            <div class="panel-head saas-panel-head">
+              <div>
+                <h2>Control de Gastos <span class="muted" style="font-weight:500; font-size:14px;">(Hogar vs. Emprendimiento)</span></h2>
+                <p class="muted saas-panel-sub">Registrá salidas de dinero y mantené separado tu negocio de tu casa.</p>
+              </div>
+              <div class="saas-head-actions">
+                <div class="route-filters saas-expense-filters" id="dash-expense-period-chips">
+                  <button type="button" class="chip" data-exp-period="TODAY" onclick="setDashboardExpensePeriod('TODAY')">Hoy</button>
+                  <button type="button" class="chip" data-exp-period="7D" onclick="setDashboardExpensePeriod('7D')">7 días</button>
+                  <button type="button" class="chip active" data-exp-period="MONTH" onclick="setDashboardExpensePeriod('MONTH')">Mes</button>
+                  <button type="button" class="chip" data-exp-period="ALL" onclick="setDashboardExpensePeriod('ALL')">Todo</button>
+                </div>
+                <button type="button" class="btn-sm btn-primary" onclick="openExpenseModal()">+ Registrar Gasto</button>
+              </div>
+            </div>
+
+            <div class="expenses-dashboard-grid">
+              <div class="expenses-compare-card">
+                <div class="expenses-compare-head">
+                  <span>Comparativa del período</span>
+                  <strong id="dash-expense-compare-total">$0</strong>
+                </div>
+
+                <div class="expense-bar-group">
+                  <div class="expense-bar-labels">
+                    <span>🏪 Emprendimiento</span>
+                    <span><strong id="dash-exp-biz-monto">$0</strong> <span class="muted" id="dash-exp-biz-pct">(0%)</span></span>
+                  </div>
+                  <div class="bar-track expense-bar-track"><div class="bar-fill expense-bar-biz" id="dash-exp-biz-bar" style="width:0%;"></div></div>
+                </div>
+
+                <div class="expense-bar-group">
+                  <div class="expense-bar-labels">
+                    <span>🏠 Hogar</span>
+                    <span><strong id="dash-exp-home-monto">$0</strong> <span class="muted" id="dash-exp-home-pct">(0%)</span></span>
+                  </div>
+                  <div class="bar-track expense-bar-track"><div class="bar-fill expense-bar-home" id="dash-exp-home-bar" style="width:0%;"></div></div>
+                </div>
+
+                <div id="dash-exp-period-note" class="muted saas-exp-note">Mostrando gastos del mes actual.</div>
+              </div>
+
+              <div class="expenses-recent-card">
+                <div class="expenses-recent-head">
+                  <label class="bulk-inline-head-label">
+                    <input type="checkbox" id="exp-select-all-chk" class="bulk-row-chk" onchange="toggleSelectAllVisibleExpenses(this.checked)" title="Seleccionar todos los gastos del período" aria-label="Seleccionar todos los gastos del período" />
+                    <span>Gastos del período</span>
+                  </label>
+                  <span class="muted" id="dash-expense-count">0 registros</span>
+                </div>
+
+                <div id="exp-selection-bar" class="bulk-selection-bar" style="display:none;">
+                  <span id="exp-selection-bar-text">0 seleccionados</span>
+                  <div class="bulk-selection-bar-actions">
+                    <button type="button" class="btn-sm btn-primary" onclick="openBulkEditModal('expenses')">✏️ Editar en lote</button>
+                    <button type="button" class="btn-sm btn-danger-outline" onclick="deleteSelectedExpenses()">🗑️ Eliminar seleccionados</button>
+                    <button type="button" class="btn-clear-filter" onclick="clearExpenseSelection()">Limpiar</button>
+                  </div>
+                </div>
+
+                <div id="dash-recent-expenses" class="expenses-recent-list"></div>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
     </main>
@@ -878,10 +922,22 @@
 
         <div id="cli-filter-summary" class="clients-summary-bar"></div>
 
+        <div id="cli-selection-bar" class="bulk-selection-bar" style="display:none;">
+          <span id="cli-selection-bar-text">0 seleccionados</span>
+          <div class="bulk-selection-bar-actions">
+            <button type="button" class="btn-sm btn-primary" onclick="openBulkEditModal('clients')">✏️ Editar en lote</button>
+            <button type="button" class="btn-sm btn-danger-outline" onclick="deleteSelectedClients()">🗑️ Eliminar seleccionados</button>
+            <button type="button" class="btn-clear-filter" onclick="clearClientSelection()">Limpiar</button>
+          </div>
+        </div>
+
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
+                <th class="bulk-chk-col">
+                  <input type="checkbox" id="cli-select-all-chk" class="bulk-row-chk" onchange="toggleSelectAllVisibleClients(this.checked)" title="Seleccionar todos los clientes visibles" aria-label="Seleccionar todos los clientes visibles" />
+                </th>
                 <th>Barbería</th>
                 <th>Barbero</th>
                 <th>Zona / Dirección</th>
@@ -982,6 +1038,7 @@
           <div id="inv-selection-bar" class="inv-calm-hint inv-selection-bar" style="display:none;">
             <span id="inv-selection-bar-text">☑️ Modo selección activo · Marcá los productos abajo</span>
             <div class="inv-selection-bar-actions">
+              <button type="button" class="btn-sm btn-primary inv-bulk-edit-btn" id="inv-bar-edit-btn" onclick="openBulkEditModal('inv')" style="display:none;">✏️ Editar en lote (0)</button>
               <button type="button" class="btn-sm btn-danger-outline inv-bulk-del-btn" id="inv-bar-delete-btn" onclick="deleteSelectedInventoryItems()" style="display:none;">🗑️ Eliminar seleccionados (0)</button>
               <button type="button" class="btn-clear-filter inv-clear-sel-btn" id="inv-bar-clear-btn" onclick="clearInvSelection()" style="display:none;">Limpiar</button>
             </div>
@@ -2284,18 +2341,42 @@
     </div>
   </div>
 
-  <!-- MODAL 9B: AJUSTAR SALDO REAL DE CUENTA / BILLETERA -->
+  <!-- MODAL 9B: EDITAR CUENTA / BILLETERA Y AJUSTAR SALDO REAL -->
   <div id="account-adjust-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('account-adjust-modal')">
     <div class="modal-card glass-card" role="dialog" aria-modal="true">
       <div class="panel-head">
-        <h3 id="acc-adjust-title">⚙️ Ajustar saldo real</h3>
+        <h3 id="acc-adjust-title">⚙️ Editar cuenta / saldo</h3>
         <button type="button" class="btn-icon" onclick="closeModal('account-adjust-modal')" aria-label="Cerrar">✕</button>
       </div>
       <form id="account-adjust-form" onsubmit="saveAccountAdjustment(event)" class="styled-form">
         <input type="hidden" id="acc-adjust-id" />
         <div id="acc-adjust-current-box" class="field-hint-box"></div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="acc-adjust-nombre">Nombre de la cuenta *</label>
+            <input type="text" id="acc-adjust-nombre" maxlength="80" placeholder="Ej: Mercado Pago 1" required />
+          </div>
+          <div class="form-group">
+            <label for="acc-adjust-titular">Titular / Dueño (opcional)</label>
+            <input type="text" id="acc-adjust-titular" maxlength="100" placeholder="Ej: Mamá, Juan, Empresa" />
+          </div>
+        </div>
         <div class="form-group">
-          <label for="acc-adjust-mode">¿Qué querés editar?</label>
+          <label>Logo de la billetera / banco (opcional)</label>
+          <div class="wallet-logo-editor">
+            <div id="acc-adjust-logo-preview" class="wallet-logo-box is-preview" aria-label="Vista previa del logo"></div>
+            <div class="wallet-logo-editor-controls">
+              <div class="wallet-logo-editor-btns">
+                <label class="btn-sm btn-ghost wallet-upload-label" for="acc-adjust-logo-file">📷 Subir imagen</label>
+                <input type="file" id="acc-adjust-logo-file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none;" onchange="handleAccountLogoFileSelect(event)" />
+                <button type="button" class="btn-sm btn-ghost" onclick="clearAccountLogoPreview()">↺ Usar ícono original</button>
+              </div>
+              <input type="url" id="acc-adjust-logo-url" placeholder="O pegá una URL de imagen (https://...)" oninput="updateAccountLogoPreview()" />
+            </div>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="acc-adjust-mode">¿Qué querés ajustar del saldo?</label>
           <select id="acc-adjust-mode" onchange="updateAccountAdjustPreview()">
             <option value="REAL">Indicar saldo real que tengo hoy en la cuenta</option>
             <option value="INICIAL">Editar saldo inicial directamente</option>
@@ -2308,7 +2389,7 @@
         </div>
         <div class="form-row">
           <button type="button" class="btn-ghost" onclick="closeModal('account-adjust-modal')">Cancelar</button>
-          <button type="submit" class="btn-primary">Guardar saldo</button>
+          <button type="submit" class="btn-primary">Guardar cuenta</button>
         </div>
       </form>
     </div>
@@ -2637,6 +2718,25 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- MODAL REUTILIZABLE: EDICIÓN EN LOTE (MOVIMIENTOS / GASTOS / CLIENTES / STOCK) -->
+  <div id="bulk-edit-modal" class="modal-overlay" style="display:none;" onclick="if(event.target===this) closeModal('bulk-edit-modal')">
+    <div class="modal-card glass-card" role="dialog" aria-modal="true">
+      <div class="panel-head">
+        <h3 id="bulk-edit-title">✏️ Editar en lote</h3>
+        <button type="button" class="btn-icon" onclick="closeModal('bulk-edit-modal')" aria-label="Cerrar">✕</button>
+      </div>
+      <form id="bulk-edit-form" onsubmit="applyBulkEdit(event)" class="styled-form">
+        <input type="hidden" id="bulk-edit-scope" />
+        <div id="bulk-edit-summary" class="field-hint-box"></div>
+        <div id="bulk-edit-body"></div>
+        <div class="form-row">
+          <button type="button" class="btn-ghost" onclick="closeModal('bulk-edit-modal')">Cancelar</button>
+          <button type="submit" class="btn-primary">Aplicar cambios</button>
+        </div>
+      </form>
     </div>
   </div>
 

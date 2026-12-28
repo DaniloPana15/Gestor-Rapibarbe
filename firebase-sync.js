@@ -1135,14 +1135,27 @@ function serializeEntity(colName, item, uid, docId) {
     let saldoInicial = Number.isFinite(rawSaldo) ? Math.round(rawSaldo * 100) / 100 : 0;
     if (saldoInicial < -1000000000) saldoInicial = -1000000000;
     if (saldoInicial > 1000000000) saldoInicial = 1000000000;
-    return {
+    const titular = strClamp(String(item.titular || '').trim(), 100);
+    const rawLogo = String(item.logo || '').trim();
+    let logo = '';
+    if (rawLogo && rawLogo.length <= 150000) {
+      if (/^https?:\/\//i.test(rawLogo)) {
+        logo = rawLogo;
+      } else if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(rawLogo)) {
+        logo = rawLogo;
+      }
+    }
+    const cleanAcc = {
       id: cleanId,
       nombre: strClamp(String(item.nombre || 'Cuenta').trim() || 'Cuenta', 80),
       tipo,
+      titular,
+      logo,
       saldoInicial,
       updatedAt: numNonNeg(item.updatedAt, 0),
       ownerId: safeUid
     };
+    return cleanAcc;
   }
   if (colName === 'expenses') {
     const cleanId = toSafeDocId(docId || item.id, 'EXP');

@@ -128,6 +128,13 @@ let currentPrintInvoiceId = '';
 let lastBlockedCreditContext = '';
 let invFeedbackTimer = null;
 const selectedInvCodes = new Set();
+const selectedMovKeys = new Set();
+const selectedClientIds = new Set();
+const selectedExpenseIds = new Set();
+let lastVisibleMovKeys = [];
+let lastVisibleClientIds = [];
+let lastVisibleExpenseIds = [];
+let pendingAccountLogoDataUrl = '';
 let activeInvSummaryScope = 'ALL';
 let activeInvSummaryBasis = 'STOCK';
 let lastEditedInvFlash = null;
@@ -1000,6 +1007,8 @@ function ensureDefaultAccountsInDb(targetDb) {
       const rawTipo = String(acc.tipo || '').trim().toUpperCase();
       acc.tipo = ['DIGITAL', 'BANCO', 'EFECTIVO'].includes(rawTipo) ? rawTipo : 'DIGITAL';
       acc.nombre = String(acc.nombre || 'Cuenta').trim() || 'Cuenta';
+      acc.titular = String(acc.titular || '').trim().slice(0, 100);
+      acc.logo = sanitizeAccountLogoUrl(acc.logo);
       acc.updatedAt = Number(acc.updatedAt) || 0;
       byId.set(acc.id, acc);
     }
@@ -1010,6 +1019,8 @@ function ensureDefaultAccountsInDb(targetDb) {
         id: def.id,
         nombre: def.nombre,
         tipo: def.tipo,
+        titular: '',
+        logo: '',
         saldoInicial: 0,
         updatedAt: 0
       };
@@ -3767,6 +3778,7 @@ function renderAll() {
   renderInventory();
   renderInvoices();
   populateDatalists();
+  if (typeof syncAllAccountSelectLabels === 'function') syncAllAccountSelectLabels();
   if (typeof updateTrashBadges === 'function') updateTrashBadges();
   if (typeof updateAlertsTopbarBadge === 'function') updateAlertsTopbarBadge();
   const trashModal = document.getElementById('trash-modal');
@@ -4073,6 +4085,124 @@ function buildDirectWhatsAppUrl(rawPhone) {
   return `https://wa.me/${waPhone}`;
 }
 
+function sanitizeAccountLogoUrl(rawLogo) {
+  const s = String(rawLogo || '').trim();
+  if (!s || s.length > 150000) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s)) return s;
+  return '';
+}
+
+function getDefaultAccountLogoSvg(acc) {
+  const id = String(acc?.id || '').toUpperCase();
+  const tipo = String(acc?.tipo || 'DIGITAL').toUpperCase();
+  if (id === 'ACC_MP1' || id === 'ACC_MP2') {
+    const accent = id === 'ACC_MP2' ? '#0284c7' : '#009ee3';
+    return `<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <rect width="40" height="40" rx="10" fill="${accent}"/>
+      <ellipse cx="20" cy="20" rx="13" ry="8.5" fill="none" stroke="#ffffff" stroke-width="2.4"/>
+      <path d="M12.5 19.5c2.2 2.2 4.8 3.2 7.5 3.2s5.3-1 7.5-3.2" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/>
+      <circle cx="15.5" cy="17.5" r="1.4" fill="#ffffff"/>
+      <circle cx="24.5" cy="17.5" r="1.4" fill="#ffffff"/>
+    </svg>`;
+  }
+  if (id === 'ACC_BNAC') {
+    return `<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <rect width="40" height="40" rx="10" fill="#1d4ed8"/>
+      <path d="M9 17L20 10l11 7H9z" fill="#e0f2fe"/>
+      <rect x="11" y="19" width="3.5" height="9" rx="1" fill="#ffffff"/>
+      <rect x="18.25" y="19" width="3.5" height="9" rx="1" fill="#ffffff"/>
+      <rect x="25.5" y="19" width="3.5" height="9" rx="1" fill="#ffffff"/>
+      <rect x="9" y="29" width="22" height="2.6" rx="1.2" fill="#93c5fd"/>
+    </svg>`;
+  }
+  if (id === 'ACC_BCIU') {
+    return `<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <rect width="40" height="40" rx="10" fill="#0f766e"/>
+      <rect x="9.5" y="19" width="6" height="11.5" rx="1" fill="#99f6e4"/>
+      <rect x="17" y="13" width="6" height="17.5" rx="1" fill="#ffffff"/>
+      <rect x="24.5" y="16" width="6" height="14.5" rx="1" fill="#ccfbf1"/>
+      <rect x="8" y="30.5" width="24" height="2" rx="1" fill="#5eead4"/>
+    </svg>`;
+  }
+  if (tipo === 'EFECTIVO' || id === 'ACC_EFECTIVO') {
+    return `<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <rect width="40" height="40" rx="10" fill="#059669"/>
+      <rect x="8" y="13" width="24" height="14" rx="2.5" fill="none" stroke="#ffffff" stroke-width="2.2"/>
+      <circle cx="20" cy="20" r="3.6" fill="#d1fae5"/>
+      <path d="M12 16.5v0M28 23.5v0" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+    </svg>`;
+  }
+  if (tipo === 'BANCO') {
+    return `<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <rect width="40" height="40" rx="10" fill="#4f46e5"/>
+      <path d="M9 17L20 10l11 7H9z" fill="#ffffff"/>
+      <rect x="11.5" y="19" width="3.5" height="8.5" rx="1" fill="#c7d2fe"/>
+      <rect x="18.25" y="19" width="3.5" height="8.5" rx="1" fill="#c7d2fe"/>
+      <rect x="25" y="19" width="3.5" height="8.5" rx="1" fill="#c7d2fe"/>
+      <rect x="9" y="29" width="22" height="2.4" rx="1" fill="#ffffff"/>
+    </svg>`;
+  }
+  return `<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <rect width="40" height="40" rx="10" fill="#2563eb"/>
+    <rect x="9" y="13" width="22" height="14" rx="3" fill="none" stroke="#ffffff" stroke-width="2.2"/>
+    <path d="M9 18h22" stroke="#bfdbfe" stroke-width="2.2"/>
+  </svg>`;
+}
+
+function getAccountLogoHtml(acc) {
+  const cleanUrl = sanitizeAccountLogoUrl(acc?.logo);
+  if (cleanUrl) {
+    return `<img src="${escapeAttr(cleanUrl)}" alt="${escapeAttr(acc?.nombre || 'Cuenta')}" />`;
+  }
+  return getDefaultAccountLogoSvg(acc);
+}
+
+function getAccountDisplayLabel(accOrId, { includeTitular = false } = {}) {
+  const acc = (typeof accOrId === 'string')
+    ? (db.accounts || []).find(a => a && a.id === accOrId)
+    : accOrId;
+  if (!acc) return 'Efectivo';
+  const base = String(acc.nombre || 'Cuenta').trim() || 'Cuenta';
+  const tit = String(acc.titular || '').trim();
+  return (includeTitular && tit) ? `${base} (${tit})` : base;
+}
+
+function buildMedioSelectOptionsHtml(selectedMedio = 'EFECTIVO', { includeCuentaCorriente = true, includeEncargo = false, includeBalance = false } = {}) {
+  const resolved = resolveMedioSelectValue(selectedMedio);
+  const accounts = getOrderedAccounts();
+  let html = accounts.map(acc => {
+    const val = getAccountMedioValueById(acc.id);
+    const labelBase = getAccountDisplayLabel(acc, { includeTitular: false });
+    const label = includeBalance ? `${labelBase} (${fmtMoney(getAccountBalanceStats(acc).saldoActual)})` : labelBase;
+    return `<option value="${escapeAttr(val)}" ${resolved === val ? 'selected' : ''}>${escapeAttr(label)}</option>`;
+  }).join('');
+  if (includeCuentaCorriente) {
+    html += `<option value="CUENTA CORRIENTE" ${resolved === 'CUENTA CORRIENTE' ? 'selected' : ''}>Cuenta Corriente</option>`;
+  }
+  if (includeEncargo) {
+    html += `<option value="ENCARGO" ${resolved === 'ENCARGO' ? 'selected' : ''}>Encargo</option>`;
+  }
+  return html;
+}
+
+function syncAllAccountSelectLabels() {
+  const accounts = getOrderedAccounts();
+  const labelByMedio = new Map();
+  accounts.forEach(acc => {
+    labelByMedio.set(getAccountMedioValueById(acc.id), getAccountDisplayLabel(acc, { includeTitular: true }));
+  });
+  ['mov-medio', 'edit-op-medio'].forEach(selId => {
+    const sel = document.getElementById(selId);
+    if (!sel) return;
+    Array.from(sel.options).forEach(opt => {
+      if (labelByMedio.has(opt.value)) {
+        opt.textContent = labelByMedio.get(opt.value);
+      }
+    });
+  });
+}
+
 function renderDashboard() {
   const accountsGrid = document.getElementById('dash-accounts-grid');
   if (accountsGrid) {
@@ -4083,10 +4213,17 @@ function renderDashboard() {
       const tCls = acc.tipo === 'BANCO' ? 'is-banco' : (acc.tipo === 'EFECTIVO' ? 'is-efectivo' : 'is-digital');
       const balCls = s.saldoActual < 0 ? 'is-negative' : '';
       const safeId = escapeAttr(acc.id);
+      const titularTxt = String(acc.titular || '').trim();
       return `
         <div class="wallet-card">
           <div class="wallet-card-head">
-            <span class="wallet-name">${escapeAttr(acc.nombre)}</span>
+            <div class="wallet-head-left">
+              <span class="wallet-logo-box">${getAccountLogoHtml(acc)}</span>
+              <div class="wallet-name-stack">
+                <span class="wallet-name" title="${escapeAttr(acc.nombre)}">${escapeAttr(acc.nombre)}</span>
+                ${titularTxt ? `<span class="wallet-titular-tag" title="Titular: ${escapeAttr(titularTxt)}">👤 ${escapeAttr(titularTxt)}</span>` : ''}
+              </div>
+            </div>
             <span class="wallet-type-badge ${tCls}">${typeLabel[acc.tipo] || 'Cuenta'}</span>
           </div>
           <div class="wallet-balance ${balCls}">${fmtMoney(s.saldoActual)}</div>
@@ -4095,7 +4232,7 @@ function renderDashboard() {
             <span class="text-green">+${fmtMoney(s.ingresos)}</span> · <span class="text-red">−${fmtMoney(s.egresos)}</span>
           </div>
           <div class="wallet-actions">
-            <button type="button" class="btn-sm btn-ghost" onclick="openAccountAdjustModal('${safeId}')" title="Ajustar saldo real">✏️ Ajustar</button>
+            <button type="button" class="btn-sm btn-ghost" onclick="openAccountAdjustModal('${safeId}')" title="Editar nombre, titular, logo o saldo real">✏️ Ajustar</button>
             <button type="button" class="btn-sm btn-ghost" onclick="openAccountTransferModal('${safeId}')" title="Transferir desde esta cuenta">⇄ Pasar</button>
           </div>
         </div>
@@ -4133,22 +4270,29 @@ function renderDashboard() {
   const countEl = document.getElementById('dash-expense-count');
   if (countEl) countEl.textContent = `${expStats.items.length} ${expStats.items.length === 1 ? 'registro' : 'registros'}`;
 
+  pruneExpenseSelection();
+  lastVisibleExpenseIds = expStats.items.map(ex => String(ex.id || '')).filter(Boolean);
+  updateExpenseSelectionUi();
+
   const recentEl = document.getElementById('dash-recent-expenses');
   if (recentEl) {
-    const top5 = expStats.items.slice(0, 5);
-    recentEl.innerHTML = top5.length ? top5.map(ex => {
+    recentEl.innerHTML = expStats.items.length ? expStats.items.map(ex => {
       const isHome = ex.ambito === 'HOGAR';
       const safeId = escapeAttr(ex.id);
+      const isChecked = selectedExpenseIds.has(String(ex.id || ''));
       const accName = getAccountNameById(ex.accountId);
       const descText = ex.detalle ? ` · ${ex.detalle}` : '';
       return `
-        <div class="expense-row-item">
-          <div class="expense-row-main">
-            <div class="expense-row-title">
-              <span class="expense-scope-badge ${isHome ? 'is-home' : 'is-biz'}">${isHome ? '🏠 Hogar' : '🏪 Negocio'}</span>
-              <span>${escapeAttr(ex.categoria)}</span>
+        <div class="expense-row-item ${isChecked ? 'is-selected' : ''}">
+          <div class="expense-row-chk-wrap">
+            <input type="checkbox" class="bulk-row-chk" ${isChecked ? 'checked' : ''} onchange="toggleExpenseRowSelection('${safeId}', this.checked)" aria-label="Seleccionar gasto ${escapeAttr(ex.categoria)}" />
+            <div class="expense-row-main">
+              <div class="expense-row-title">
+                <span class="expense-scope-badge ${isHome ? 'is-home' : 'is-biz'}">${isHome ? '🏠 Hogar' : '🏪 Negocio'}</span>
+                <span>${escapeAttr(ex.categoria)}</span>
+              </div>
+              <div class="expense-row-sub">${escapeAttr(formatDateDMY(ex.fecha))} · ${escapeAttr(accName)}${escapeAttr(descText)}</div>
             </div>
-            <div class="expense-row-sub">${escapeAttr(formatDateDMY(ex.fecha))} · ${escapeAttr(accName)}${escapeAttr(descText)}</div>
           </div>
           <div class="expense-row-right">
             <strong class="expense-row-amount">−${fmtMoney(ex.monto)}</strong>
@@ -4168,8 +4312,81 @@ function populateAccountSelectOptions(selectEl, selectedId = '') {
   const accounts = getOrderedAccounts();
   selectEl.innerHTML = accounts.map(acc => {
     const bal = getAccountBalanceStats(acc).saldoActual;
-    return `<option value="${escapeAttr(acc.id)}" ${acc.id === selectedId ? 'selected' : ''}>${escapeAttr(acc.nombre)} (${fmtMoney(bal)})</option>`;
+    const label = getAccountDisplayLabel(acc, { includeTitular: true });
+    return `<option value="${escapeAttr(acc.id)}" ${acc.id === selectedId ? 'selected' : ''}>${escapeAttr(label)} (${fmtMoney(bal)})</option>`;
   }).join('');
+}
+
+function updateAccountLogoPreview() {
+  const accId = document.getElementById('acc-adjust-id')?.value || '';
+  const acc = (db.accounts || []).find(a => a && a.id === accId);
+  const previewEl = document.getElementById('acc-adjust-logo-preview');
+  const urlVal = (document.getElementById('acc-adjust-logo-url')?.value || '').trim();
+  if (!previewEl) return;
+  if (urlVal && sanitizeAccountLogoUrl(urlVal)) {
+    pendingAccountLogoDataUrl = '';
+    previewEl.innerHTML = `<img src="${escapeAttr(sanitizeAccountLogoUrl(urlVal))}" alt="Vista previa del logo" />`;
+    return;
+  }
+  if (pendingAccountLogoDataUrl && sanitizeAccountLogoUrl(pendingAccountLogoDataUrl)) {
+    previewEl.innerHTML = `<img src="${escapeAttr(pendingAccountLogoDataUrl)}" alt="Vista previa del logo" />`;
+    return;
+  }
+  previewEl.innerHTML = getDefaultAccountLogoSvg(acc || { id: accId, tipo: 'DIGITAL' });
+}
+
+function clearAccountLogoPreview() {
+  pendingAccountLogoDataUrl = '';
+  const urlEl = document.getElementById('acc-adjust-logo-url');
+  const fileEl = document.getElementById('acc-adjust-logo-file');
+  if (urlEl) urlEl.value = '';
+  if (fileEl) fileEl.value = '';
+  updateAccountLogoPreview();
+}
+
+function handleAccountLogoFileSelect(event) {
+  const file = event?.target?.files?.[0];
+  if (!file) return;
+  if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type || '')) {
+    showToast('Elegí una imagen PNG, JPG, WEBP o GIF');
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 160;
+      let w = img.width || maxDim;
+      let h = img.height || maxDim;
+      if (w > maxDim || h > maxDim) {
+        const scale = Math.min(maxDim / w, maxDim / h);
+        w = Math.max(1, Math.round(w * scale));
+        h = Math.max(1, Math.round(h * scale));
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      let dataUrl = canvas.toDataURL('image/webp', 0.85);
+      if (!dataUrl || !dataUrl.startsWith('data:image/webp') || dataUrl.length > 140000) {
+        dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      }
+      if (dataUrl.length > 145000) {
+        showToast('La imagen quedó demasiado pesada, probá con otra más liviana');
+        return;
+      }
+      pendingAccountLogoDataUrl = dataUrl;
+      const urlEl = document.getElementById('acc-adjust-logo-url');
+      if (urlEl) urlEl.value = '';
+      updateAccountLogoPreview();
+      showToast('🖼️ Logo listo · Guardá para aplicar');
+    };
+    img.onerror = () => showToast('No se pudo leer la imagen elegida');
+    img.src = String(reader.result || '');
+  };
+  reader.onerror = () => showToast('Error al cargar el archivo');
+  reader.readAsDataURL(file);
 }
 
 function openAccountAdjustModal(accountId) {
@@ -4178,10 +4395,26 @@ function openAccountAdjustModal(accountId) {
   if (!acc) return;
   const stats = getAccountBalanceStats(acc);
   document.getElementById('acc-adjust-id').value = acc.id;
-  document.getElementById('acc-adjust-title').textContent = `⚙️ Ajustar: ${acc.nombre}`;
+  document.getElementById('acc-adjust-title').textContent = `⚙️ Editar: ${acc.nombre}`;
   document.getElementById('acc-adjust-current-box').innerHTML =
     `Saldo calculado actual: <strong>${fmtMoney(stats.saldoActual)}</strong><br />` +
     `<span class="muted">Inicial: ${fmtMoney(stats.saldoInicial)} · Ingresos: +${fmtMoney(stats.ingresos)} · Egresos: −${fmtMoney(stats.egresos)}</span>`;
+  const nombreEl = document.getElementById('acc-adjust-nombre');
+  if (nombreEl) nombreEl.value = acc.nombre || '';
+  const titularEl = document.getElementById('acc-adjust-titular');
+  if (titularEl) titularEl.value = acc.titular || '';
+  const fileEl = document.getElementById('acc-adjust-logo-file');
+  if (fileEl) fileEl.value = '';
+  const urlEl = document.getElementById('acc-adjust-logo-url');
+  const existingLogo = sanitizeAccountLogoUrl(acc.logo);
+  if (existingLogo && /^https?:\/\//i.test(existingLogo)) {
+    pendingAccountLogoDataUrl = '';
+    if (urlEl) urlEl.value = existingLogo;
+  } else {
+    pendingAccountLogoDataUrl = existingLogo;
+    if (urlEl) urlEl.value = '';
+  }
+  updateAccountLogoPreview();
   document.getElementById('acc-adjust-mode').value = 'REAL';
   document.getElementById('acc-adjust-amount').value = Math.round(stats.saldoActual * 100) / 100;
   updateAccountAdjustPreview();
@@ -4218,6 +4451,15 @@ async function saveAccountAdjustment(e) {
   const accId = document.getElementById('acc-adjust-id')?.value || '';
   const acc = (db.accounts || []).find(a => a && a.id === accId);
   if (!acc) return;
+  const newNombre = String(document.getElementById('acc-adjust-nombre')?.value || '').trim().slice(0, 80);
+  if (!newNombre) {
+    showToast('Ingresá un nombre para la cuenta');
+    return;
+  }
+  const newTitular = String(document.getElementById('acc-adjust-titular')?.value || '').trim().slice(0, 100);
+  const urlLogo = sanitizeAccountLogoUrl(document.getElementById('acc-adjust-logo-url')?.value || '');
+  const rawLogo = urlLogo || sanitizeAccountLogoUrl(pendingAccountLogoDataUrl);
+
   const mode = document.getElementById('acc-adjust-mode')?.value || 'REAL';
   const rawVal = Number(document.getElementById('acc-adjust-amount')?.value);
   if (!Number.isFinite(rawVal)) {
@@ -4226,13 +4468,18 @@ async function saveAccountAdjustment(e) {
   }
   const stats = getAccountBalanceStats(acc);
   const netMovs = stats.ingresos - stats.egresos;
+  acc.nombre = newNombre;
+  acc.titular = newTitular;
+  acc.logo = rawLogo;
   acc.saldoInicial = mode === 'REAL'
     ? Math.round((rawVal - netMovs) * 100) / 100
     : Math.round(rawVal * 100) / 100;
   acc.updatedAt = Date.now();
+  pendingAccountLogoDataUrl = '';
   closeModal('account-adjust-modal');
   await persistData();
-  showToast(`✅ Saldo de ${acc.nombre} actualizado`);
+  syncAllAccountSelectLabels();
+  showToast(`✅ Cuenta "${acc.nombre}" actualizada`);
 }
 
 function openAccountTransferModal(fromAccountId = '') {
@@ -9609,12 +9856,7 @@ function showQuickSinglePreview(op) {
       <div class="quick-preview-field" id="quick-preview-medio-wrap" style="${normTipo === 'PEDIDO' ? 'display:none;' : ''}">
         <label for="quick-preview-medio">Medio / Condición</label>
         <select id="quick-preview-medio" onchange="updateQuickSingleField('medio', this.value)">
-          <option value="MERCADO PAGO 1" ${resolveMedioSelectValue(medio) === 'MERCADO PAGO 1' ? 'selected' : ''}>Mercado Pago 1</option>
-          <option value="MERCADO PAGO 2" ${resolveMedioSelectValue(medio) === 'MERCADO PAGO 2' ? 'selected' : ''}>Mercado Pago 2</option>
-          <option value="BANCO NACION" ${resolveMedioSelectValue(medio) === 'BANCO NACION' ? 'selected' : ''}>Banco Nación</option>
-          <option value="BANCO CIUDAD" ${resolveMedioSelectValue(medio) === 'BANCO CIUDAD' ? 'selected' : ''}>Banco Ciudad</option>
-          <option value="EFECTIVO" ${resolveMedioSelectValue(medio) === 'EFECTIVO' ? 'selected' : ''}>Efectivo</option>
-          <option value="CUENTA CORRIENTE" ${medio === 'CUENTA CORRIENTE' ? 'selected' : ''}>Cuenta Corriente</option>
+          ${buildMedioSelectOptionsHtml(medio, { includeCuentaCorriente: true })}
         </select>
       </div>
 
@@ -10906,12 +11148,7 @@ function renderBatchReview(ops) {
                           <option value="TAREA" ${op.tipo === 'TAREA' ? 'selected' : ''}>📌 TAREA</option>
                         </select>
                         <select id="batch-card-${uid}-medio" onchange="updateBatchItemField('${uid}', 'medio', this.value)" style="padding:5px 8px; font-size:11px; width:auto; ${!isTask && !isOrder ? '' : 'display:none;'}">
-                          <option value="MERCADO PAGO 1" ${resolveMedioSelectValue(op.medio) === 'MERCADO PAGO 1' ? 'selected' : ''}>Mercado Pago 1</option>
-                          <option value="MERCADO PAGO 2" ${resolveMedioSelectValue(op.medio) === 'MERCADO PAGO 2' ? 'selected' : ''}>Mercado Pago 2</option>
-                          <option value="BANCO NACION" ${resolveMedioSelectValue(op.medio) === 'BANCO NACION' ? 'selected' : ''}>Banco Nación</option>
-                          <option value="BANCO CIUDAD" ${resolveMedioSelectValue(op.medio) === 'BANCO CIUDAD' ? 'selected' : ''}>Banco Ciudad</option>
-                          <option value="EFECTIVO" ${resolveMedioSelectValue(op.medio) === 'EFECTIVO' ? 'selected' : ''}>Efectivo</option>
-                          <option value="CUENTA CORRIENTE" ${op.medio === 'CUENTA CORRIENTE' ? 'selected' : ''}>Cta. Cte.</option>
+                          ${buildMedioSelectOptionsHtml(op.medio, { includeCuentaCorriente: true })}
                         </select>
                         <button type="button" class="btn-icon btn-icon-del" onclick="removeBatchItemByUid('${uid}')" style="margin-left:auto;" title="Descartar esta fila">✕</button>
                       </div>
@@ -12185,12 +12422,7 @@ function renderMovExtraOpsList() {
             <option value="PEDIDO" ${op.tipo === 'PEDIDO' ? 'selected' : ''}>📦 PEDIDO</option>
           </select>
           <select onchange="updateMovExtraOpField('${uid}', 'medio', this.value)" style="padding:5px 8px; font-size:11px; width:auto; ${!isOrder ? '' : 'display:none;'}">
-            <option value="MERCADO PAGO 1" ${resolveMedioSelectValue(op.medio) === 'MERCADO PAGO 1' ? 'selected' : ''}>Mercado Pago 1</option>
-            <option value="MERCADO PAGO 2" ${resolveMedioSelectValue(op.medio) === 'MERCADO PAGO 2' ? 'selected' : ''}>Mercado Pago 2</option>
-            <option value="BANCO NACION" ${resolveMedioSelectValue(op.medio) === 'BANCO NACION' ? 'selected' : ''}>Banco Nación</option>
-            <option value="BANCO CIUDAD" ${resolveMedioSelectValue(op.medio) === 'BANCO CIUDAD' ? 'selected' : ''}>Banco Ciudad</option>
-            <option value="EFECTIVO" ${resolveMedioSelectValue(op.medio) === 'EFECTIVO' ? 'selected' : ''}>Efectivo</option>
-            <option value="CUENTA CORRIENTE" ${op.medio === 'CUENTA CORRIENTE' ? 'selected' : ''}>Cta. Cte.</option>
+            ${buildMedioSelectOptionsHtml(op.medio, { includeCuentaCorriente: true })}
           </select>
           <button type="button" class="btn-icon btn-icon-del" onclick="removeMovExtraOp('${uid}')" style="margin-left:auto;" title="Quitar esta operación adicional">✕</button>
         </div>
@@ -13071,6 +13303,9 @@ function renderMovements(options = {}) {
     let rangeCredito = 0, rangeCreditoCount = 0;
     let rangePedido = 0, rangePedidoCount = 0;
     let rangeCobrado = 0;
+    let invContado = 0, ganContado = 0, costedContado = 0;
+    let invCredito = 0, ganCredito = 0, costedCredito = 0;
+    let invPedido = 0, ganPedido = 0, costedPedido = 0;
     const zoneSalesMap = {};
 
     (db.movs || []).forEach(m => {
@@ -13089,8 +13324,40 @@ function renderMovements(options = {}) {
 
       if (activeReportZone !== 'TODAS' && zona !== activeReportZone) return;
 
-      if (normTipo === 'VENTA CONTADO') { rangeContado += monto; rangeContadoCount++; }
-      if (normTipo === 'VENTA A CREDITO') { rangeCredito += monto; rangeCreditoCount++; }
+      if (normTipo === 'VENTA CONTADO') {
+        rangeContado += monto;
+        rangeContadoCount++;
+        const pm = computeOperationProfitMetrics({
+          tipo: normTipo,
+          items: m.items,
+          monto,
+          storedCostoTotal: m.costoTotal,
+          storedGanancia: m.gananciaEstimada,
+          storedPorcentaje: m.porcentajeGanancia
+        });
+        if (pm.hasCost) {
+          invContado += pm.costoTotal;
+          ganContado += pm.gananciaEstimada;
+          costedContado++;
+        }
+      }
+      if (normTipo === 'VENTA A CREDITO') {
+        rangeCredito += monto;
+        rangeCreditoCount++;
+        const pm = computeOperationProfitMetrics({
+          tipo: normTipo,
+          items: m.items,
+          monto,
+          storedCostoTotal: m.costoTotal,
+          storedGanancia: m.gananciaEstimada,
+          storedPorcentaje: m.porcentajeGanancia
+        });
+        if (pm.hasCost) {
+          invCredito += pm.costoTotal;
+          ganCredito += pm.gananciaEstimada;
+          costedCredito++;
+        }
+      }
       if (normTipo === 'ABONO / PAGO') { rangeCobrado += monto; }
     });
 
@@ -13110,25 +13377,60 @@ function renderMovements(options = {}) {
 
       rangePedido += monto;
       rangePedidoCount++;
+      const pm = computeOperationProfitMetrics({
+        tipo: 'PEDIDO',
+        items: o.items,
+        monto,
+        storedCostoTotal: o.costoTotal,
+        storedGanancia: o.gananciaEstimada,
+        storedPorcentaje: o.porcentajeGanancia
+      });
+      if (pm.hasCost) {
+        invPedido += pm.costoTotal;
+        ganPedido += pm.gananciaEstimada;
+        costedPedido++;
+      }
     });
+
+    let rangeGastosBiz = 0;
+    let rangeGastosHome = 0;
+    (db.expenses || []).forEach(ex => {
+      if (!ex || !isInDateRange(ex.fecha)) return;
+      const amt = Math.max(0, Number(ex.monto) || 0);
+      if (ex.ambito === 'HOGAR') rangeGastosHome += amt;
+      else rangeGastosBiz += amt;
+    });
+    const rangeGastosTotal = rangeGastosBiz + rangeGastosHome;
 
     let totalSeleccionado = 0;
     let countSeleccionado = 0;
+    let totalInversion = 0;
+    let totalGanancia = 0;
+    let costedOpsCount = 0;
     const activeLabels = [];
 
     if (incContado) {
       totalSeleccionado += rangeContado;
       countSeleccionado += rangeContadoCount;
+      totalInversion += invContado;
+      totalGanancia += ganContado;
+      costedOpsCount += costedContado;
       activeLabels.push('Contado');
     }
     if (incCredito) {
       totalSeleccionado += rangeCredito;
       countSeleccionado += rangeCreditoCount;
+      totalInversion += invCredito;
+      totalGanancia += ganCredito;
+      costedOpsCount += costedCredito;
       activeLabels.push('Crédito');
     }
     if (incPedido) {
       totalSeleccionado += rangePedido;
       countSeleccionado += rangePedidoCount;
+      totalInversion += invPedido;
+      totalGanancia += ganPedido;
+      costedOpsCount += costedPedido;
       activeLabels.push('Pedidos');
     }
 
@@ -13149,6 +13451,34 @@ function renderMovements(options = {}) {
 
       const rangeLabelEl = document.getElementById('report-range-label');
       if (rangeLabelEl) rangeLabelEl.textContent = rangeHumanLabel;
+    }
+
+    const rGastosEl = document.getElementById('report-gastos-monto');
+    if (rGastosEl) rGastosEl.textContent = fmtMoney(rangeGastosTotal);
+    const rGastosSplitEl = document.getElementById('report-gastos-split');
+    if (rGastosSplitEl) rGastosSplitEl.textContent = `Negocio: ${fmtMoney(rangeGastosBiz)} · Hogar: ${fmtMoney(rangeGastosHome)}`;
+
+    const rInvEl = document.getElementById('report-inversion-monto');
+    if (rInvEl) rInvEl.textContent = fmtMoney(totalInversion);
+    const rInvSubEl = document.getElementById('report-inversion-sub');
+    if (rInvSubEl) {
+      rInvSubEl.textContent = costedOpsCount > 0
+        ? `${costedOpsCount} de ${countSeleccionado} ops con costo`
+        : 'Sin costos cargados aún';
+    }
+
+    const rGanEl = document.getElementById('report-ganancia-monto');
+    if (rGanEl) {
+      rGanEl.textContent = fmtMoney(totalGanancia);
+      rGanEl.classList.toggle('text-red', totalGanancia < 0);
+      rGanEl.classList.toggle('text-green', totalGanancia >= 0);
+    }
+    const rGanSubEl = document.getElementById('report-ganancia-sub');
+    if (rGanSubEl) {
+      const marginPct = totalInversion > 0 ? Math.round((totalGanancia / totalInversion) * 100) : null;
+      rGanSubEl.textContent = marginPct !== null
+        ? `Margen aprox. ${marginPct}% sobre costo`
+        : 'Venta − Costo (según filtros)';
     }
 
     const zoneListEl = document.getElementById('sales-by-zone-list');
@@ -13260,11 +13590,17 @@ function renderMovements(options = {}) {
   }
 
   const pageItems = unifiedList.slice(0, movsDisplayLimit);
+  pruneMovSelection();
+  lastVisibleMovKeys = pageItems
+    .filter(m => !m.isCancelled && m.id)
+    .map(m => `${m.isOrder ? 'ORD' : 'MOV'}:${m.id}`);
+  updateMovSelectionUi();
 
   tbody.innerHTML = pageItems.length ? pageItems.map(m => {
     if (m.isCancelled) {
       return `
         <tr class="row-cancelled">
+          <td class="bulk-chk-col"></td>
           <td class="op-date-cell">${formatOpDateTimeHtml(m.fecha, m.deletedAt, 0)}</td>
           <td>
             <div class="font-bold">${escapeAttr(m.barberia)}${m.barbero ? ' · ' + escapeAttr(m.barbero) : ''}</div>
@@ -13281,6 +13617,9 @@ function renderMovements(options = {}) {
       `;
     }
 
+    const rowKey = `${m.isOrder ? 'ORD' : 'MOV'}:${m.id}`;
+    const safeRowKey = escapeAttr(rowKey);
+    const isChecked = selectedMovKeys.has(rowKey);
     const normTipo = normalizeOpType(m.tipo);
     let badgeClass = 'badge-blue';
     if (normTipo === 'ABONO / PAGO') badgeClass = 'badge-green';
@@ -13305,7 +13644,10 @@ function renderMovements(options = {}) {
     const profitHtml = renderHistoryProfitBadgeHtml(m);
 
     return `
-      <tr>
+      <tr class="${isChecked ? 'is-bulk-selected' : ''}">
+        <td class="bulk-chk-col">
+          <input type="checkbox" class="bulk-row-chk" ${isChecked ? 'checked' : ''} onchange="toggleMovRowSelection('${safeRowKey}', this.checked)" aria-label="Seleccionar operación" />
+        </td>
         <td class="op-date-cell">${formatOpDateTimeHtml(m.fecha, m.createdAt, m.updatedAt)}</td>
         <td>
           <div class="font-bold">${escapeAttr(m.barberia)}${m.barbero ? ' · ' + escapeAttr(m.barbero) : ''}</div>
@@ -13325,7 +13667,7 @@ function renderMovements(options = {}) {
         </td>
       </tr>
     `;
-  }).join('') : `<tr><td colspan="5" class="text-center muted" style="padding:24px;">No hay operaciones registradas con este filtro.</td></tr>`;
+  }).join('') : `<tr><td colspan="6" class="text-center muted" style="padding:24px;">No hay operaciones registradas con este filtro.</td></tr>`;
 
   const movsLoadWrap = document.getElementById('movs-load-more-wrap');
   if (movsLoadWrap) {
@@ -13957,6 +14299,10 @@ function renderClients() {
   const tbody = document.getElementById('clients-body');
   if (!tbody) return;
 
+  pruneClientSelection();
+  lastVisibleClientIds = filtered.map(c => String(c.id || '')).filter(Boolean);
+  updateClientSelectionUi();
+
   tbody.innerHTML = filtered.length ? filtered.map(c => {
     const saldo = Math.max(0, c.saldoActual);
     const tier = getClientTierMeta(c.categoria);
@@ -13967,9 +14313,13 @@ function renderClients() {
     const saldoTextCls = saldo > 0 ? (isCapReached ? 'text-red' : 'text-amber') : 'text-green';
     const isDebtFlashing = Boolean(lastEditedClientFlash && lastEditedClientFlash.clientId === c.id && lastEditedClientFlash.until > Date.now());
     const safeClientId = escapeAttr(c.id);
+    const isChecked = selectedClientIds.has(String(c.id || ''));
 
     return `
-      <tr>
+      <tr class="${isChecked ? 'is-bulk-selected' : ''}">
+        <td class="bulk-chk-col">
+          <input type="checkbox" class="bulk-row-chk" ${isChecked ? 'checked' : ''} onchange="toggleClientRowSelection('${safeClientId}', this.checked)" aria-label="Seleccionar cliente ${escapeAttr(c.barberia || c.barbero)}" />
+        </td>
         <td class="font-bold">${escapeAttr(c.barberia)}</td>
         <td>${escapeAttr(c.barbero)}</td>
         <td><div>${escapeAttr(c.zona || '-')}</div><div class="muted" style="font-size:11.5px;">${escapeAttr(c.direccion || '')}</div></td>
@@ -14017,7 +14367,7 @@ function renderClients() {
         </td>
       </tr>
     `;
-  }).join('') : `<tr><td colspan="7" class="text-center muted" style="padding:24px;">No hay clientes que coincidan con los filtros seleccionados.</td></tr>`;
+  }).join('') : `<tr><td colspan="8" class="text-center muted" style="padding:24px;">No hay clientes que coincidan con los filtros seleccionados.</td></tr>`;
 }
 
 function getClientHistoryEntries(client) {
@@ -15809,6 +16159,7 @@ function renderInventorySummary(filteredItemsArg = null, options = {}) {
   const selCountEl = document.getElementById('inv-selected-count');
   const selBarEl = document.getElementById('inv-selection-bar');
   const selBarTextEl = document.getElementById('inv-selection-bar-text');
+  const selBarEditBtn = document.getElementById('inv-bar-edit-btn');
   const selBarDeleteBtn = document.getElementById('inv-bar-delete-btn');
   const selBarClearBtn = document.getElementById('inv-bar-clear-btn');
   const scopeDescEl = document.getElementById('inv-summary-scope-desc');
@@ -15824,6 +16175,10 @@ function renderInventorySummary(filteredItemsArg = null, options = {}) {
       selBarTextEl.textContent = selectedCount > 0
         ? `☑️ ${selectedCount} ${selectedCount === 1 ? 'producto seleccionado' : 'productos seleccionados'}`
         : '☑️ Modo selección activo · Marcá los casilleros en la lista de abajo';
+    }
+    if (selBarEditBtn) {
+      selBarEditBtn.style.display = selectedCount > 0 ? 'inline-flex' : 'none';
+      selBarEditBtn.textContent = `✏️ Editar en lote (${selectedCount})`;
     }
     if (selBarDeleteBtn) {
       selBarDeleteBtn.style.display = selectedCount > 0 ? 'inline-flex' : 'none';
@@ -19839,6 +20194,483 @@ function deleteSelectedInventoryItems() {
     }
   });
   return true;
+}
+
+/* =========================================================================
+   SELECCIÓN MÚLTIPLE Y ACCIONES EN LOTE (MOVIMIENTOS, CLIENTES, GASTOS, STOCK)
+   ========================================================================= */
+function pruneMovSelection() {
+  const valid = new Set();
+  (db.movs || []).forEach(m => { if (m && m.id) valid.add(`MOV:${m.id}`); });
+  (db.orders || []).forEach(o => { if (o && o.id) valid.add(`ORD:${o.id}`); });
+  Array.from(selectedMovKeys).forEach(k => {
+    if (!valid.has(k)) selectedMovKeys.delete(k);
+  });
+}
+
+function updateMovSelectionUi() {
+  const count = selectedMovKeys.size;
+  const bar = document.getElementById('movs-selection-bar');
+  const txt = document.getElementById('movs-selection-bar-text');
+  const allChk = document.getElementById('movs-select-all-chk');
+  if (bar) bar.style.display = count > 0 ? 'flex' : 'none';
+  if (txt) txt.textContent = `☑️ ${count} ${count === 1 ? 'operación seleccionada' : 'operaciones seleccionadas'}`;
+  if (allChk) {
+    const vis = lastVisibleMovKeys;
+    const visSelected = vis.filter(k => selectedMovKeys.has(k)).length;
+    allChk.checked = vis.length > 0 && visSelected === vis.length;
+    allChk.indeterminate = visSelected > 0 && visSelected < vis.length;
+  }
+}
+
+function toggleMovRowSelection(rowKey, checked) {
+  if (!rowKey) return;
+  if (checked) selectedMovKeys.add(rowKey);
+  else selectedMovKeys.delete(rowKey);
+  renderMovements({ historyOnly: true });
+}
+
+function toggleSelectAllVisibleMovs(checked) {
+  lastVisibleMovKeys.forEach(k => {
+    if (checked) selectedMovKeys.add(k);
+    else selectedMovKeys.delete(k);
+  });
+  renderMovements({ historyOnly: true });
+}
+
+function clearMovSelection() {
+  selectedMovKeys.clear();
+  renderMovements({ historyOnly: true });
+}
+
+function deleteSelectedMovements() {
+  pruneMovSelection();
+  const keys = Array.from(selectedMovKeys);
+  if (!keys.length) {
+    showToast('Marcá al menos una operación para eliminar');
+    return false;
+  }
+  const movIds = keys.filter(k => k.startsWith('MOV:')).map(k => k.slice(4));
+  const ordIds = keys.filter(k => k.startsWith('ORD:')).map(k => k.slice(4));
+  const count = movIds.length + ordIds.length;
+  openTrashConfirmModal({
+    modalTitle: '🗑️ ¿Mover operaciones a la Papelera?',
+    typeLabel: `📋 ${count} ${count === 1 ? 'operación seleccionada' : 'operaciones seleccionadas'}`,
+    itemTitle: `Se moverán ${count} operaciones a la Papelera (24h)`,
+    itemSub: `${movIds.length} mov. · ${ordIds.length} pedidos (se revierte stock y pagos de factura cuando corresponda)`,
+    question: `¿Confirmás mover estas ${count} operaciones a la Papelera?`,
+    confirmBtnText: `🗑️ Sí, eliminar (${count})`,
+    onConfirm: async () => {
+      let moved = 0;
+      movIds.forEach(id => { if (moveMovementToTrash(id)) moved++; });
+      ordIds.forEach(id => { if (moveOrderToTrash(id)) moved++; });
+      selectedMovKeys.clear();
+      await persistData();
+      showToast(`🗑️ ${moved} ${moved === 1 ? 'operación movida' : 'operaciones movidas'} a la papelera (24h)`);
+    }
+  });
+  return true;
+}
+
+function pruneClientSelection() {
+  const valid = new Set((db.clients || []).map(c => String(c.id || '')).filter(Boolean));
+  Array.from(selectedClientIds).forEach(id => {
+    if (!valid.has(id)) selectedClientIds.delete(id);
+  });
+}
+
+function updateClientSelectionUi() {
+  const count = selectedClientIds.size;
+  const bar = document.getElementById('cli-selection-bar');
+  const txt = document.getElementById('cli-selection-bar-text');
+  const allChk = document.getElementById('cli-select-all-chk');
+  if (bar) bar.style.display = count > 0 ? 'flex' : 'none';
+  if (txt) txt.textContent = `☑️ ${count} ${count === 1 ? 'cliente seleccionado' : 'clientes seleccionados'}`;
+  if (allChk) {
+    const vis = lastVisibleClientIds;
+    const visSelected = vis.filter(id => selectedClientIds.has(id)).length;
+    allChk.checked = vis.length > 0 && visSelected === vis.length;
+    allChk.indeterminate = visSelected > 0 && visSelected < vis.length;
+  }
+}
+
+function toggleClientRowSelection(clientId, checked) {
+  const id = String(clientId || '');
+  if (!id) return;
+  if (checked) selectedClientIds.add(id);
+  else selectedClientIds.delete(id);
+  renderClients();
+}
+
+function toggleSelectAllVisibleClients(checked) {
+  lastVisibleClientIds.forEach(id => {
+    if (checked) selectedClientIds.add(id);
+    else selectedClientIds.delete(id);
+  });
+  renderClients();
+}
+
+function clearClientSelection() {
+  selectedClientIds.clear();
+  renderClients();
+}
+
+function deleteSelectedClients() {
+  pruneClientSelection();
+  const ids = Array.from(selectedClientIds);
+  if (!ids.length) {
+    showToast('Marcá al menos un cliente para eliminar');
+    return false;
+  }
+  openTrashConfirmModal({
+    modalTitle: '🗑️ ¿Mover clientes a la Papelera?',
+    typeLabel: `👥 ${ids.length} ${ids.length === 1 ? 'cliente seleccionado' : 'clientes seleccionados'}`,
+    itemTitle: `Se moverán ${ids.length} clientes a la Papelera (24h)`,
+    itemSub: 'Podés restaurarlos dentro de las próximas 24 horas.',
+    question: `¿Confirmás mover estos ${ids.length} clientes a la Papelera?`,
+    confirmBtnText: `🗑️ Sí, eliminar (${ids.length})`,
+    onConfirm: async () => {
+      let moved = 0;
+      ids.forEach(id => { if (moveClientToTrash(id)) moved++; });
+      selectedClientIds.clear();
+      await persistData();
+      showToast(`🗑️ ${moved} ${moved === 1 ? 'cliente movido' : 'clientes movidos'} a la papelera (24h)`);
+    }
+  });
+  return true;
+}
+
+function pruneExpenseSelection() {
+  const valid = new Set((db.expenses || []).map(ex => String(ex.id || '')).filter(Boolean));
+  Array.from(selectedExpenseIds).forEach(id => {
+    if (!valid.has(id)) selectedExpenseIds.delete(id);
+  });
+}
+
+function updateExpenseSelectionUi() {
+  const count = selectedExpenseIds.size;
+  const bar = document.getElementById('exp-selection-bar');
+  const txt = document.getElementById('exp-selection-bar-text');
+  const allChk = document.getElementById('exp-select-all-chk');
+  if (bar) bar.style.display = count > 0 ? 'flex' : 'none';
+  if (txt) txt.textContent = `☑️ ${count} ${count === 1 ? 'gasto seleccionado' : 'gastos seleccionados'}`;
+  if (allChk) {
+    const vis = lastVisibleExpenseIds;
+    const visSelected = vis.filter(id => selectedExpenseIds.has(id)).length;
+    allChk.checked = vis.length > 0 && visSelected === vis.length;
+    allChk.indeterminate = visSelected > 0 && visSelected < vis.length;
+  }
+}
+
+function toggleExpenseRowSelection(expenseId, checked) {
+  const id = String(expenseId || '');
+  if (!id) return;
+  if (checked) selectedExpenseIds.add(id);
+  else selectedExpenseIds.delete(id);
+  renderDashboard();
+}
+
+function toggleSelectAllVisibleExpenses(checked) {
+  lastVisibleExpenseIds.forEach(id => {
+    if (checked) selectedExpenseIds.add(id);
+    else selectedExpenseIds.delete(id);
+  });
+  renderDashboard();
+}
+
+function clearExpenseSelection() {
+  selectedExpenseIds.clear();
+  renderDashboard();
+}
+
+function deleteSelectedExpenses() {
+  pruneExpenseSelection();
+  const ids = Array.from(selectedExpenseIds);
+  if (!ids.length) {
+    showToast('Marcá al menos un gasto para eliminar');
+    return false;
+  }
+  const idSet = new Set(ids);
+  const sum = (db.expenses || [])
+    .filter(ex => ex && idSet.has(ex.id))
+    .reduce((acc, ex) => acc + (Number(ex.monto) || 0), 0);
+
+  openTrashConfirmModal({
+    modalTitle: '🗑️ ¿Borrar gastos seleccionados?',
+    typeLabel: `💸 ${ids.length} ${ids.length === 1 ? 'gasto seleccionado' : 'gastos seleccionados'}`,
+    itemTitle: `Total a devolver a billeteras: ${fmtMoney(sum)}`,
+    itemSub: 'El saldo de cada cuenta se recalculará automáticamente.',
+    question: `¿Confirmás borrar estos ${ids.length} gastos definitivamente?`,
+    confirmBtnText: `🗑️ Sí, borrar (${ids.length})`,
+    onConfirm: async () => {
+      const nowTs = Date.now();
+      let removed = 0;
+      for (let i = (db.expenses || []).length - 1; i >= 0; i--) {
+        const ex = db.expenses[i];
+        if (ex && idSet.has(ex.id)) {
+          db.expenses.splice(i, 1);
+          if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.queueDelete === 'function') {
+            window.RapibarbeFirebase.queueDelete('expenses', ex.id, nowTs);
+          }
+          removed++;
+        }
+      }
+      selectedExpenseIds.clear();
+      await persistData();
+      showToast(`🗑️ ${removed} ${removed === 1 ? 'gasto eliminado' : 'gastos eliminados'} y saldos actualizados`);
+    }
+  });
+  return true;
+}
+
+function openBulkEditModal(scope) {
+  const modal = document.getElementById('bulk-edit-modal');
+  const titleEl = document.getElementById('bulk-edit-title');
+  const scopeEl = document.getElementById('bulk-edit-scope');
+  const summaryEl = document.getElementById('bulk-edit-summary');
+  const bodyEl = document.getElementById('bulk-edit-body');
+  if (!modal || !titleEl || !scopeEl || !summaryEl || !bodyEl) return;
+
+  scopeEl.value = scope;
+  if (scope === 'movs') {
+    pruneMovSelection();
+    const count = selectedMovKeys.size;
+    if (!count) { showToast('Marcá al menos una operación'); return; }
+    const movCount = Array.from(selectedMovKeys).filter(k => k.startsWith('MOV:')).length;
+    titleEl.textContent = '✏️ Editar operaciones en lote';
+    summaryEl.textContent = `Vas a modificar ${count} ${count === 1 ? 'operación seleccionada' : 'operaciones seleccionadas'}. Dejá en "No cambiar" los campos que quieras conservar.`;
+    bodyEl.innerHTML = `
+      <div class="bulk-edit-field-group">
+        <label for="bulk-mov-medio">Cuenta / Billetera</label>
+        <select id="bulk-mov-medio">
+          <option value="">— No cambiar —</option>
+          ${buildMedioSelectOptionsHtml('', { includeCuentaCorriente: true })}
+        </select>
+        <span class="bulk-edit-hint">Se aplica a los ${movCount} movimientos (los pedidos conservan su estado de encargo).</span>
+      </div>
+      <div class="bulk-edit-field-group">
+        <label for="bulk-mov-tipo">Tipo de movimiento</label>
+        <select id="bulk-mov-tipo">
+          <option value="">— No cambiar —</option>
+          <option value="VENTA CONTADO">✅ Venta Contado</option>
+          <option value="VENTA A CREDITO">📝 Venta a Crédito</option>
+          <option value="ABONO / PAGO">💵 Abono / Pago</option>
+          <option value="PAGO FACTURA">🧾 Pago a Factura</option>
+        </select>
+      </div>
+    `;
+  } else if (scope === 'expenses') {
+    pruneExpenseSelection();
+    const count = selectedExpenseIds.size;
+    if (!count) { showToast('Marcá al menos un gasto'); return; }
+    const accOpts = getOrderedAccounts().map(acc => `<option value="${escapeAttr(acc.id)}">${escapeAttr(getAccountDisplayLabel(acc, { includeTitular: true }))}</option>`).join('');
+    const catOpts = EXPENSE_CATEGORIES.map(c => `<option value="${escapeAttr(c)}">${escapeAttr(c)}</option>`).join('');
+    titleEl.textContent = '✏️ Editar gastos en lote';
+    summaryEl.textContent = `Vas a modificar ${count} ${count === 1 ? 'gasto seleccionado' : 'gastos seleccionados'}. Dejá en "No cambiar" lo que quieras mantener.`;
+    bodyEl.innerHTML = `
+      <div class="bulk-edit-field-group">
+        <label for="bulk-exp-account">Cuenta / Billetera</label>
+        <select id="bulk-exp-account">
+          <option value="">— No cambiar —</option>
+          ${accOpts}
+        </select>
+      </div>
+      <div class="bulk-edit-field-group">
+        <label for="bulk-exp-ambito">Ámbito</label>
+        <select id="bulk-exp-ambito">
+          <option value="">— No cambiar —</option>
+          <option value="EMPRENDIMIENTO">🏪 Emprendimiento</option>
+          <option value="HOGAR">🏠 Hogar</option>
+        </select>
+      </div>
+      <div class="bulk-edit-field-group">
+        <label for="bulk-exp-categoria">Categoría</label>
+        <select id="bulk-exp-categoria">
+          <option value="">— No cambiar —</option>
+          ${catOpts}
+        </select>
+      </div>
+    `;
+  } else if (scope === 'clients') {
+    pruneClientSelection();
+    const count = selectedClientIds.size;
+    if (!count) { showToast('Marcá al menos un cliente'); return; }
+    titleEl.textContent = '✏️ Editar clientes en lote';
+    summaryEl.textContent = `Vas a modificar ${count} ${count === 1 ? 'cliente seleccionado' : 'clientes seleccionados'}. Dejá vacío o en "No cambiar" lo que quieras conservar.`;
+    bodyEl.innerHTML = `
+      <div class="bulk-edit-field-group">
+        <label for="bulk-cli-zona">Zona</label>
+        <input type="text" id="bulk-cli-zona" list="zonas-list" placeholder="Dejar vacío para no cambiar" />
+      </div>
+      <div class="bulk-edit-field-group">
+        <label for="bulk-cli-ruta">Ruta</label>
+        <input type="text" id="bulk-cli-ruta" placeholder="Ej: Lunes / Jueves (vacío = no cambiar)" />
+      </div>
+      <div class="bulk-edit-field-group">
+        <label for="bulk-cli-tier">Nivel y Tope</label>
+        <select id="bulk-cli-tier">
+          <option value="">— No cambiar —</option>
+          <option value="DIAMOND">💎 Diamante ($500.000)</option>
+          <option value="ORO">🥇 Oro ($300.000)</option>
+          <option value="PLATA">🥈 Plata ($200.000)</option>
+          <option value="COBRE">🥉 Cobre ($100.000)</option>
+        </select>
+      </div>
+    `;
+  } else if (scope === 'inv') {
+    pruneInvSelection();
+    const count = selectedInvCodes.size;
+    if (!count) { showToast('Marcá al menos un producto'); return; }
+    titleEl.textContent = '✏️ Editar productos en lote';
+    summaryEl.textContent = `Vas a modificar ${count} ${count === 1 ? 'producto seleccionado' : 'productos seleccionados'}. Dejá en "No cambiar" los ajustes que no necesites.`;
+    bodyEl.innerHTML = `
+      <div class="bulk-edit-field-group">
+        <label for="bulk-inv-stock-mode">Ajuste de Stock</label>
+        <div class="form-row">
+          <select id="bulk-inv-stock-mode">
+            <option value="">— No cambiar stock —</option>
+            <option value="SET">Fijar stock exacto</option>
+            <option value="ADD">Sumar unidades (+)</option>
+            <option value="SUB">Restar unidades (−)</option>
+          </select>
+          <input type="number" id="bulk-inv-stock-val" step="1" placeholder="Cantidad" />
+        </div>
+        <span class="bulk-edit-hint">Los combos recalculan su stock y costo automáticamente.</span>
+      </div>
+      <div class="bulk-edit-field-group">
+        <label for="bulk-inv-costo-pct">Variación en Precio de Costo (%)</label>
+        <input type="number" id="bulk-inv-costo-pct" step="any" placeholder="Ej: 10 para +10%, -5 para −5% (vacío = no cambiar)" />
+      </div>
+      <div class="bulk-edit-field-group">
+        <label for="bulk-inv-venta-mode">Ajuste de Precio de Venta</label>
+        <div class="form-row">
+          <select id="bulk-inv-venta-mode">
+            <option value="">— No cambiar venta —</option>
+            <option value="PCT">Subir / bajar Venta (%)</option>
+            <option value="MARKUP">Calcular Venta = Costo + % ganancia</option>
+          </select>
+          <input type="number" id="bulk-inv-venta-val" step="any" placeholder="Ej: 15 o 50" />
+        </div>
+      </div>
+    `;
+  } else {
+    return;
+  }
+
+  modal.style.display = 'flex';
+}
+
+async function applyBulkEdit(e) {
+  e.preventDefault();
+  const scope = document.getElementById('bulk-edit-scope')?.value || '';
+  const nowTs = Date.now();
+  let updated = 0;
+
+  if (scope === 'movs') {
+    const newMedio = document.getElementById('bulk-mov-medio')?.value || '';
+    const newTipo = document.getElementById('bulk-mov-tipo')?.value || '';
+    if (!newMedio && !newTipo) {
+      showToast('Elegí al menos un campo para cambiar');
+      return;
+    }
+    const movIds = new Set(Array.from(selectedMovKeys).filter(k => k.startsWith('MOV:')).map(k => k.slice(4)));
+    (db.movs || []).forEach(m => {
+      if (!m || !movIds.has(m.id)) return;
+      if (newMedio) m.medio = newMedio;
+      if (newTipo) m.tipo = newTipo;
+      m.updatedAt = nowTs;
+      updated++;
+    });
+    selectedMovKeys.clear();
+  } else if (scope === 'expenses') {
+    const newAcc = document.getElementById('bulk-exp-account')?.value || '';
+    const newAmbito = document.getElementById('bulk-exp-ambito')?.value || '';
+    const newCat = document.getElementById('bulk-exp-categoria')?.value || '';
+    if (!newAcc && !newAmbito && !newCat) {
+      showToast('Elegí al menos un campo para cambiar');
+      return;
+    }
+    const idSet = new Set(selectedExpenseIds);
+    (db.expenses || []).forEach(ex => {
+      if (!ex || !idSet.has(ex.id)) return;
+      if (newAcc) ex.accountId = newAcc;
+      if (newAmbito) ex.ambito = newAmbito === 'HOGAR' ? 'HOGAR' : 'EMPRENDIMIENTO';
+      if (newCat) ex.categoria = newCat;
+      ex.updatedAt = nowTs;
+      updated++;
+    });
+    selectedExpenseIds.clear();
+  } else if (scope === 'clients') {
+    const newZona = String(document.getElementById('bulk-cli-zona')?.value || '').trim().slice(0, 120);
+    const newRuta = String(document.getElementById('bulk-cli-ruta')?.value || '').trim().slice(0, 80);
+    const newTier = document.getElementById('bulk-cli-tier')?.value || '';
+    if (!newZona && !newRuta && !newTier) {
+      showToast('Completá al menos un campo para cambiar');
+      return;
+    }
+    const idSet = new Set(selectedClientIds);
+    (db.clients || []).forEach(c => {
+      if (!c || !idSet.has(c.id)) return;
+      if (newZona) c.zona = newZona;
+      if (newRuta) c.ruta = newRuta;
+      if (newTier && ['DIAMOND', 'ORO', 'PLATA', 'COBRE'].includes(newTier)) c.categoria = newTier;
+      c.updatedAt = nowTs;
+      updated++;
+    });
+    selectedClientIds.clear();
+  } else if (scope === 'inv') {
+    const stockMode = document.getElementById('bulk-inv-stock-mode')?.value || '';
+    const rawStockVal = document.getElementById('bulk-inv-stock-val')?.value;
+    const stockVal = rawStockVal !== '' && rawStockVal !== undefined ? Number(rawStockVal) : NaN;
+    const rawCostoPct = document.getElementById('bulk-inv-costo-pct')?.value;
+    const costoPct = rawCostoPct !== '' && rawCostoPct !== undefined ? Number(rawCostoPct) : NaN;
+    const ventaMode = document.getElementById('bulk-inv-venta-mode')?.value || '';
+    const rawVentaVal = document.getElementById('bulk-inv-venta-val')?.value;
+    const ventaVal = rawVentaVal !== '' && rawVentaVal !== undefined ? Number(rawVentaVal) : NaN;
+
+    const doStock = Boolean(stockMode) && Number.isFinite(stockVal);
+    const doCosto = Number.isFinite(costoPct);
+    const doVenta = Boolean(ventaMode) && Number.isFinite(ventaVal);
+    if (!doStock && !doCosto && !doVenta) {
+      showToast('Indicá al menos un ajuste numérico válido');
+      return;
+    }
+    const codeSet = new Set(Array.from(selectedInvCodes).map(c => String(c || '').trim().toUpperCase()));
+    (db.inv || []).forEach(p => {
+      if (!p || !codeSet.has(String(p.codigo || '').trim().toUpperCase())) return;
+      const isCombo = isInvCombo(p);
+      if (doStock && !isCombo) {
+        const cur = Number(p.stock) || 0;
+        if (stockMode === 'SET') p.stock = Math.max(0, Math.round(stockVal));
+        else if (stockMode === 'ADD') p.stock = Math.max(0, Math.round(cur + stockVal));
+        else if (stockMode === 'SUB') p.stock = Math.max(0, Math.round(cur - stockVal));
+      }
+      if (doCosto && !isCombo) {
+        const curCost = Math.max(0, Number(p.costo) || 0);
+        p.costo = Math.max(0, Math.round(curCost * (1 + costoPct / 100)));
+      }
+      if (doVenta) {
+        if (ventaMode === 'PCT') {
+          const curVenta = Math.max(0, Number(p.venta) || 0);
+          p.venta = Math.max(0, Math.round(curVenta * (1 + ventaVal / 100)));
+        } else if (ventaMode === 'MARKUP') {
+          const baseCost = isCombo ? computeComboCost(p, db.inv) : Math.max(0, Number(p.costo) || 0);
+          if (baseCost > 0) {
+            p.venta = Math.max(0, Math.round(baseCost * (1 + ventaVal / 100)));
+          }
+        }
+      }
+      p.updatedAt = nowTs;
+      updated++;
+    });
+    syncComboDerivedFields();
+    selectedInvCodes.clear();
+    activeInvSummaryScope = 'ALL';
+  }
+
+  closeModal('bulk-edit-modal');
+  await persistData();
+  showToast(`✅ ${updated} ${updated === 1 ? 'registro actualizado' : 'registros actualizados'} en lote`);
 }
 
 /* --- COMBOS DINÁMICOS EN INVENTARIO (INTEGRADOS EN MODAL DE PRODUCTO) --- */
