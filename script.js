@@ -509,10 +509,12 @@ function phonesEquivalent(a, b) {
 
 /* Normaliza tipos antiguos ("VENTA FIADA") al nuevo estándar ("VENTA A CREDITO") */
 function normalizeOpType(tipo) {
-  const t = (tipo || '').trim().toUpperCase();
-  if (t === 'VENTA FIADA' || t === 'VENTA A CRÉDITO' || t === 'VENTA A CREDITO') return 'VENTA A CREDITO';
+  const t = stripAccents(String(tipo || '')).trim().toUpperCase();
+  if (t === 'VENTA FIADA' || t === 'VENTA A CREDITO') return 'VENTA A CREDITO';
   if (t === 'VENTA DE CONTADO' || t === 'VENTA CONTADO') return 'VENTA CONTADO';
   if (t === 'PAGO FACTURA' || t === 'ABONO FACTURA' || t === 'PAGO A FACTURA') return 'PAGO FACTURA';
+  if (t === 'ABONO' || t === 'PAGO' || t === 'ABONO / PAGO') return 'ABONO / PAGO';
+  if (t === 'GASTO' || t === 'EGRESO' || t === 'EXPENSE' || t === 'GASTO HOGAR' || t === 'GASTO EMPRENDIMIENTO' || t === 'COMPRA PERSONAL') return 'GASTO';
   return t;
 }
 
@@ -521,6 +523,7 @@ function getOpTypeLabel(tipo) {
   if (norm === 'VENTA A CREDITO') return 'VENTA A CRÉDITO';
   if (norm === 'VENTA CONTADO') return 'VENTA DE CONTADO';
   if (norm === 'PAGO FACTURA') return 'PAGO A FACTURA';
+  if (norm === 'GASTO') return 'GASTO';
   return tipo;
 }
 
@@ -7495,7 +7498,214 @@ function renderCart() {
   syncCartTotalsToMovForm();
 }
 
-/* --- PROCESAMIENTO DE AUDIOS DE WHATSAPP Y TEXTO CON GEMINI + PARSER LOCAL --- */
+/* --- BUZÓN ÚNICO WHATSAPP (CTRL+V, CAPTURAS, .TXT, AUDIOS) + GEMINI --- */
+let waInboxAttachments = [];
+const WA_INBOX_MAX_IMAGES = 8;
+
+function openWhatsAppBatchInbox() {
+  switchTab('movimientos');
+  setTimeout(() => {
+    const zone = document.getElementById('audio-dropzone');
+    const input = document.getElementById('voice-input');
+    if (zone) {
+      if (typeof zone.scrollIntoView === 'function') {
+        zone.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      zone.classList.remove('audio-dropzone-pulse');
+      void zone.offsetWidth;
+      zone.classList.add('audio-dropzone-pulse');
+      setTimeout(() => zone.classList.remove('audio-dropzone-pulse'), 1500);
+    }
+    if (input && typeof input.focus === 'function') {
+      input.focus();
+    }
+    showToast('⚡ Pegá capturas (Ctrl+V), texto o un chat .txt de WhatsApp');
+  }, 120);
+}
+
+function renderWaInboxAttachments() {
+  const box = document.getElementById('wa-inbox-thumbs');
+  if (!box) return;
+  if (!waInboxAttachments.length) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.style.display = 'flex';
+  box.innerHTML = waInboxAttachments.map((att, idx) => `
+    <div class="wa-thumb-chip" title="${escapeAttr(att.name || `Captura ${idx + 1}`)}">
+      <img src="${att.dataUrl}" alt="${escapeAttr(att.name || 'Captura')}" />
+      <button type="button" class="wa-thumb-remove" onclick="removeWaInboxAttachment(${idx})" title="Quitar imagen">✕</button>
+    </div>
+  `).join('') + `
+    <div class="wa-thumbs-meta">
+      <strong>${waInboxAttachments.length} ${waInboxAttachments.length === 1 ? 'captura lista' : 'capturas listas'}</strong>
+      <button type="button" class="btn-link-inline" onclick="clearWaInboxAttachments()">Limpiar fotos</button>
+    </div>
+  `;
+}
+
+function removeWaInboxAttachment(idx) {
+  waInboxAttachments.splice(idx, 1);
+  renderWaInboxAttachments();
+}
+
+function clearWaInboxAttachments() {
+  waInboxAttachments = [];
+  renderWaInboxAttachments();
+}
+
+function readFileAsDataUrlPromise(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function readFileAsTextPromise(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo de texto'));
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function cleanWhatsAppExportedText(rawText) {
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  const cleaned = lines.filter(line => {
+    const t = line.trim();
+    if (!t) return false;
+    if (/cifrados de extremo a extremo|end-to-end encrypted/i.test(t)) return false;
+    if (/<multimedia omitido>|<media omitted>|imagen omitida|audio omitido|video omitido|sticker omitido/i.test(t)) return false;
+    return true;
+  });
+  return cleaned.join('\n').trim();
+}
+
+async function addWaImageFiles(imageFiles) {
+  const list = Array.from(imageFiles || []).filter(f => f && (String(f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(f.name || '')));
+  if (!list.length) return 0;
+
+  let added = 0;
+  let skippedLimit = 0;
+  for (const file of list) {
+    if (waInboxAttachments.length >= WA_INBOX_MAX_IMAGES) {
+      skippedLimit++;
+      continue;
+    }
+    try {
+      const rawUrl = await readFileAsDataUrlPromise(file);
+      const compressedUrl = (typeof compressInvoiceImageForAI === 'function')
+        ? await compressInvoiceImageForAI(rawUrl, 1440, 0.78)
+        : rawUrl;
+      const mimeMatch = compressedUrl.match(/^data:([^;]+);base64,/);
+      const mimeType = mimeMatch ? mimeMatch[1] : (file.type || 'image/jpeg');
+      const base64Data = compressedUrl.includes(',') ? compressedUrl.split(',')[1] : '';
+      if (!base64Data) continue;
+      waInboxAttachments.push({
+        id: `WAI-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: file.name || `Captura ${waInboxAttachments.length + 1}`,
+        mimeType,
+        dataUrl: compressedUrl,
+        base64Data
+      });
+      added++;
+    } catch (err) {
+      console.error('Error leyendo captura WhatsApp:', err);
+    }
+  }
+  renderWaInboxAttachments();
+  const dropHint = document.getElementById('drop-hint-text');
+  if (dropHint && added > 0) {
+    dropHint.innerHTML = `🖼️ ${waInboxAttachments.length} ${waInboxAttachments.length === 1 ? 'captura cargada' : 'capturas cargadas'} — tocá <strong>✨ Interpretar</strong> para analizar`;
+  }
+  if (added > 0) {
+    showToast(`🖼️ ${added} ${added === 1 ? 'captura agregada' : 'capturas agregadas'}${skippedLimit ? ` (máx. ${WA_INBOX_MAX_IMAGES})` : ''}. Tocá Interpretar.`);
+  } else if (skippedLimit > 0) {
+    showToast(`Máximo ${WA_INBOX_MAX_IMAGES} capturas por lote.`);
+  }
+  return added;
+}
+
+async function addWaTextFile(txtFile) {
+  try {
+    const raw = await readFileAsTextPromise(txtFile);
+    const cleaned = cleanWhatsAppExportedText(raw);
+    if (!cleaned) {
+      showToast('El archivo .txt no contiene mensajes útiles.');
+      return;
+    }
+    const input = document.getElementById('voice-input');
+    if (input) {
+      const existing = input.value.trim();
+      input.value = existing ? `${existing}\n\n${cleaned}` : cleaned;
+    }
+    const dropHint = document.getElementById('drop-hint-text');
+    if (dropHint) {
+      dropHint.innerHTML = `📄 Chat <strong>${escapeAttr(txtFile.name)}</strong> cargado — tocá <strong>✨ Interpretar</strong>`;
+    }
+    showToast(`📄 Chat "${txtFile.name}" cargado. Tocá Interpretar.`);
+  } catch (err) {
+    console.error('Error leyendo .txt:', err);
+    showToast('No se pudo leer el archivo .txt');
+  }
+}
+
+async function routeWaDroppedFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  const images = [];
+  const texts = [];
+  const audios = [];
+
+  files.forEach(f => {
+    const type = String(f.type || '').toLowerCase();
+    const name = String(f.name || '').toLowerCase();
+    if (type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/.test(name)) {
+      images.push(f);
+    } else if (type === 'text/plain' || name.endsWith('.txt')) {
+      texts.push(f);
+    } else if (type.startsWith('audio/') || /\.(ogg|opus|m4a|mp3|wav|aac|webm)$/.test(name)) {
+      audios.push(f);
+    }
+  });
+
+  if (images.length) await addWaImageFiles(images);
+  for (const tf of texts) await addWaTextFile(tf);
+  if (audios.length) {
+    processWhatsAppAudioFile(audios[0]);
+  } else if (!images.length && !texts.length) {
+    processWhatsAppAudioFile(files[0]);
+  }
+}
+
+function handleWaMediaFileSelect(e) {
+  const files = e.target && e.target.files;
+  if (files && files.length) {
+    routeWaDroppedFiles(files);
+    e.target.value = '';
+  }
+}
+
+function handleWaPasteEvent(e) {
+  const cd = e.clipboardData;
+  if (!cd || !cd.items) return;
+  const pastedImages = [];
+  for (const item of cd.items) {
+    if (item && item.kind === 'file' && String(item.type || '').startsWith('image/')) {
+      const f = item.getAsFile();
+      if (f) pastedImages.push(f);
+    }
+  }
+  if (pastedImages.length > 0) {
+    e.preventDefault();
+    addWaImageFiles(pastedImages);
+  }
+}
+
 function setupAudioDropzone() {
   const zone = document.getElementById('audio-dropzone');
   if (!zone) return;
@@ -7513,8 +7723,26 @@ function setupAudioDropzone() {
     zone.classList.remove('drag-over');
     const files = e.dataTransfer && e.dataTransfer.files;
     if (files && files.length) {
-      processWhatsAppAudioFile(files[0]);
+      routeWaDroppedFiles(files);
     }
+  });
+
+  zone.addEventListener('paste', handleWaPasteEvent);
+
+  const voiceInput = document.getElementById('voice-input');
+  if (voiceInput) {
+    voiceInput.addEventListener('paste', handleWaPasteEvent);
+  }
+
+  document.addEventListener('paste', (e) => {
+    const movTab = document.getElementById('tab-movimientos');
+    if (!movTab || !movTab.classList.contains('active')) return;
+    const anyModalOpen = document.querySelector('.modal.active, .modal[style*="display: flex"], .modal[style*="display:flex"]');
+    if (anyModalOpen) return;
+    const tgt = e.target;
+    if (tgt && zone.contains(tgt)) return;
+    if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA') && tgt.id !== 'voice-input') return;
+    handleWaPasteEvent(e);
   });
 }
 
@@ -7537,46 +7765,60 @@ function getAudioMimeType(file) {
   return file.type || 'audio/ogg';
 }
 
-function buildSmartExtractionPrompt(extraText = '') {
+function buildSmartExtractionPrompt(extraText = '', imageCount = 0) {
   const cliList = db.clients.map(c => {
     const alias = (c.notas || '').trim();
     const aliasTag = alias ? ` [Ref/Apodo: ${alias.slice(0, 40)}]` : '';
     return `${c.barberia} | ${c.barbero} (${c.zona || 'Sin zona'})${aliasTag} — Deuda actual: $${getClientBalance(c)}`;
   }).join('; ');
   const invList = db.inv.map(p => `${p.codigo}: ${p.producto} ($${p.venta})`).join('; ');
+  const accList = (typeof getOrderedAccounts === 'function' ? getOrderedAccounts() : DEFAULT_ACCOUNTS)
+    .map(a => `${a.id}: ${a.nombre} (${a.tipo})`).join('; ');
+  const catList = EXPENSE_CATEGORIES.join(', ');
 
   return `Sos el asistente administrativo de Rapibarbe (insumos de barbería en Argentina). Fecha de hoy: ${todayISO()}.
-Analizá este audio o listado estructurado de ventas a crédito, ventas de contado, cobros, pedidos y tareas de Freddy y convertilo en una lista plana de operaciones individuales:
+Analizá ${imageCount > 0 ? `las ${imageCount} captura(s) de pantalla adjuntas` : 'este contenido'}${extraText ? ' junto con el texto/chat' : ''} (puede ser audio de WhatsApp, chat exportado .txt desordenado, mensajes copiados o comprobantes de transferencia) y extraé ÚNICAMENTE los movimientos reales de dinero, pedidos o tareas:
 ${extraText ? `"""\n${extraText}\n"""` : ''}
 
 Clientes existentes (con su deuda actual): [${cliList}]
 Productos en stock: [${invList}]
+Cuentas / Billeteras disponibles: [${accList}]
+Categorías de gasto válidas: [${catList}]
 Alias frecuentes de WhatsApp/audio a considerar: "aster shei"/"after shei" = AFTER SHAVE ORIGINAL BLACK; "cuchilla seniur" = CUCHILLA PARA MAQUINA SENIOR WAHL; "pistola wmark" = SOPLADOR DE AIRE WMARK; "sacapelos" = QUITAPELO; "porta alsas" = PORTA ALZAS; "cliper" = CLIPPER; "cuello" = PAPEL DE CUELLO WMARK.
+
+CLASIFICACIÓN OBLIGATORIA (3 DESTINOS PRINCIPALES):
+A) "VENTA CONTADO" o "VENTA A CREDITO" -> venta de productos a un cliente (emparejá "cliente", "items" con código ART-XXX si existe y "medio" con la cuenta exacta: "MERCADO PAGO 1", "MERCADO PAGO 2", "BANCO NACION", "BANCO CIUDAD", "EFECTIVO" o "CUENTA CORRIENTE" si es fiado).
+B) "ABONO / PAGO" -> cliente que pagó deuda, mandó comprobante de transferencia o avisó "ya te transferí" (emparejá "cliente" y poné en "medio" la cuenta EXACTA donde entró la plata según el comprobante o texto; si dice Mercado Pago sin número usá "MERCADO PAGO 1").
+C) "GASTO" -> salida de dinero propia (flete, nafta, envío, publicidad, mercadería pagada, luz, alquiler, supermercado, comida, farmacia, etc.). Poné:
+   - "tipo": "GASTO"
+   - "ambito": "EMPRENDIMIENTO" (si es del negocio: flete, envío, insumos, publicidad, bolsas, moto, nafta reparto) o "HOGAR" (si es personal/casa: super, verdulería, comida, luz/gas casa, farmacia, colegio).
+   - "categoria": elegí una de [${catList}].
+   - "accountId": elegí el ID exacto de la cuenta de donde salió ("ACC_MP1", "ACC_MP2", "ACC_BNAC", "ACC_BCIU" o "ACC_EFECTIVO").
+   - "cliente": "" (los gastos NO llevan cliente).
+   - "montoManual": monto numérico positivo.
+   - "notas": descripción clara y corta (ej: "Flete reparto zona oeste", "Compra supermercado").
+D) También se admiten "PEDIDO" (encargo con o sin seña) y "TAREA" (recordatorio/aviso sin dinero).
 
 REGLAS CRÍTICAS DE DESGLOSE:
 0. FORMATO PREFERIDO (1 LÍNEA = 1 OPERACIÓN SEPARADA POR "|"):
-   - Si el texto viene en líneas tipo "CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA", respetá EXACTAMENTE 1 línea = 1 operación independiente. Si el mismo cliente aparece en 2 renglones (ej: un ABONO y un PEDIDO), devolvé 2 operaciones separadas con el mismo cliente.
-1. IDENTIFICACIÓN DE CLIENTE, DEUDA ACTUAL Y FECHA:
-   - Buscá coincidencia en "Clientes existentes" por barbería, barbero, apodo o zona (ej: si dice "PATRICIA | NELLY LINIER..." o solo "Nelly de Liniers", devolvé exactamente "BARBERIA | BARBERO" de la lista). Tené en cuenta su deuda actual para distinguir entre pagos a cuenta, cancelación de saldo y compras nuevas.
-   - Si se menciona una fecha específica (ej: "ayer", "el 25/11", "2026-11-25"), convertila a formato ISO "YYYY-MM-DD" en el campo "fecha" (y en "fechaProgramada" si es TAREA). Si no se menciona fecha, usá "${todayISO()}".
-2. VENTAS SIN NOMBRE DE CLIENTE (LISTADOS AL CONTADO):
-   - Si en el audio o listado se mencionan artículos vendidos SIN decir a qué cliente/barbero se los vendió (ej: "se vendieron 3 capas a 15 mil, 2 cuchillas a 24 mil", o un listado suelto de artículos sin nombre), poné:
-     "tipo": "VENTA CONTADO"
-     "cliente": "${CONSUMIDOR_FINAL_COMPOSITE}"
-   - Si son varios artículos sueltos sin cliente en un mismo listado de ventas de contado, podés generar una operación por ítem o agruparlos, vinculando el código ART-XXX en "items" si coincide con el stock para que descuente inventario automáticamente.
-3. VENTAS CON ENTREGA PARCIAL / ABONO SIMULTÁNEO:
-   - Si en una VENTA A CREDITO o VENTA CONTADO el cliente entrega o abona una parte en el acto (ej: "llevó $30.000 a crédito y entregó $10.000" o "compró $15.000 contado y además abonó $5.000 de su deuda anterior"), poné el monto total de la compra en "montoManual" y el monto entregado/abonado por separado en "abonoParcial".
-   - Si en cambio hace solo un pago o abono puro de deuda anterior (sin compra nueva), usá tipo "ABONO / PAGO" con el monto en "montoManual" y "abonoParcial": 0.
-4. Si un cliente deja SEÑA por un PEDIDO pendiente, generá:
-   - Operación A: tipo "PEDIDO", montoManual: total, sena: seña.
-   - Operación B: tipo "ABONO / PAGO" por el monto de la seña SOLO si no figura ya aparte como cobro del día.
-5. Ignorá las líneas de resumen global como "TOTALES DEL DÍA", "Total cobrado hoy" o "Mercadería entregada hoy".
-6. Si pide agendar un aviso de pago, grabar polo barbero o recordatorio para una fecha, usá tipo "TAREA".
-7. Si el producto no coincide con un código ART-XXX del stock, dejá "items": [] y poné el total en "montoManual" y el detalle en "notas".
+   - Si el texto viene en líneas tipo "CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA", respetá EXACTAMENTE 1 línea = 1 operación independiente.
+1. IGNORÁ RUIDO DE WHATSAPP:
+   - Ignorá saludos ("hola", "buenas"), stickers, "ok", "gracias", preguntas sin pago ni venta, y líneas de resumen global ("TOTALES DEL DÍA", "Total cobrado hoy").
+2. CLIENTE, DEUDA ACTUAL Y FECHA:
+   - Buscá coincidencia en "Clientes existentes" por barbería, barbero, apodo o zona. Devolvé exactamente "BARBERIA | BARBERO".
+   - Convertí fechas relativas o del comprobante/chat (ej: "ayer", "25/11", "2026-11-25") a formato ISO "YYYY-MM-DD" en "fecha". Si no hay fecha, usá "${todayISO()}".
+3. VENTAS SIN CLIENTE:
+   - Si es una venta al contado sin nombre de cliente, usá "tipo": "VENTA CONTADO" y "cliente": "${CONSUMIDOR_FINAL_COMPOSITE}".
+4. VENTAS CON ENTREGA PARCIAL / ABONO SIMULTÁNEO:
+   - Si en una venta entrega/abona una parte en el acto, poné el total de la compra en "montoManual" y la entrega en "abonoParcial".
+   - Si es solo un pago de deuda anterior, usá "ABONO / PAGO" con monto en "montoManual" y "abonoParcial": 0.
+5. COMPROBANTES REPETIDOS EN VARIAS CAPTURAS:
+   - Si el cliente mandó el mismo comprobante o habló de la misma transferencia en 2 mensajes seguidos, incluila UNA sola vez.
+6. Si un producto no coincide con un código ART-XXX del stock, dejá "items": [] y poné el total en "montoManual" y el detalle en "notas".
 
 Devolvé ÚNICAMENTE un objeto JSON válido con esta estructura exacta:
 {
-  "transcripcion": "resumen breve",
+  "transcripcion": "resumen muy breve de lo encontrado",
   "operaciones": [
     {
       "tipo": "VENTA CONTADO",
@@ -7590,6 +7832,9 @@ Devolvé ÚNICAMENTE un objeto JSON válido con esta estructura exacta:
       "sena": 0,
       "abonoParcial": 0,
       "medio": "EFECTIVO",
+      "ambito": "EMPRENDIMIENTO",
+      "categoria": "Otro",
+      "accountId": "ACC_EFECTIVO",
       "notas": "detalle exacto de productos o concepto"
     }
   ]
@@ -9879,19 +10124,21 @@ function processWhatsAppAudioFile(file) {
       }
 
       const ops = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.operaciones) ? parsed.operaciones : [parsed]);
+      const firstNorm = ops[0] ? normalizeOpType(ops[0].tipo) : '';
 
-      if (ops.length === 1 && ops[0].tipo !== 'TAREA') {
+      if (ops.length === 1 && firstNorm !== 'TAREA' && firstNorm !== 'GASTO') {
         closeBatchReview();
         const banner = document.getElementById('detected-order-banner');
         if (banner) banner.style.display = 'none';
         showQuickSinglePreview(ops[0] || {});
       } else {
         dismissQuickSinglePreview();
-        document.getElementById('detected-order-banner').style.display = 'none';
+        const banner = document.getElementById('detected-order-banner');
+        if (banner) banner.style.display = 'none';
         renderBatchReview(ops);
       }
 
-      if (dropHint) dropHint.innerHTML = `✅ Audio procesado (${ops.length} ${ops.length === 1 ? 'operación' : 'operaciones'})`;
+      if (dropHint) dropHint.innerHTML = `✅ Audio procesado (${ops.length} ${ops.length === 1 ? 'movimiento' : 'movimientos'})`;
     } catch (err) {
       console.error('Error Gemini Audio:', err);
       if (dropHint) dropHint.innerHTML = `❌ Error IA: ${escapeAttr(err.message)}`;
@@ -10225,9 +10472,36 @@ function updateBatchItemField(uid, field, value) {
   if (!op) return;
 
   if (field === 'tipo') {
-    op.tipo = normalizeOpType(value);
+    const prevTipo = op.tipo;
+    const nextTipo = normalizeOpType(value);
+    op.tipo = nextTipo;
+    if (nextTipo === 'GASTO') {
+      op.ambito = op.ambito === 'HOGAR' ? 'HOGAR' : 'EMPRENDIMIENTO';
+      op.categoria = op.categoria || 'Otro';
+      op.accountId = op.accountId || matchMovementToAccountId(op.medio) || 'ACC_EFECTIVO';
+      op.medio = getAccountMedioValueById(op.accountId);
+      op._groupId = 'EXPGRP-' + op._uid;
+      renderBatchReview(pendingBatchOps);
+      return;
+    } else if (prevTipo === 'GASTO') {
+      op._groupId = 'GRP-' + (batchGroupSeq++);
+      op.medio = getAccountMedioValueById(op.accountId || 'ACC_EFECTIVO');
+      renderBatchReview(pendingBatchOps);
+      return;
+    }
   } else if (field === 'medio') {
     op.medio = value;
+    const accId = matchMovementToAccountId(value);
+    if (accId) op.accountId = accId;
+  } else if (field === 'accountId') {
+    op.accountId = String(value || 'ACC_EFECTIVO').trim() || 'ACC_EFECTIVO';
+    op.medio = getAccountMedioValueById(op.accountId);
+  } else if (field === 'ambito') {
+    op.ambito = value === 'HOGAR' ? 'HOGAR' : 'EMPRENDIMIENTO';
+    renderBatchReview(pendingBatchOps);
+    return;
+  } else if (field === 'categoria') {
+    op.categoria = String(value || 'Otro').trim() || 'Otro';
   } else if (field === 'sena') {
     op.sena = Math.max(0, Number(value) || 0);
   } else if (field === 'cliente') {
@@ -10251,7 +10525,8 @@ function updateBatchItemField(uid, field, value) {
   }
 
   updateBatchCardUI(uid);
-  if (field === 'tipo' || field === 'totalCalculado' || field === 'detalle' || field === 'obs') {
+  updateBatchDuplicateAlertUI(uid);
+  if (field === 'tipo' || field === 'totalCalculado' || field === 'detalle' || field === 'obs' || field === 'accountId') {
     refreshBatchValidationIfActive();
   }
 }
@@ -10274,6 +10549,106 @@ function fillBatchItemPendingDebt(uid) {
   updateBatchCardUI(uid);
 }
 
+function getBatchKindBadgeMeta(tipo) {
+  const norm = normalizeOpType(tipo);
+  if (norm === 'GASTO') return { cls: 'is-expense', label: '🔴 Gasto' };
+  if (norm === 'ABONO / PAGO') return { cls: 'is-abono', label: '🔵 Abono' };
+  if (norm === 'VENTA CONTADO' || norm === 'VENTA A CREDITO') return { cls: 'is-sale', label: '🟢 Venta' };
+  if (norm === 'PEDIDO') return { cls: 'is-order', label: '📦 Pedido' };
+  if (norm === 'TAREA') return { cls: 'is-task', label: '📌 Tarea' };
+  return { cls: 'is-sale', label: getOpTypeLabel(norm) || 'Operación' };
+}
+
+function findDuplicateForBatchOp(op, allBatchOps = pendingBatchOps) {
+  if (!op) return null;
+  const normTipo = normalizeOpType(op.tipo);
+  if (normTipo === 'TAREA' || normTipo === 'PEDIDO') return null;
+  const amt = Math.round(Number(op.totalCalculado) || 0);
+  if (amt <= 0) return null;
+  const fecha = normalizeOperationDateISO(op.fecha || todayISO());
+  const detNorm = normalizeComparisonText(op.detalle || op.notas || '');
+
+  if (normTipo === 'GASTO') {
+    const dbMatch = (db.expenses || []).find(ex => {
+      if (!ex || normalizeOperationDateISO(ex.fecha || '') !== fecha) return false;
+      const exAmt = Math.round(Number(ex.monto) || 0);
+      if (Math.abs(exAmt - amt) > 1) return false;
+      const exDet = normalizeComparisonText(ex.detalle || '');
+      const exCat = normalizeComparisonText(ex.categoria || '');
+      const opCat = normalizeComparisonText(op.categoria || '');
+      return (detNorm && exDet && (exDet === detNorm || exDet.includes(detNorm) || detNorm.includes(exDet))) ||
+             (ex.accountId === (op.accountId || 'ACC_EFECTIVO') && exAmt === amt) ||
+             (opCat && exCat && opCat === exCat);
+    });
+    if (dbMatch) {
+      return { source: 'db', label: `Posible duplicado: ya hay un gasto de ${fmtMoney(dbMatch.monto)} hoy (${dbMatch.categoria}${dbMatch.detalle ? ' · ' + dbMatch.detalle.slice(0, 28) : ''})` };
+    }
+  } else {
+    const cliNorm = normalizeComparisonText(op.cliente || '');
+    const isAnon = isAnonymousClientName(op.cliente || '');
+    const dbMatch = (db.movs || []).find(m => {
+      if (!m || normalizeOperationDateISO(m.fecha || '') !== fecha) return false;
+      const mAmt = Math.round(Number(m.monto) || 0);
+      if (Math.abs(mAmt - amt) > 1) return false;
+      const mCli = normalizeComparisonText(m.barbero ? `${m.barberia || ''} | ${m.barbero}` : (m.barberia || ''));
+      const mBarb = normalizeComparisonText(m.barberia || '');
+      const mDet = normalizeComparisonText(m.detalle || '');
+      if (!isAnon && cliNorm) {
+        return mCli === cliNorm || (mBarb && cliNorm.includes(mBarb));
+      }
+      return detNorm && mDet && (mDet === detNorm || mDet.includes(detNorm) || detNorm.includes(mDet));
+    });
+    if (dbMatch) {
+      const who = dbMatch.barbero ? `${dbMatch.barberia} | ${dbMatch.barbero}` : (dbMatch.barberia || 'Mostrador');
+      return { source: 'db', label: `Posible duplicado: ya existe hoy ${fmtMoney(dbMatch.monto)} · ${who}` };
+    }
+  }
+
+  // Detectar duplicados dentro del mismo lote pegado
+  const batchMatch = (Array.isArray(allBatchOps) ? allBatchOps : []).find(other => {
+    if (!other || other._uid === op._uid) return false;
+    if (normalizeOpType(other.tipo) !== normTipo) return false;
+    if (normalizeOperationDateISO(other.fecha || todayISO()) !== fecha) return false;
+    if (Math.abs(Math.round(Number(other.totalCalculado) || 0) - amt) > 1) return false;
+    if (normTipo === 'GASTO') {
+      const oDet = normalizeComparisonText(other.detalle || other.notas || '');
+      return !detNorm || !oDet || oDet === detNorm || oDet.includes(detNorm) || detNorm.includes(oDet);
+    }
+    const oCli = normalizeComparisonText(other.cliente || '');
+    const cCli = normalizeComparisonText(op.cliente || '');
+    return oCli === cCli;
+  });
+  if (batchMatch) {
+    return { source: 'batch', label: `Repetido en este mismo lote (${fmtMoney(amt)} el ${formatDateDMY(fecha)})` };
+  }
+  return null;
+}
+
+function updateBatchDuplicateAlertUI(uid) {
+  const el = document.getElementById(`batch-card-${uid}-dup`);
+  if (!el) return;
+  const op = pendingBatchOps.find(x => x._uid === uid);
+  const dup = findDuplicateForBatchOp(op, pendingBatchOps);
+  if (!dup) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  el.style.display = 'flex';
+  el.innerHTML = `
+    <span>⚠️ ${escapeAttr(dup.label)}</span>
+    <button type="button" class="batch-mini-action-btn" onclick="removeBatchItemByUid('${escapeAttr(uid)}')">✕ Descartar</button>
+  `;
+}
+
+function buildAccountSelectOptionsHtml(selectedAccountId) {
+  const ordered = typeof getOrderedAccounts === 'function' ? getOrderedAccounts() : DEFAULT_ACCOUNTS;
+  const target = selectedAccountId || 'ACC_EFECTIVO';
+  return ordered.map(acc => `
+    <option value="${escapeAttr(acc.id)}" ${acc.id === target ? 'selected' : ''}>${escapeAttr(acc.nombre)}</option>
+  `).join('');
+}
+
 function renderBatchReview(ops) {
   dismissQuickSinglePreview();
 
@@ -10281,8 +10656,9 @@ function renderBatchReview(ops) {
   pendingBatchOps = ops.map(op => {
     let total = Number(op.montoManual ?? op.totalCalculado) || 0;
     const normTipo = normalizeOpType(op.tipo);
-    const resolvedItems = Array.isArray(op.resolvedItems) ? op.resolvedItems.map(it => ({ ...it })) : [];
-    if (!resolvedItems.length && op.items && op.items.length) {
+    const isExpense = normTipo === 'GASTO';
+    const resolvedItems = (!isExpense && Array.isArray(op.resolvedItems)) ? op.resolvedItems.map(it => ({ ...it })) : [];
+    if (!isExpense && !resolvedItems.length && op.items && op.items.length) {
       op.items.forEach(it => {
         const prod = db.inv.find(p => p.codigo === it.codigo) || findBestInventoryMatch(it.codigo || it.producto || it.name || '');
         if (prod) {
@@ -10295,7 +10671,7 @@ function renderBatchReview(ops) {
         total = resolvedItems.reduce((acc, it) => acc + (it.qty * it.precio), 0);
       }
     }
-    if (!resolvedItems.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'TAREA' && normTipo !== 'PAGO FACTURA') {
+    if (!isExpense && !resolvedItems.length && normTipo !== 'ABONO / PAGO' && normTipo !== 'TAREA' && normTipo !== 'PAGO FACTURA') {
       const rawDetailText = (op.detalle || op.notas || '').trim();
       if (rawDetailText) {
         const aliasMatched = matchInventoryItemsFromLine(rawDetailText);
@@ -10305,28 +10681,40 @@ function renderBatchReview(ops) {
         }
       }
     }
-    const rawCli = (op.cliente || '').trim();
-    const finalCli = isAnonymousClientName(rawCli)
-      ? CONSUMIDOR_FINAL_COMPOSITE
-      : rawCli;
-    const zona = op.zona ? normalizeZoneName(op.zona) : resolveOperationZona({ ...op, cliente: finalCli });
+
+    const uid = op._uid || createBatchUid();
+    const rawCli = isExpense ? '' : (op.cliente || '').trim();
+    const finalCli = isExpense
+      ? ''
+      : (isAnonymousClientName(rawCli) ? CONSUMIDOR_FINAL_COMPOSITE : rawCli);
+    const zona = isExpense ? '' : (op.zona ? normalizeZoneName(op.zona) : resolveOperationZona({ ...op, cliente: finalCli }));
     const resolvedFecha = normalizeOperationDateISO(op.fecha || op.fechaProgramada || todayISO());
 
-    let groupId = op._groupId || '';
-    if (!groupId) {
-      const normKey = isAnonymousClientName(finalCli)
-        ? '__ANON__'
-        : normalizeComparisonText(finalCli);
-      if (clientKeyToGroupId.has(normKey)) {
-        groupId = clientKeyToGroupId.get(normKey);
+    let groupId = isExpense ? ('EXPGRP-' + uid) : (op._groupId || '');
+    if (!isExpense) {
+      if (!groupId || groupId.startsWith('EXPGRP-')) {
+        const normKey = isAnonymousClientName(finalCli)
+          ? '__ANON__'
+          : normalizeComparisonText(finalCli);
+        if (clientKeyToGroupId.has(normKey)) {
+          groupId = clientKeyToGroupId.get(normKey);
+        } else {
+          groupId = 'GRP-' + (batchGroupSeq++);
+          clientKeyToGroupId.set(normKey, groupId);
+        }
       } else {
-        groupId = 'GRP-' + (batchGroupSeq++);
+        const normKey = isAnonymousClientName(finalCli) ? '__ANON__' : normalizeComparisonText(finalCli);
         clientKeyToGroupId.set(normKey, groupId);
       }
-    } else {
-      const normKey = isAnonymousClientName(finalCli) ? '__ANON__' : normalizeComparisonText(finalCli);
-      clientKeyToGroupId.set(normKey, groupId);
     }
+
+    const rawAccId = String(op.accountId || '').trim();
+    const detectedAccId = (rawAccId && DEFAULT_ACCOUNTS.some(a => a.id === rawAccId))
+      ? rawAccId
+      : (matchMovementToAccountId(op.medio || op.notas || '') || 'ACC_EFECTIVO');
+    const resolvedMedio = isExpense
+      ? getAccountMedioValueById(detectedAccId)
+      : (op.medio || (normTipo === 'VENTA A CREDITO' ? 'CUENTA CORRIENTE' : (normTipo === 'PEDIDO' ? 'ENCARGO' : getAccountMedioValueById(detectedAccId))));
 
     const detText = op.detalle !== undefined && op.detalle !== ''
       ? String(op.detalle)
@@ -10335,14 +10723,21 @@ function renderBatchReview(ops) {
       ? String(op.obs)
       : (op.notas && op.notas !== detText ? String(op.notas) : '');
 
+    const rawCat = String(op.categoria || '').trim();
+    const categoria = EXPENSE_CATEGORIES.includes(rawCat) ? rawCat : (rawCat || 'Otro');
+    const ambito = String(op.ambito || '').trim().toUpperCase() === 'HOGAR' ? 'HOGAR' : 'EMPRENDIMIENTO';
+
     return {
       ...op,
-      _uid: op._uid || createBatchUid(),
+      _uid: uid,
       _groupId: groupId,
       tipo: normTipo,
       cliente: finalCli,
       zona,
-      medio: op.medio || (normTipo === 'VENTA A CREDITO' ? 'CUENTA CORRIENTE' : (normTipo === 'PEDIDO' ? 'ENCARGO' : 'EFECTIVO')),
+      medio: resolvedMedio,
+      accountId: detectedAccId,
+      ambito,
+      categoria,
       sena: Number(op.sena) || 0,
       abonoParcial: Math.max(0, Number(op.abonoParcial) || 0),
       fecha: resolvedFecha,
@@ -10358,34 +10753,103 @@ function renderBatchReview(ops) {
   });
 
   const globalRowNumByUid = new Map();
+  let salesCount = 0;
+  let abonosCount = 0;
+  let expensesCount = 0;
+  let dupCount = 0;
   pendingBatchOps.forEach((op, idx) => {
     globalRowNumByUid.set(op._uid, idx + 1);
+    if (op.tipo === 'GASTO') expensesCount++;
+    else if (op.tipo === 'ABONO / PAGO') abonosCount++;
+    else if (op.tipo === 'VENTA CONTADO' || op.tipo === 'VENTA A CREDITO') salesCount++;
+    if (findDuplicateForBatchOp(op, pendingBatchOps)) dupCount++;
   });
 
-  // Agrupar operaciones manteniendo el orden de aparición
+  // Agrupar manteniendo el orden (cada GASTO va en su propia tarjeta independiente)
   const groupsMap = new Map();
   const orderedGroups = [];
   pendingBatchOps.forEach(op => {
     if (!groupsMap.has(op._groupId)) {
-      const grp = { groupId: op._groupId, cliente: op.cliente, zona: op.zona, ops: [] };
+      const grp = { groupId: op._groupId, isExpense: op.tipo === 'GASTO', cliente: op.cliente, zona: op.zona, ops: [] };
       groupsMap.set(op._groupId, grp);
       orderedGroups.push(grp);
     }
     groupsMap.get(op._groupId).ops.push(op);
   });
 
+  const summaryPills = [];
+  if (salesCount > 0) summaryPills.push(`<span class="batch-kind-pill is-sale">🟢 ${salesCount} ${salesCount === 1 ? 'venta' : 'ventas'}</span>`);
+  if (abonosCount > 0) summaryPills.push(`<span class="batch-kind-pill is-abono">🔵 ${abonosCount} ${abonosCount === 1 ? 'abono' : 'abonos'}</span>`);
+  if (expensesCount > 0) summaryPills.push(`<span class="batch-kind-pill is-expense">🔴 ${expensesCount} ${expensesCount === 1 ? 'gasto' : 'gastos'}</span>`);
+  if (dupCount > 0) summaryPills.push(`<span class="batch-kind-pill is-dup">⚠️ ${dupCount} posible(s) duplicado(s)</span>`);
+
   const box = document.getElementById('batch-review-container');
   box.style.display = 'block';
   box.innerHTML = `
     <div class="batch-review-shell">
       <div class="batch-review-header">
-        <strong id="batch-review-title" style="color:#6ee7b7; font-size:13px;">📋 Modo Lote: ${pendingBatchOps.length} operación(es) · ${orderedGroups.length} cliente(s)</strong>
+        <div>
+          <strong id="batch-review-title" style="color:#6ee7b7; font-size:13px;">📋 Bandeja de Revisión Unificada (${pendingBatchOps.length})</strong>
+          ${summaryPills.length ? `<div class="batch-summary-pills">${summaryPills.join('')}</div>` : ''}
+        </div>
         <button type="button" class="btn-icon" onclick="closeBatchReview()" title="Cancelar lote">✕</button>
       </div>
       <div id="batch-validation-banner" class="batch-validation-banner" style="display:none;"></div>
       <div id="batch-cards-list" class="batch-cards-scroll">
         ${orderedGroups.map(grp => {
           const gid = grp.groupId;
+          if (grp.isExpense) {
+            const op = grp.ops[0];
+            const uid = op._uid;
+            const globalRowNum = globalRowNumByUid.get(uid) || 1;
+            const dup = findDuplicateForBatchOp(op, pendingBatchOps);
+            const catOptions = EXPENSE_CATEGORIES.map(c => `<option value="${escapeAttr(c)}" ${c === op.categoria ? 'selected' : ''}>${escapeAttr(c)}</option>`).join('');
+            return `
+              <div class="batch-card batch-expense-card" data-group-id="${escapeAttr(gid)}" data-batch-uid="${uid}">
+                <div class="batch-subop-head">
+                  <span class="batch-kind-pill is-expense">🔴 Gasto</span>
+                  <span class="batch-subop-num">Fila #${globalRowNum}</span>
+                  <select onchange="updateBatchItemField('${uid}', 'tipo', this.value)" class="batch-subop-type-select" title="Cambiar destino si no era un gasto">
+                    <option value="GASTO" selected>🔴 GASTO</option>
+                    <option value="ABONO / PAGO">🔵 ABONO / PAGO</option>
+                    <option value="VENTA CONTADO">🟢 VENTA DE CONTADO</option>
+                    <option value="VENTA A CREDITO">🟢 VENTA A CRÉDITO</option>
+                  </select>
+                  <button type="button" class="btn-icon btn-icon-del" onclick="removeBatchItemByUid('${uid}')" style="margin-left:auto;" title="Descartar (no era dinero)">✕</button>
+                </div>
+
+                <div class="batch-expense-controls">
+                  <div class="batch-ambito-toggle" role="group" aria-label="Ámbito del gasto">
+                    <button type="button" class="batch-ambito-btn is-biz ${op.ambito !== 'HOGAR' ? 'is-active' : ''}" onclick="updateBatchItemField('${uid}', 'ambito', 'EMPRENDIMIENTO')">🏪 Emprendimiento</button>
+                    <button type="button" class="batch-ambito-btn is-home ${op.ambito === 'HOGAR' ? 'is-active' : ''}" onclick="updateBatchItemField('${uid}', 'ambito', 'HOGAR')">🏠 Hogar</button>
+                  </div>
+                  <select onchange="updateBatchItemField('${uid}', 'categoria', this.value)" style="padding:5px 8px; font-size:11.5px; width:auto;" title="Categoría del gasto">${catOptions}</select>
+                  <select id="batch-card-${uid}-account" onchange="updateBatchItemField('${uid}', 'accountId', this.value)" style="padding:5px 8px; font-size:11.5px; width:auto;" title="Cuenta de donde salió el dinero">
+                    ${buildAccountSelectOptionsHtml(op.accountId)}
+                  </select>
+                </div>
+
+                <div class="batch-subop-row">
+                  <div class="date-input-with-dmy">
+                    <input type="date" value="${escapeAttr(op.fecha)}" title="Fecha del gasto" onchange="updateBatchItemField('${uid}', 'fecha', this.value)" />
+                    <span id="batch-card-${uid}-fecha-dmy" class="date-dmy-chip">${escapeAttr(formatDateDMY(op.fecha))}</span>
+                  </div>
+                  <label style="display:inline-flex; align-items:center; gap:4px; margin-left:auto; font-size:11.5px; color:#fca5a5; font-weight:800;">
+                    <span>$</span>
+                    <input type="number" id="batch-card-${uid}-monto" min="0" step="any" value="${op.totalCalculado}" oninput="updateBatchItemField('${uid}', 'totalCalculado', this.value)" style="width:118px; padding:6px 8px; text-align:right; font-weight:800;" />
+                  </label>
+                </div>
+
+                <input type="text" id="batch-card-${uid}-detalle" value="${escapeAttr(op.detalle || '')}" placeholder="Detalle del gasto (ej: Flete zona oeste, supermercado...)" oninput="updateBatchItemField('${uid}', 'detalle', this.value)" style="padding:6px 9px; font-size:12px;" />
+
+                <div id="batch-card-${uid}-dup" class="batch-duplicate-alert" style="${dup ? 'display:flex;' : 'display:none;'}">
+                  ${dup ? `<span>⚠️ ${escapeAttr(dup.label)}</span><button type="button" class="batch-mini-action-btn" onclick="removeBatchItemByUid('${escapeAttr(uid)}')">✕ Descartar</button>` : ''}
+                </div>
+                <div id="batch-card-${uid}-error" class="batch-subop-error-strip" style="display:none;"></div>
+              </div>
+            `;
+          }
+
           const isAnon = isAnonymousClientName(grp.cliente);
           const { matched } = isAnon ? { matched: null } : findLiveClientMatchInfo(grp.cliente);
           const suggestHtml = renderClientSuggestionsHtml(grp.cliente, 'selectBatchGroupClient', gid);
@@ -10425,15 +10889,19 @@ function renderBatchReview(ops) {
                   const balHtml = getBatchBalanceStripHtml(op);
                   const pHtml = getBatchProfitStripHtml(op);
                   const showUnlinkedChip = Boolean(op.allowUnlinkedProduct && !(op.resolvedItems || []).length && showPicker);
+                  const kindMeta = getBatchKindBadgeMeta(op.tipo);
+                  const dup = findDuplicateForBatchOp(op, pendingBatchOps);
 
                   return `
-                    <div class="batch-subop-card" data-batch-uid="${uid}">
+                    <div class="batch-subop-card ${isSale ? 'is-kind-sale' : (isAbono ? 'is-kind-abono' : '')}" data-batch-uid="${uid}">
                       <div class="batch-subop-head">
-                        <span class="batch-subop-num" title="Operación #${subIdx + 1} de este cliente · Fila global #${globalRowNum} del lote">Op. #${subIdx + 1} · Fila global #${globalRowNum}</span>
+                        <span class="batch-kind-pill ${kindMeta.cls}">${kindMeta.label}</span>
+                        <span class="batch-subop-num" title="Operación #${subIdx + 1} de este cliente · Fila global #${globalRowNum} del lote">Op. #${subIdx + 1} · Fila #${globalRowNum}</span>
                         <select onchange="updateBatchItemField('${uid}', 'tipo', this.value)" class="batch-subop-type-select">
-                          <option value="VENTA A CREDITO" ${op.tipo === 'VENTA A CREDITO' ? 'selected' : ''}>📝 VENTA A CRÉDITO</option>
-                          <option value="VENTA CONTADO" ${op.tipo === 'VENTA CONTADO' ? 'selected' : ''}>✅ VENTA DE CONTADO</option>
-                          <option value="ABONO / PAGO" ${op.tipo === 'ABONO / PAGO' ? 'selected' : ''}>💵 ABONO / PAGO</option>
+                          <option value="VENTA A CREDITO" ${op.tipo === 'VENTA A CREDITO' ? 'selected' : ''}>🟢 VENTA A CRÉDITO</option>
+                          <option value="VENTA CONTADO" ${op.tipo === 'VENTA CONTADO' ? 'selected' : ''}>🟢 VENTA DE CONTADO</option>
+                          <option value="ABONO / PAGO" ${op.tipo === 'ABONO / PAGO' ? 'selected' : ''}>🔵 ABONO / PAGO</option>
+                          <option value="GASTO">🔴 GASTO</option>
                           <option value="PEDIDO" ${op.tipo === 'PEDIDO' ? 'selected' : ''}>📦 PEDIDO</option>
                           <option value="TAREA" ${op.tipo === 'TAREA' ? 'selected' : ''}>📌 TAREA</option>
                         </select>
@@ -10445,7 +10913,7 @@ function renderBatchReview(ops) {
                           <option value="EFECTIVO" ${resolveMedioSelectValue(op.medio) === 'EFECTIVO' ? 'selected' : ''}>Efectivo</option>
                           <option value="CUENTA CORRIENTE" ${op.medio === 'CUENTA CORRIENTE' ? 'selected' : ''}>Cta. Cte.</option>
                         </select>
-                        <button type="button" class="btn-icon btn-icon-del" onclick="removeBatchItemByUid('${uid}')" style="margin-left:auto;" title="Eliminar esta sub-operación">✕</button>
+                        <button type="button" class="btn-icon btn-icon-del" onclick="removeBatchItemByUid('${uid}')" style="margin-left:auto;" title="Descartar esta fila">✕</button>
                       </div>
 
                       <div class="batch-subop-row">
@@ -10487,6 +10955,9 @@ function renderBatchReview(ops) {
                         <input type="text" id="batch-card-${uid}-obs" value="${escapeAttr(op.obs || '')}" placeholder="Nota (opcional)" oninput="updateBatchItemField('${uid}', 'obs', this.value)" style="padding:5px 8px; font-size:11.5px;" />
                       </div>
 
+                      <div id="batch-card-${uid}-dup" class="batch-duplicate-alert" style="${dup ? 'display:flex;' : 'display:none;'}">
+                        ${dup ? `<span>⚠️ ${escapeAttr(dup.label)}</span><button type="button" class="batch-mini-action-btn" onclick="removeBatchItemByUid('${escapeAttr(uid)}')">✕ Descartar</button>` : ''}
+                      </div>
                       <div id="batch-card-${uid}-unlinked-chip" class="batch-unlinked-chip" style="${showUnlinkedChip ? 'display:flex;' : 'display:none;'}">
                         <span>✓ Se guardará con texto manual (sin vincular al stock)</span>
                         <button type="button" class="btn-link-inline" onclick="toggleBatchUnlinkedProduct('${uid}', false)">Deshacer</button>
@@ -10504,11 +10975,13 @@ function renderBatchReview(ops) {
           `;
         }).join('')}
       </div>
-      <button type="button" id="btn-save-batch" class="btn-primary btn-full" style="margin-top:12px;" onclick="saveAllBatchOperations()">✅ Confirmar y Guardar Todas (${pendingBatchOps.length})</button>
+      <button type="button" id="btn-save-batch" class="btn-primary btn-full" style="margin-top:12px;" onclick="saveAllBatchOperations()">✅ Confirmar y Guardar Todo (${pendingBatchOps.length})</button>
     </div>
   `;
-  pendingBatchOps.forEach(op => renderBatchOpItemsList(op._uid));
-  showToast(`📋 Modo Lote: ${pendingBatchOps.length} operación(es) lista(s)`);
+  pendingBatchOps.forEach(op => {
+    if (op.tipo !== 'GASTO') renderBatchOpItemsList(op._uid);
+  });
+  showToast(`📋 Bandeja lista: ${pendingBatchOps.length} ${pendingBatchOps.length === 1 ? 'movimiento' : 'movimientos'}${dupCount ? ` (${dupCount} posible duplicado)` : ''}`);
 }
 
 function removeBatchItemByUid(uid) {
@@ -10596,6 +11069,40 @@ function validateBatchOperations(ops = pendingBatchOps) {
     let primaryFocusKind = '';
     let hasProductIssue = false;
     let hasUnlinkedProductText = false;
+
+    // 0. Caso especial: GASTO (no lleva cliente ni stock; va directo a db.expenses)
+    if (normOpTipo === 'GASTO') {
+      if (opMonto <= 0) {
+        reasons.push('falta monto del gasto');
+        severity = 'error';
+        primaryFocusKind = 'monto';
+      }
+      if (!op.accountId) {
+        reasons.push('falta elegir cuenta de donde salió');
+        severity = 'error';
+      }
+      if (reasons.length > 0) {
+        invalidUidSet.add(op._uid);
+        if (op._groupId) invalidGroupSet.add(op._groupId);
+        issues.push({
+          uid: op._uid,
+          groupId: op._groupId || '',
+          rowNum,
+          clienteLabel: op.ambito === 'HOGAR' ? 'Gasto Hogar' : 'Gasto Emprendimiento',
+          tipoLabel: 'GASTO',
+          reasons,
+          severity,
+          creditCheck: null,
+          primaryFocusKind: primaryFocusKind || 'monto',
+          hasProductIssue: false,
+          hasUnlinkedProductText: false,
+          onlyUnlinkedProductWarning: false
+        });
+      } else {
+        validOps.push(op);
+      }
+      return;
+    }
 
     // 1. Validar cliente
     let matchedCli = null;
@@ -10967,14 +11474,43 @@ function scrollToFirstIncompleteBatchOp() {
 }
 
 function persistBatchOpsList(opsToSave) {
+  ensureDbArrays();
   const fallbackFecha = document.getElementById('mov-fecha')?.value || todayISO();
   let totalSobrante = 0;
+  let movsCount = 0;
+  let expensesCount = 0;
   const batchBaseTs = Date.now();
 
   opsToSave.forEach((op, index) => {
     const opTs = batchBaseTs + index * 10;
     const normOpTipo = normalizeOpType(op.tipo);
     const opFecha = normalizeOperationDateISO(op.fecha || op.fechaProgramada || fallbackFecha);
+    const safeTotal = Math.max(0, Math.round((Number(op.totalCalculado) || 0) * 100) / 100);
+    const opDet = String(op.detalle || '').trim();
+    const opObs = String(op.obs || '').trim();
+
+    if (normOpTipo === 'GASTO') {
+      const ambito = String(op.ambito || '').trim().toUpperCase() === 'HOGAR' ? 'HOGAR' : 'EMPRENDIMIENTO';
+      const categoria = String(op.categoria || 'Otro').trim().slice(0, 80) || 'Otro';
+      const rawAccId = String(op.accountId || '').trim();
+      const accountId = (rawAccId && rawAccId.length <= 128) ? rawAccId : (matchMovementToAccountId(op.medio) || 'ACC_EFECTIVO');
+      const detalle = String(opDet || opObs || op.notas || categoria).trim().slice(0, 500);
+      db.expenses.unshift({
+        id: `EXP-${opTs}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+        fecha: opFecha.slice(0, 32),
+        ambito,
+        categoria,
+        accountId,
+        monto: Math.min(1000000000, safeTotal),
+        detalle,
+        createdAt: opTs,
+        updatedAt: opTs
+      });
+      expensesCount++;
+      return;
+    }
+
+    movsCount++;
     const rawCli = (op.cliente || '').trim();
     let barberia = rawCli, barbero = '';
 
@@ -10997,10 +11533,6 @@ function persistBatchOpsList(opsToSave) {
     rebuildMemoryIndexes(db);
     const resolvedZona = normalizeZoneName(op.zona || resolveOperationZona({ barberia, barbero, cliente: rawCli }));
     const itemsArr = Array.isArray(op.resolvedItems) ? [...op.resolvedItems] : [];
-    const opDet = String(op.detalle || '').trim();
-    const opObs = String(op.obs || '').trim();
-
-    const safeTotal = Math.max(0, Number(op.totalCalculado) || 0);
 
     if (normOpTipo === 'TAREA') {
       db.tasks.unshift({
@@ -11116,7 +11648,7 @@ function persistBatchOpsList(opsToSave) {
     }
   });
 
-  return { count: opsToSave.length, totalSobrante };
+  return { count: opsToSave.length, movsCount, expensesCount, totalSobrante };
 }
 
 async function saveValidBatchOperationsOnly() {
@@ -11182,20 +11714,24 @@ async function saveAllBatchOperations() {
     btn.textContent = '⏳ Guardando operaciones...';
   }
 
-  const { count, totalSobrante } = persistBatchOpsList(pendingBatchOps);
+  const { count, movsCount, expensesCount, totalSobrante } = persistBatchOpsList(pendingBatchOps);
   lastBatchValidationReport = null;
   closeBatchReview();
   resetMovementForm();
+  const detailParts = [];
+  if (movsCount > 0) detailParts.push(`${movsCount} op(s)`);
+  if (expensesCount > 0) detailParts.push(`${expensesCount} gasto(s)`);
+  const summaryLabel = detailParts.length ? detailParts.join(' y ') : `${count} operaciones`;
   if (totalSobrante > 0) {
-    showMovLastFeedback(`✅ ¡${count} operaciones guardadas! Deuda(s) saldadas en $0. Sobrante total: ${fmtMoney(totalSobrante)}.`);
+    showMovLastFeedback(`✅ ¡Guardado: ${summaryLabel}! Deuda(s) saldadas en $0. Sobrante total: ${fmtMoney(totalSobrante)}.`);
   } else {
-    showMovLastFeedback(`✅ ¡${count} operaciones guardadas correctamente!`);
+    showMovLastFeedback(`✅ ¡Guardado: ${summaryLabel}!`);
   }
   const dropHint = document.getElementById('drop-hint-text');
-  if (dropHint) dropHint.innerHTML = '1 cliente = carga instantánea · Varios = lista editable (formato: CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA)';
+  if (dropHint) dropHint.innerHTML = 'Pegá capturas con <strong>Ctrl+V</strong>, mensajes o un chat <strong>.txt</strong> de WhatsApp · o soltá audios/fotos acá. Detecta 🟢 Ventas, 🔵 Abonos y 🔴 Gastos.';
 
   await persistData();
-  showToast(totalSobrante > 0 ? `✅ ${count} ops · Sobrante ${fmtMoney(totalSobrante)}` : `✅ ¡${count} operaciones guardadas!`);
+  showToast(totalSobrante > 0 ? `✅ ${summaryLabel} · Sobrante ${fmtMoney(totalSobrante)}` : `✅ ¡Guardado: ${summaryLabel}!`);
 }
 
 function applyParsedCommandToForm(parsed) {
@@ -11305,58 +11841,103 @@ function startDictation() {
 }
 
 async function parseSmartCommand() {
-  const text = document.getElementById('voice-input').value.trim();
-  if (!text) return showToast('Escribí, pegá una lista o subí un audio');
+  const inputEl = document.getElementById('voice-input');
+  const text = (inputEl ? inputEl.value : '').trim();
+  const hasImages = Array.isArray(waInboxAttachments) && waInboxAttachments.length > 0;
+  if (!text && !hasImages) {
+    return showToast('Pegá capturas (Ctrl+V), texto, un .txt o subí un audio de WhatsApp');
+  }
 
   const dropHint = document.getElementById('drop-hint-text');
-  const instantLocalOps = parseStructuredSummaryLocally(text);
+  const hasStrictPipes = Boolean(text) && !hasImages && text.split(/\r?\n/).some(l => (l.match(/\|/g) || []).length >= 3);
+  const looksLikeExpenseOrWaChat = Boolean(text) && (
+    /\[\d{1,2}\/\d{1,2}(?:\/\d{2,4})?,?\s*\d{1,2}:\d{2}\]/.test(text) ||
+    /^\d{1,2}\/\d{1,2}(?:\/\d{2,4})?,?\s*\d{1,2}:\d{2}\s*[-–]/m.test(text) ||
+    /\b(?:gasto|gaste|gasté|pague|pagué|flete|envio|envío|super|supermercado|verduler|farmacia|nafta|comida|alquiler|hogar|emprendimiento|transferi|transferí|comprobante|luz|gas|internet|publicidad|ads)\b/i.test(text)
+  );
 
-  // MODO RÁPIDO (1 solo cliente, 1 operación no-tarea) -> Edición directa en línea sin salto abajo
-  if (instantLocalOps.length === 1 && instantLocalOps[0].tipo !== 'TAREA') {
-    closeBatchReview();
-    const banner = document.getElementById('detected-order-banner');
-    if (banner) banner.style.display = 'none';
-    showQuickSinglePreview(instantLocalOps[0]);
-    if (dropHint) dropHint.innerHTML = '⚡ Modo Rápido: editá aquí mismo y confirmá';
-    showToast('⚡ Modo Rápido: editá y confirmá aquí mismo');
-    return;
+  // Atajo local instantáneo solo cuando NO hay capturas ni texto estilo chat/gasto
+  if (!hasImages && (hasStrictPipes || !looksLikeExpenseOrWaChat)) {
+    const instantLocalOps = parseStructuredSummaryLocally(text);
+
+    // MODO RÁPIDO (1 solo cliente, 1 operación no-tarea ni gasto) -> Edición directa en línea
+    if (instantLocalOps.length === 1 && instantLocalOps[0].tipo !== 'TAREA' && instantLocalOps[0].tipo !== 'GASTO') {
+      closeBatchReview();
+      const banner = document.getElementById('detected-order-banner');
+      if (banner) banner.style.display = 'none';
+      showQuickSinglePreview(instantLocalOps[0]);
+      if (dropHint) dropHint.innerHTML = '⚡ Modo Rápido: editá aquí mismo y confirmá';
+      showToast('⚡ Modo Rápido: editá y confirmá aquí mismo');
+      return;
+    }
+
+    // MODO LOTE (2+ operaciones o tareas) -> Bandeja unificada
+    if (instantLocalOps.length >= 2 || (instantLocalOps.length === 1 && (instantLocalOps[0].tipo === 'TAREA' || instantLocalOps[0].tipo === 'GASTO'))) {
+      const banner = document.getElementById('detected-order-banner');
+      if (banner) banner.style.display = 'none';
+      renderBatchReview(instantLocalOps);
+      if (dropHint) dropHint.innerHTML = `📋 Bandeja lista: ${instantLocalOps.length} movimientos detectados`;
+      return;
+    }
   }
 
-  // MODO LOTE (2+ operaciones o tareas) -> Lista editable aislada por cliente
-  if (instantLocalOps.length >= 2 || (instantLocalOps.length === 1 && instantLocalOps[0].tipo === 'TAREA')) {
-    document.getElementById('detected-order-banner').style.display = 'none';
-    renderBatchReview(instantLocalOps);
-    if (dropHint) dropHint.innerHTML = `📋 Modo Lote: ${instantLocalOps.length} acciones detectadas`;
-    return;
-  }
-
-  // Respaldo con Gemini si el texto no sigue formato estructurado
+  // Gemini multimodal (imágenes + texto / chat exportado / gastos)
   if (config.geminiKey) {
     const aiBtn = document.querySelector('button[onclick="parseSmartCommand()"]');
     const originalBtnText = aiBtn ? aiBtn.innerHTML : '✨ Interpretar';
     if (aiBtn) {
       aiBtn.disabled = true;
-      aiBtn.innerHTML = '⏳ Analizando...';
+      aiBtn.innerHTML = hasImages ? `⏳ Leyendo ${waInboxAttachments.length} captura(s)...` : '⏳ Analizando con IA...';
     }
-    if (dropHint) dropHint.innerHTML = '⏳ Interpretando con IA...';
+    if (dropHint) {
+      dropHint.innerHTML = hasImages
+        ? `⏳ Analizando ${waInboxAttachments.length} captura(s)${text ? ' + texto' : ''} con Gemini...`
+        : '⏳ Clasificando Ventas, Abonos y Gastos con Gemini...';
+    }
 
     try {
-      const prompt = buildSmartExtractionPrompt(text);
-      const parsed = await callGeminiWithFallback([{ text: prompt }]);
-      const ops = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.operaciones) ? parsed.operaciones : [parsed]);
+      const prompt = buildSmartExtractionPrompt(text, waInboxAttachments.length);
+      const parts = [{ text: prompt }];
+      waInboxAttachments.forEach(att => {
+        if (att && att.base64Data) {
+          parts.push({ inline_data: { mime_type: att.mimeType || 'image/jpeg', data: att.base64Data } });
+        }
+      });
 
-      if (ops.length === 1 && ops[0].tipo !== 'TAREA') {
+      const parsed = await callGeminiWithFallback(parts);
+      const ops = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.operaciones) ? parsed.operaciones : [parsed]);
+      const validOps = ops.filter(x => x && typeof x === 'object');
+
+      if (!validOps.length) {
+        if (dropHint) dropHint.innerHTML = 'ℹ️ No se encontraron ventas, abonos ni gastos en lo pegado.';
+        showToast('No se detectaron movimientos de dinero en esos mensajes/capturas');
+        return;
+      }
+
+      const firstNorm = normalizeOpType(validOps[0].tipo);
+      if (validOps.length === 1 && firstNorm !== 'TAREA' && firstNorm !== 'GASTO') {
         closeBatchReview();
         const banner = document.getElementById('detected-order-banner');
         if (banner) banner.style.display = 'none';
-        showQuickSinglePreview(ops[0] || {});
-      } else if (ops.length > 0) {
-        document.getElementById('detected-order-banner').style.display = 'none';
-        renderBatchReview(ops);
+        showQuickSinglePreview(validOps[0]);
+      } else {
+        dismissQuickSinglePreview();
+        const banner = document.getElementById('detected-order-banner');
+        if (banner) banner.style.display = 'none';
+        renderBatchReview(validOps);
       }
-      if (dropHint) dropHint.innerHTML = `✅ ${ops.length} acciones listas`;
+
+      if (hasImages) clearWaInboxAttachments();
+      const resumenCounts = [];
+      const nSales = validOps.filter(o => ['VENTA CONTADO', 'VENTA A CREDITO'].includes(normalizeOpType(o.tipo))).length;
+      const nAbonos = validOps.filter(o => normalizeOpType(o.tipo) === 'ABONO / PAGO').length;
+      const nGastos = validOps.filter(o => normalizeOpType(o.tipo) === 'GASTO').length;
+      if (nSales) resumenCounts.push(`🟢 ${nSales} ${nSales === 1 ? 'venta' : 'ventas'}`);
+      if (nAbonos) resumenCounts.push(`🔵 ${nAbonos} ${nAbonos === 1 ? 'abono' : 'abonos'}`);
+      if (nGastos) resumenCounts.push(`🔴 ${nGastos} ${nGastos === 1 ? 'gasto' : 'gastos'}`);
+      if (dropHint) dropHint.innerHTML = `✅ ${validOps.length} detectado(s)${resumenCounts.length ? ' · ' + resumenCounts.join(' · ') : ''}`;
     } catch (err) {
-      console.error('Error Gemini Texto:', err);
+      console.error('Error Gemini Buzón:', err);
       if (dropHint) dropHint.innerHTML = `❌ Error IA: ${escapeAttr(err.message)}`;
       showToast(`Error IA: ${err.message}`);
     } finally {
@@ -11365,8 +11946,11 @@ async function parseSmartCommand() {
         aiBtn.innerHTML = originalBtnText;
       }
     }
+  } else if (hasImages || looksLikeExpenseOrWaChat) {
+    showToast('Configurá tu Gemini API Key en "Nube & IA" para leer capturas, chats y gastos automáticamente.');
+    switchTab('nube');
   } else {
-    showToast('Formato no reconocido. Probá: "Lucas (Liniers): 2 capas $10000 contado"');
+    showToast('Formato no reconocido. Probá: "Lucas (Liniers): 2 capas $10000 contado" o cargá tu clave de Gemini en Nube & IA.');
   }
 }
 

@@ -159,6 +159,7 @@
             <p class="muted saas-panel-sub">Saldo real calculado con tu base, ventas contado, abonos, pagos de factura y gastos.</p>
           </div>
           <div class="saas-head-actions">
+            <button type="button" class="btn-sm btn-wa-jump" onclick="openWhatsAppBatchInbox()" title="Ir directo al buzón para pegar chats, audios o capturas de WhatsApp">⚡ Pegar Lote WhatsApp</button>
             <button type="button" class="btn-sm btn-ghost" onclick="openAccountTransferModal()">⇄ Transferir entre cuentas</button>
           </div>
         </div>
@@ -375,9 +376,13 @@
           <!-- INTÉRPRETE RÁPIDO / LOTE -->
           <div class="voice-box" id="audio-dropzone">
             <div class="voice-head">
-              <span>⚡ Carga Rápida / Lote</span>
+              <span>⚡ Buzón Único (WhatsApp / Lote)</span>
               <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
                 <button type="button" class="btn-guide-chip" onclick="openIaGuideModal()" title="Ver reglas de uso y copiar prompt para imágenes">ℹ️ Guía / Prompt IA</button>
+                <label class="btn-audio-upload" title="Subir capturas de pantalla o chat .txt exportado de WhatsApp">
+                  🖼️ Capturas / TXT
+                  <input type="file" id="wa-media-file" accept="image/*,.txt,text/plain" multiple onchange="handleWaMediaFileSelect(event)" hidden />
+                </label>
                 <label class="btn-audio-upload" title="Subir audio de WhatsApp">
                   📎 Audio
                   <input type="file" id="wa-audio-file" accept="audio/*,.ogg,.opus,.m4a,.mp3,.wav" onchange="handleAudioFileSelect(event)" hidden />
@@ -387,10 +392,12 @@
             </div>
 
             <div class="drop-hint" id="drop-hint-text">
-              1 cliente = carga instantánea · Varios = lista editable (formato: CLIENTE | TIPO | PRODUCTOS | MONTO | PAGO | NOTA)
+              Pegá capturas con <strong>Ctrl+V</strong>, mensajes o un chat <strong>.txt</strong> de WhatsApp · o soltá audios/fotos acá. Detecta 🟢 Ventas, 🔵 Abonos y 🔴 Gastos.
             </div>
 
-            <textarea id="voice-input" rows="3" placeholder="1 línea = 1 operación:&#10;Barbería Diego | VENTA CONTADO | 2x Capa negra | 10000 | EFECTIVO | Entrega hoy&#10;Barbería Diego | ABONO / PAGO | | 20000 | TRANSFERENCIA | Saldo anterior"></textarea>
+            <div id="wa-inbox-thumbs" class="wa-inbox-thumbs" style="display:none;"></div>
+
+            <textarea id="voice-input" rows="3" placeholder="Pegá mensajes copiados, chat exportado de WhatsApp o 1 línea por operación:&#10;Barbería Diego | VENTA CONTADO | 2x Capa negra | 10000 | MERCADO PAGO 1 | Entrega hoy&#10;Pagué flete $8500 por Mercado Pago 2&#10;Supermercado hogar $24000 efectivo"></textarea>
             <button type="button" class="btn-primary btn-full" style="margin-top:8px;" onclick="parseSmartCommand()">✨ Interpretar</button>
 
             <!-- VISTA PREVIA MODO RÁPIDO (1 SOLO CLIENTE) -->
