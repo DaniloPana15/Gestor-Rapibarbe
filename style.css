@@ -231,6 +231,7 @@ body {
 
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 .dot-local { background: var(--amber); }
+.dot-local-only { background: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.72); }
 .dot-offline { background: #f97316; box-shadow: 0 0 8px rgba(249, 115, 22, 0.78); }
 .dot-pending { background: var(--amber); box-shadow: 0 0 8px rgba(245, 158, 11, 0.75); animation: pulse 1.2s infinite; }
 .dot-error { background: var(--red); box-shadow: 0 0 8px rgba(239, 68, 68, 0.65); }

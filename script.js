@@ -1,3 +1,6 @@
+const LOCAL_ONLY_MODE = true; // Interruptor maestro: true = Guardado solo en esta PC (sin sincronizar) | false = Reactivar nube Firebase
+if (typeof window !== 'undefined') window.LOCAL_ONLY_MODE = LOCAL_ONLY_MODE;
+
 const INITIAL_DATA = { clients: [], movs: [], inv: [], orders: [], tasks: [], invoices: [], accounts: [], expenses: [], trash: [] };
 const DEFAULT_ACCOUNTS = [
   { id: 'ACC_MP1', nombre: 'Mercado Pago 1', tipo: 'DIGITAL', saldoInicial: 0 },
@@ -609,22 +612,26 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (document.visibilityState === 'visible') {
       purgeExpiredTrashItems({ silent: true });
       evaluateAlertCenter({ allowSound: false, allowBrowserNotify: false });
-      handleConnectivityResume('visibility');
+      if (!LOCAL_ONLY_MODE) handleConnectivityResume('visibility');
     } else if (document.visibilityState === 'hidden') {
       flushIdbMainSave();
-      flushPendingOnPageExit();
+      if (!LOCAL_ONLY_MODE) flushPendingOnPageExit();
     }
   });
 
   window.addEventListener('pageshow', () => {
-    handleConnectivityResume('pageshow');
+    if (!LOCAL_ONLY_MODE) handleConnectivityResume('pageshow');
   });
 
   window.addEventListener('focus', () => {
-    handleConnectivityResume('focus');
+    if (!LOCAL_ONLY_MODE) handleConnectivityResume('focus');
   });
 
   window.addEventListener('online', () => {
+    if (LOCAL_ONLY_MODE) {
+      refreshAllSyncStatusUi();
+      return;
+    }
     cloudSyncPaused = false;
     lastSyncErrorMsg = '';
     lastSyncErrorKind = '';
@@ -636,6 +643,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   window.addEventListener('offline', () => {
+    if (LOCAL_ONLY_MODE) {
+      refreshAllSyncStatusUi();
+      return;
+    }
     isRealOnlineState = false;
     updateOfflineBanner();
     refreshAllSyncStatusUi();
@@ -643,14 +654,14 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   window.addEventListener('pagehide', () => {
     flushIdbMainSave();
-    if (isFirebaseSignedIn()) {
+    if (!LOCAL_ONLY_MODE && isFirebaseSignedIn()) {
       flushPendingOnPageExit();
     }
   });
 
   window.addEventListener('beforeunload', () => {
     flushIdbMainSave();
-    if (isFirebaseSignedIn()) {
+    if (!LOCAL_ONLY_MODE && isFirebaseSignedIn()) {
       flushPendingOnPageExit();
     }
   });
@@ -671,10 +682,19 @@ window.addEventListener('resize', () => {
 });
 
 function isFirebaseSignedIn() {
+  if (LOCAL_ONLY_MODE) return false;
   return Boolean(window.RapibarbeFirebase && window.RapibarbeFirebase.getStatus().signedIn);
 }
 
 function reconcilePendingSyncStateWithLoadedDb() {
+  if (LOCAL_ONLY_MODE) {
+    hasPendingCloudSave = false;
+    cloudSyncPaused = false;
+    try { localStorage.removeItem(RAPIBARBE_DIRTY_KEY); } catch (e) {}
+    cloudConnectionState = 'disconnected';
+    refreshAllSyncStatusUi();
+    return;
+  }
   if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.syncLocalDiff === 'function') {
     window.RapibarbeFirebase.syncLocalDiff(db);
   }
@@ -2553,6 +2573,10 @@ function formatSyncTimestamp(isoStr) {
 }
 
 async function checkRealInternetConnection(timeoutMs = REAL_NET_PROBE_TIMEOUT_MS, forceProbe = false) {
+  if (LOCAL_ONLY_MODE) {
+    isRealOnlineState = true;
+    return true;
+  }
   if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.checkRealInternetConnection === 'function') {
     const ok = await window.RapibarbeFirebase.checkRealInternetConnection(timeoutMs, forceProbe);
     isRealOnlineState = Boolean(ok);
@@ -2606,6 +2630,21 @@ function formatPendingUploadText(count) {
 }
 
 function resolveVisualSyncModel() {
+  if (LOCAL_ONLY_MODE) {
+    return {
+      key: 'local-only',
+      topDot: 'local-only',
+      cardClass: 'is-disconnected',
+      topText: 'Guardado automático local (Solo PC)',
+      panelLabel: 'Modo Solo PC · Sincronización pausada',
+      pill: 'Autoguardado local activo',
+      showRetryBtn: false,
+      showErrorBox: false,
+      isSignedIn: false,
+      fbStatus: { signedIn: false, email: '', isPushing: false, realOnline: true, localOnly: true },
+      pendingCount: 0
+    };
+  }
   const fbStatus = window.RapibarbeFirebase ? window.RapibarbeFirebase.getStatus() : { signedIn: false, email: '', isPushing: false, realOnline: isRealOnlineState };
   const isSignedIn = Boolean(fbStatus.signedIn);
   const browserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
@@ -2735,7 +2774,11 @@ function renderCloudStatusPanel(precomputedModel = null) {
   label.textContent = model.panelLabel;
   autosavePill.textContent = model.pill;
 
-  lastSyncEl.textContent = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
+  if (LOCAL_ONLY_MODE) {
+    lastSyncEl.textContent = 'Todos tus cambios se guardan automáticamente en esta PC (sin subir ni bajar de otros dispositivos para evitar duplicados).';
+  } else {
+    lastSyncEl.textContent = `Última sincronización: ${formatSyncTimestamp(lastSyncAt)}`;
+  }
 
   if (errorBox && errorDetailEl) {
     if (model.showErrorBox) {
@@ -2753,7 +2796,9 @@ function renderCloudStatusPanel(precomputedModel = null) {
   if (mediaSyncEl) {
     const cloudItems = Object.values(db?._media?.items || {}).filter(it => it && !it.d).length;
     const pendingMedia = dirtyMediaMap.size;
-    if (!isSignedIn) {
+    if (LOCAL_ONLY_MODE) {
+      mediaSyncEl.textContent = 'Fotos y adjuntos guardados en esta PC (sincronización entre dispositivos pausada).';
+    } else if (!isSignedIn) {
       mediaSyncEl.textContent = 'Multimedia en nube: conectá tu cuenta Google para sincronizar fotos entre dispositivos';
     } else if (pendingMedia > 0) {
       mediaSyncEl.textContent = `Multimedia en Firebase: ${cloudItems} sincronizados · ${pendingMedia} pendiente(s) de subir`;
@@ -2827,6 +2872,7 @@ function fallbackCopyText(value, label) {
 }
 
 function flushPendingOnPageExit() {
+  if (LOCAL_ONLY_MODE) return;
   if (!isFirebaseSignedIn()) return;
   if (!hasPendingMainOrMediaSync()) return;
   if (cloudSyncPaused || ['quota', 'permission', 'schema', 'auth'].includes(lastSyncErrorKind)) return;
@@ -2836,6 +2882,7 @@ function flushPendingOnPageExit() {
 }
 
 async function handleConnectivityResume(source = 'visibility') {
+  if (LOCAL_ONLY_MODE) return false;
   if (inFlightConnectivityResume) return inFlightConnectivityResume;
   const now = Date.now();
   if (source !== 'online' && source !== 'manual' && (now - lastConnectivityResumeAt) < 1200) {
@@ -2877,6 +2924,10 @@ async function handleConnectivityResume(source = 'visibility') {
 }
 
 function armCloudAutoSaveTimer() {
+  if (LOCAL_ONLY_MODE) {
+    refreshAllSyncStatusUi();
+    return;
+  }
   if (!isFirebaseSignedIn()) return;
   setPendingCloudSyncFlag(true);
   if (cloudSyncPaused && ['quota', 'auth', 'permission'].includes(lastSyncErrorKind)) {
@@ -2892,6 +2943,10 @@ function armCloudAutoSaveTimer() {
 }
 
 async function retryFirebaseSyncNow() {
+  if (LOCAL_ONLY_MODE) {
+    showToast('💾 Modo Solo PC activo · Tus datos se guardan automáticamente en esta PC');
+    return false;
+  }
   cloudSyncPaused = false;
   lastSyncErrorMsg = '';
   lastSyncErrorKind = '';
@@ -2924,6 +2979,11 @@ function scheduleCloudAutoSave() {
 }
 
 async function pushToCloud(isAuto = true) {
+  if (LOCAL_ONLY_MODE) {
+    refreshAllSyncStatusUi();
+    if (!isAuto) showToast('💾 Modo Solo PC activo · Sincronización en la nube pausada');
+    return false;
+  }
   if (!isFirebaseSignedIn() || !window.RapibarbeFirebase) {
     cloudConnectionState = 'disconnected';
     refreshAllSyncStatusUi();
@@ -2936,7 +2996,7 @@ async function pushToCloud(isAuto = true) {
   return await window.RapibarbeFirebase.pushNow(isAuto);
 }
 
-/* GUARDADO INSTANTÁNEO EN PANTALLA + SINCRONIZACIÓN EN TIEMPO REAL FIREBASE */
+/* GUARDADO INSTANTÁNEO EN PANTALLA + SINCRONIZACIÓN EN TIEMPO REAL FIREBASE (SI LOCAL_ONLY_MODE = false) */
 async function persistData() {
   ensureDbArrays();
   stripHeavyMediaFromDb(db);
@@ -2945,6 +3005,18 @@ async function persistData() {
   rebuildMemoryIndexes(db);
   saveLocalDbSnapshot();
   await flushIdbMainSave();
+
+  if (LOCAL_ONLY_MODE) {
+    // Modo Solo PC: sin cola pendiente ni llamadas a Firebase para evitar duplicados entre dispositivos
+    setPendingCloudSyncFlag(false);
+    cloudConnectionState = 'disconnected';
+    updateOfflineBanner();
+    refreshAllSyncStatusUi();
+    renderAll();
+    evaluateAlertCenter({ allowSound: true, allowBrowserNotify: true });
+    await migrateLegacyInvPhotosToIdb();
+    return;
+  }
 
   if (window.RapibarbeFirebase && typeof window.RapibarbeFirebase.syncLocalDiff === 'function') {
     window.RapibarbeFirebase.syncLocalDiff(db);
@@ -2973,6 +3045,13 @@ async function persistData() {
 }
 
 async function syncFromCloud(silent = false) {
+  if (LOCAL_ONLY_MODE) {
+    refreshAllSyncStatusUi();
+    if (!silent) {
+      showToast('💾 Guardado automático local activo (Solo PC) · Sincronización pausada');
+    }
+    return false;
+  }
   if (!isFirebaseSignedIn() || !window.RapibarbeFirebase) {
     cloudConnectionState = 'disconnected';
     refreshAllSyncStatusUi();
@@ -3002,6 +3081,10 @@ async function syncFromCloud(silent = false) {
 }
 
 async function redownloadAllFromCloud() {
+  if (LOCAL_ONLY_MODE) {
+    showToast('💾 Modo Solo PC activo · Descarga desde la nube pausada');
+    return false;
+  }
   if (!isFirebaseSignedIn() || !window.RapibarbeFirebase || typeof window.RapibarbeFirebase.redownloadAllFromCloud !== 'function') {
     cloudConnectionState = 'disconnected';
     refreshAllSyncStatusUi();
@@ -3043,6 +3126,10 @@ async function redownloadAllFromCloud() {
 }
 
 async function firebaseSignInClick() {
+  if (LOCAL_ONLY_MODE) {
+    showToast('💾 Modo Solo PC activo · Cambiá LOCAL_ONLY_MODE a false para conectar la nube');
+    return;
+  }
   if (!window.RapibarbeFirebase) {
     showToast('Cargando servicio de Firebase, intentá nuevamente...');
     return;
@@ -3073,6 +3160,10 @@ async function firebaseSignOutClick() {
 }
 
 async function importFromLegacyJsonBin() {
+  if (LOCAL_ONLY_MODE) {
+    showToast('💾 Modo Solo PC activo · Importación externa JSONBin pausada');
+    return;
+  }
   const key = (document.getElementById('cloud-key')?.value || config.cloudKey || '').trim();
   const bin = (document.getElementById('cloud-bin')?.value || config.cloudBin || '').trim();
   if (!key || !bin) {
@@ -3355,7 +3446,9 @@ function setSyncStatus(text, stateOrIsCloud, showRetryBtn = false) {
   const el = document.getElementById('sync-status');
   if (!el) return;
   let dotClass = 'dot-local';
-  if (stateOrIsCloud === true || stateOrIsCloud === 'cloud') {
+  if (stateOrIsCloud === 'local-only') {
+    dotClass = 'dot-local-only';
+  } else if (stateOrIsCloud === true || stateOrIsCloud === 'cloud') {
     dotClass = 'dot-cloud';
   } else if (stateOrIsCloud === 'offline') {
     dotClass = 'dot-offline';
@@ -3391,7 +3484,7 @@ function showApp() {
   evaluateAlertCenter({ allowSound: false, allowBrowserNotify: false });
   hydrateMediaFromIdb().then(async () => {
     await migrateLegacyInvPhotosToIdb();
-    if (isFirebaseSignedIn() && hasPendingMainOrMediaSync()) {
+    if (!LOCAL_ONLY_MODE && isFirebaseSignedIn() && hasPendingMainOrMediaSync()) {
       await handleConnectivityResume('unlock');
     }
   });
@@ -25290,6 +25383,10 @@ function registerPwaServiceWorker() {
 
 function updateOfflineBanner() {
   const banner = document.getElementById('offline-banner');
+  if (LOCAL_ONLY_MODE) {
+    if (banner) banner.style.display = 'none';
+    return;
+  }
   const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
   const isOffline = browserOffline || !isRealOnlineState;
   if (banner) {

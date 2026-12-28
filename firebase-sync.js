@@ -38,6 +38,10 @@ export const OperationType = Object.freeze({
   WRITE: 'write'
 });
 
+function isLocalOnlyMode() {
+  return typeof window !== 'undefined' && Boolean(window.LOCAL_ONLY_MODE);
+}
+
 const COLLECTION_NAMES = ['clients', 'movs', 'inv', 'orders', 'tasks', 'invoices', 'accounts', 'expenses', 'trash'];
 const FIREBASE_UID_KEY = 'rapibarbe_fb_uid_v1';
 const FIREBASE_LAST_PROFILE_KEY = 'rapibarbe_fb_last_profile_v1';
@@ -334,6 +338,7 @@ function ensurePersistentSyncQueuesLoaded(explicitUid = '') {
 }
 
 export function queuePendingDelete(colName, docId, deletedAt = Date.now()) {
+  if (isLocalOnlyMode()) return false;
   if (!COLLECTION_NAMES.includes(colName)) return false;
   const cleanId = toSafeDocId(docId, colName.slice(0, 3).toUpperCase());
   if (!cleanId) return false;
@@ -347,6 +352,7 @@ export function queuePendingDelete(colName, docId, deletedAt = Date.now()) {
 }
 
 export function getPendingDeletesCount() {
+  if (isLocalOnlyMode()) return 0;
   ensurePersistentSyncQueuesLoaded();
   let total = 0;
   for (const col of COLLECTION_NAMES) {
@@ -356,6 +362,7 @@ export function getPendingDeletesCount() {
 }
 
 export function hasPendingDeletes() {
+  if (isLocalOnlyMode()) return false;
   return getPendingDeletesCount() > 0;
 }
 
@@ -388,6 +395,7 @@ function getHumanRecordLabel(colName, item) {
 }
 
 export function syncLocalDiff(localDb) {
+  if (isLocalOnlyMode()) return 0;
   if (!localDb || typeof localDb !== 'object') return 0;
   ensurePersistentSyncQueuesLoaded();
   const nowTs = Date.now();
@@ -441,6 +449,7 @@ export function syncLocalDiff(localDb) {
 }
 
 export function getPendingChangesCount() {
+  if (isLocalOnlyMode()) return 0;
   ensurePersistentSyncQueuesLoaded();
   const localDb = getLocalDbSnapshot();
   const deleteCount = getPendingDeletesCount();
@@ -2057,7 +2066,7 @@ async function applyRemoteToLocalApp(options = {}) {
 
 function attachRealtimeListeners(user, options = {}) {
   clearSubscriptions();
-  if (!firestoreDb || !user || !user.uid || !user.emailVerified) {
+  if (isLocalOnlyMode() || !firestoreDb || !user || !user.uid || !user.emailVerified) {
     if (options && typeof options.onComplete === 'function') {
       try { options.onComplete(false); } catch (e) {}
     }
@@ -2244,6 +2253,7 @@ async function commitOperationsInBatches(ops) {
 }
 
 export async function pushLocalDbToFirestore(isAuto = true) {
+  if (isLocalOnlyMode()) return false;
   if (!firestoreDb || !currentUser || !currentUser.emailVerified) {
     if (currentUser && !currentUser.emailVerified && typeof window.onFirebaseRuntimeError === 'function') {
       window.onFirebaseRuntimeError({
@@ -2703,6 +2713,7 @@ export async function pushLocalDbToFirestore(isAuto = true) {
 }
 
 function scheduleRetryPush(classified = null) {
+  if (isLocalOnlyMode()) return;
   if (!currentUser || !currentUser.emailVerified) return;
 
   // Detención inmediata sin reintentos en bucle ante resource-exhausted o permission-denied (o auth)
@@ -2765,6 +2776,7 @@ function scheduleRetryPush(classified = null) {
 }
 
 export function schedulePush(delayMs = 350) {
+  if (isLocalOnlyMode()) return false;
   if (!currentUser || !currentUser.emailVerified) {
     notifyAppUi();
     return false;
@@ -2778,6 +2790,7 @@ export function schedulePush(delayMs = 350) {
 }
 
 export async function fetchMediaDocFromFirestore(mediaKey) {
+  if (isLocalOnlyMode()) return null;
   if (!firestoreDb || !currentUser || !currentUser.emailVerified) return null;
   const uid = currentUser.uid;
   const mediaId = mediaKeyToDocId(mediaKey);
@@ -2810,6 +2823,12 @@ export async function fetchMediaDocFromFirestore(mediaKey) {
 }
 
 export async function signInWithGoogle() {
+  if (isLocalOnlyMode()) {
+    if (typeof window.showToast === 'function') {
+      window.showToast('💾 Modo Solo PC activo · Cambiá LOCAL_ONLY_MODE a false para conectar Google');
+    }
+    return null;
+  }
   await init();
   if (!auth) throw new Error('Firebase Auth no disponible');
   const provider = new GoogleAuthProvider();
@@ -2871,6 +2890,7 @@ export async function signOutGoogle() {
 }
 
 export async function resumeSyncOnConnectivity(source = 'online') {
+  if (isLocalOnlyMode()) return false;
   if (inFlightResumePromise) return inFlightResumePromise;
   const now = Date.now();
   if ((now - lastResumeRunAt) < 900 && !isPushingBatch) {
@@ -2947,6 +2967,7 @@ export async function resumeSyncOnConnectivity(source = 'online') {
 }
 
 export async function forceSyncNow() {
+  if (isLocalOnlyMode()) return false;
   await init();
   const realOnline = await checkRealInternetConnection(REAL_NET_CHECK_TIMEOUT_MS, true);
   if (!realOnline) {
@@ -3041,6 +3062,7 @@ export async function forceSyncNow() {
 }
 
 export async function redownloadAllFromCloud() {
+  if (isLocalOnlyMode()) return false;
   await init();
   if (!currentUser || !currentUser.emailVerified) {
     return false;
@@ -3068,6 +3090,24 @@ export async function redownloadAllFromCloud() {
 }
 
 export function getPublicStatus() {
+  if (isLocalOnlyMode()) {
+    return {
+      initialized: false,
+      signedIn: false,
+      offlineSessionOnly: false,
+      localOnly: true,
+      uid: '',
+      email: '',
+      displayName: '',
+      projectId: '',
+      databaseId: '',
+      isPushing: false,
+      reconciled: false,
+      realOnline: true,
+      pendingDeletesCount: 0,
+      pendingChangesCount: 0
+    };
+  }
   const savedProfile = offlineCachedProfile || getLastConnectedProfile();
   const activeIdentity = (currentUser && currentUser.emailVerified)
     ? currentUser
@@ -3078,6 +3118,7 @@ export function getPublicStatus() {
     initialized: Boolean(firestoreDb),
     signedIn: Boolean(activeIdentity && (activeIdentity === currentUser ? currentUser.emailVerified : activeIdentity.emailVerified !== false)),
     offlineSessionOnly: Boolean(!(currentUser && currentUser.emailVerified) && savedProfile),
+    localOnly: false,
     uid: activeIdentity ? activeIdentity.uid : '',
     email: activeIdentity ? (activeIdentity.email || '') : '',
     displayName: activeIdentity ? (activeIdentity.displayName || '') : '',
@@ -3092,6 +3133,10 @@ export function getPublicStatus() {
 }
 
 export function init() {
+  if (isLocalOnlyMode()) {
+    clearSubscriptions();
+    return Promise.resolve(false);
+  }
   if (initPromise) return initPromise;
   initPromise = (async () => {
     offlineCachedProfile = getLastConnectedProfile();
@@ -3224,6 +3269,7 @@ export function init() {
 }
 
 export async function retryNow() {
+  if (isLocalOnlyMode()) return false;
   await init();
   resetRetryBackoff();
   const realOnline = await checkRealInternetConnection(REAL_NET_CHECK_TIMEOUT_MS, true);
@@ -3287,6 +3333,8 @@ window.RapibarbeFirebase = {
   hasPendingDeletes
 };
 
-init().catch((err) => {
-  console.error('Firebase init failed:', err);
-});
+if (!isLocalOnlyMode()) {
+  init().catch((err) => {
+    console.error('Firebase init failed:', err);
+  });
+}
